@@ -85,34 +85,67 @@ Run `voice-config show` to check the active TTS engine:
 3. **Human Checkpoint 2**: Present `<work_dir>/narration_copy.txt` (or enriched `v2`) to the user for review or wording tweaks.
 
 ### Stage 4: Script Matching, Deterministic Validation & Mandatory Visual Scene Verification (`Claude Sonnet 5.5 (Medium)` + `Gemini 4 Hydrogen (Medium)` + `Gemini 4 Neon (Low)`)
-1. Dispatch `script-matcher` (`Claude Sonnet 5.5 (Medium)`) with the `script_matching` rules from [references/prompt-templates.md](./references/prompt-templates.md), `<work_dir>/plot_analysis.md`, `<work_dir>/narration_copy.txt`, `<work_dir>/combined_subtitles.txt`, `<work_dir>/visual_notes.md`, and `original_sound_ratio`. Have it write strict JSON to `<work_dir>/script_raw.json`.
-   - *Long-episode sharding (> 2,500 chars or > 80 expected clips)*: Partition the copy, subtitles, and visual notes cleanly at a midpoint timestamp into two non-overlapping halves (`sm-part-1`, `sm-part-2`) so neither worker hits EOF/timeout, then merge and renumber `_id` (`1..N`) and `"播放原片+<_id>"` deterministically before validation.
-2. Run deterministic validation (pass `--narration-copy` to verify 100% `OST=0` copy preservation):
-   ```bash
-   film_narration_cli.py validate-script \
-     --script <work_dir>/script_raw.json \
-     --subtitles <work_dir>/combined_subtitles.txt \
-     --videos <v1> [v2 ...] \
-     --narration-copy <work_dir>/narration_copy.txt \
-     --output <work_dir>/script_validated.json
-   ```
-3. If `validate-script` returns `"valid": false`:
+> **Stage 4 Speed & Context Hygiene Rules**:
+> - **Zero-Image Coordinator**: Never call `read_file` on any contact sheet (`.jpg`/`.png`) directly in the main Coordinator conversation. Delegate ALL image inspection (Round-1 verification, Stage 4C micro-window mismatch fixing, and final re-verification) to fresh, zero-history `Gemini 4 Neon (Low)` workers.
+> - **No Plan-Mode Flip-Flopping**: Once execution starts, do not toggle Plan Mode between checkpoints; keep the Coordinator model and prompt cache warm.
+> - **Use Bundled CLI Subcommands**: Use `detect-scenes`, `split-episode`, `merge-scripts`, `slice-verify`, `batch-recheck-sheets`, and `apply-patches` instead of ad-hoc `python -c` scripts.
+
+1. **Stage 4A — Scene-Cut Anchors & Sharded Script Matching**:
+   - *(Recommended for dense cross-cut episodes)* Run `film_narration_cli.py detect-scenes --video <v> --output <work_dir>/scene_cuts.txt` (~5s) so `script-matcher` can align `OST=0` start timestamps right after real visual shot cuts (`+0.2s`), drastically reducing Round-1 mismatches.
+   - *Long-episode sharding (`> 2,500` chars or `> 80` expected clips)*: Run `film_narration_cli.py split-episode --subtitles <work_dir>/combined_subtitles.txt --copy <work_dir>/narration_copy.txt --midpoint <sec_or_HH:MM:SS> --output-dir <work_dir>` to produce clean non-overlapping halves (`subtitles_part1/2.txt`, `copy_part1/2.txt`). Dispatch `sm-part-1` and `sm-part-2` (`Claude Sonnet 5.5 (Medium)`) in parallel with `script_matching` rules from [references/prompt-templates.md](./references/prompt-templates.md), `<work_dir>/plot_analysis.md`, `<work_dir>/visual_notes.md`, optional `<work_dir>/scene_cuts.txt`, and `original_sound_ratio`.
+   - Merge, renumber `_id` (`1..N`) + `"播放原片+<_id>"`, and validate 100% `OST=0` copy preservation in **one CLI call**:
+     ```bash
+     film_narration_cli.py merge-scripts \
+       --inputs <work_dir>/script_part1.json <work_dir>/script_part2.json \
+       --output <work_dir>/script_raw.json \
+       --subtitles <work_dir>/combined_subtitles.txt \
+       --videos <v1> [v2 ...] \
+       --narration-copy <work_dir>/narration_copy.txt \
+       --validated-output <work_dir>/script_validated.json
+     ```
+   - *(Short single-pass episodes)* Dispatch a single `script-matcher` (`Claude Sonnet 5.5 (Medium)`) writing `<work_dir>/script_raw.json`, then run `film_narration_cli.py validate-script --script <work_dir>/script_raw.json --subtitles <work_dir>/combined_subtitles.txt --videos <v1> [v2 ...] --narration-copy <work_dir>/narration_copy.txt --output <work_dir>/script_validated.json`.
+2. **Deterministic Repair (only if `"valid": false`)**:
    - Round 1: dispatch `script-repairer` (`Gemini 4 Hydrogen (Medium)`) with `script_repair` rules, the validation errors JSON, and the invalid script.
-   - Round 2–3 (if still invalid): escalate to `Claude Sonnet 5.5 (High)` to fix remaining structural/timing errors.
-   - Re-run `validate-script` until `"valid": true`.
-4. **Mandatory Visual Scene Verification Gate (`verify-frames` + Sharded Checkers)**:
-   - Never skip directly from `validate-script` to `render`. Run:
+   - Round 2–3 (if still invalid): escalate to `Claude Sonnet 5.5 (High)`. Re-run `validate-script` until `"valid": true`.
+3. **Stage 4B — Mandatory Visual Scene Verification Gate (`verify-frames` + `slice-verify` + Parallel Checkers)**:
+   - Never skip directly from `validate-script` to `render`. Run parallelized `verify-frames` (defaults to `--format jpg --rows 6`) and auto-shard with `slice-verify`:
      ```bash
      film_narration_cli.py verify-frames \
        --script <work_dir>/script_validated.json \
        --videos <v1> [v2 ...] \
        --output-dir <work_dir>/verify_sheets
+
+     film_narration_cli.py slice-verify \
+       --script <work_dir>/script_validated.json \
+       --sheets-dir <work_dir>/verify_sheets \
+       --output-dir <work_dir> \
+       --max-sheets-per-shard 6
      ```
-     (`verify-frames` defaults to `--format jpg --rows 6`, packing 6 clips / 12 frames per compact JPEG sheet so workers never choke on multi-MB PNGs.)
-   - For > 40 clips, split the generated `verify_sheet_*.jpg` files and corresponding clip JSON slices into 2–3 lightweight parallel shards (`vf-check-1..3`, `≤ 6–8` JPEGs each, **no** full subtitle file) with the `visual_verification` rules from [references/prompt-templates.md](./references/prompt-templates.md), then merge into `<work_dir>/visual_verification.md`.
-   - If any clip is flagged `MISMATCH` (wrong scene/character, intro/outro/credits/ad/black frame, or target scene only appearing at `[2/2]` of an `OST=0` clip):
-     1. Run `extract-sheets --video <v> --start <s1> --end <s2> --interval 2 --subtitles <work_dir>/combined_subtitles.txt --output-dir <work_dir>/recheck_sheets` around ONLY the mismatched micro-windows to locate exact cut timestamps.
-     2. Update mismatched clip timestamps (splitting long cross-scene clips at sentence boundaries if needed to satisfy `validate-script` density limits), re-run `validate-script --narration-copy ...`, and re-verify modified clips with `verify-frames --clip-ids <fixed_ids> ...` until **100% (`N/N`) pass**.
+   - Dispatch parallel `vf-check-1..K` workers (`Gemini 4 Neon (Low)`, each reading only its `≤ 6` JPEGs + `vf_slice_k.json`, **no** full subtitle file) with Prompt Template §6 (`visual_verification`), then merge their concise reports.
+4. **Stage 4C — Zero-Image Parallel Mismatch Fix & Re-Verification Loop (only if any `MISMATCH` exists)**:
+   - **Never read `recheck_sheets` or `verify_sheets_recheck` images in the Coordinator**.
+   - Cluster all mismatched `_id`s by timestamp window into `<work_dir>/recheck_windows.json` (`[{"name": "win_01", "clip_ids": [...], "start": s1, "end": s2, "interval": 1.5}, ...]`) and extract ALL micro-window sheets in **one CLI call**:
+     ```bash
+     film_narration_cli.py batch-recheck-sheets \
+       --video <v> \
+       --windows-json <work_dir>/recheck_windows.json \
+       --subtitles <work_dir>/combined_subtitles.txt \
+       --output-dir <work_dir>/recheck_sheets
+     ```
+   - Dispatch 2–4 fresh, parallel `vf-fix-1..N` workers (`Gemini 4 Neon (Low)`, `≤ 6–8` JPEGs each) using Prompt Template §7 (`Visual Mismatch Micro-Window Patching`) to inspect the micro-window sheets and output structured JSON patch files (`<work_dir>/patch_1.json .. patch_N.json`).
+   - Apply all patches, renumber `_id`, re-validate 100% text preservation, AND extract recheck contact sheets for modified clips in **one CLI call**:
+     ```bash
+     film_narration_cli.py apply-patches \
+       --script <work_dir>/script_validated.json \
+       --patches <work_dir>/patch_1.json [<work_dir>/patch_2.json ...] \
+       --output <work_dir>/script_raw.json \
+       --subtitles <work_dir>/combined_subtitles.txt \
+       --videos <v1> [v2 ...] \
+       --narration-copy <work_dir>/narration_copy.txt \
+       --validated-output <work_dir>/script_validated.json \
+       --verify-output-dir <work_dir>/verify_sheets_recheck
+     ```
+   - Dispatch a fresh `vf-recheck-final` worker (`Gemini 4 Neon (Low)`) to inspect `<work_dir>/verify_sheets_recheck/verify_sheet_*.jpg` and write/finalize `<work_dir>/visual_verification.md` until **100% (`N/N`) pass**.
 5. **Human Checkpoint 3**: Show the validated clip count, visual verification pass status (e.g., `N/N clips visually verified`), estimated duration, OST ratio, clickable link to `<work_dir>/script_validated.json` and `<work_dir>/visual_verification.md`, and active voice configuration (`voice-config show`). Offer `test-tts` preview if desired.
 
 ### Stage 5: Render Final Video & Mandatory Post-Render Verification

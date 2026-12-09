@@ -722,3 +722,283 @@ def test_resolution_aware_subtitle_layout_and_sync_audit(tmp_path: Path):
     assert res["sync_audit"]["passed"] is True
     assert res["sync_audit"]["ost0_tail_gap_over_500ms_count"] == 0
     assert res["sync_audit"]["av_delta_seconds"] <= 0.25
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not available")
+def test_stage4_detect_scenes_cli(tmp_path: Path):
+    src_video = tmp_path / "cut_test.mp4"
+    # Concatenate 2s red + 2s blue to create an unmistakable scene cut at ~2.0s
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=320x180:d=2:r=25",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=320x180:d=2:r=25",
+            "-filter_complex",
+            "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+            "-map",
+            "[v]",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(src_video),
+        ],
+        capture_output=True,
+        check=True,
+    )
+    cuts_txt = tmp_path / "scene_cuts.txt"
+    code, payload = _run_cli(
+        "detect-scenes",
+        "--video",
+        str(src_video),
+        "--threshold",
+        "0.3",
+        "--output",
+        str(cuts_txt),
+        cwd=tmp_path,
+    )
+    assert code == 0 and payload["status"] == "ok"
+    assert payload["cut_count"] >= 1
+    assert any(1.7 <= c["seconds"] <= 2.3 for c in payload["cuts"])
+    assert cuts_txt.exists() and "Scene cuts" in cuts_txt.read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not available")
+def test_stage4_split_merge_slice_recheck_and_apply_patches(tmp_path: Path):
+    src_video = tmp_path / "ep3.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=darkgreen:s=640x360:d=12:r=25",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(src_video),
+        ],
+        capture_output=True,
+        check=True,
+    )
+
+    subs = tmp_path / "combined_subtitles.txt"
+    subs.write_text(
+        "# 视频 1: ep3.mp4\n\n"
+        "1\n00:00:00,500 --> 00:00:03,000\n第一段台词。\n\n"
+        "2\n00:00:03,500 --> 00:00:05,800\n第二段台词。\n\n"
+        "3\n00:00:06,200 --> 00:00:09,000\n第三段台词。\n\n"
+        "4\n00:00:09,200 --> 00:00:11,500\n第四段台词。\n",
+        encoding="utf-8",
+    )
+    copy_file = tmp_path / "narration_copy.txt"
+    copy_file.write_text("开场第一句解说。\n中间第二句解说，后半句也保留。\n", encoding="utf-8")
+
+    # 1. split-episode
+    code_s, res_s = _run_cli(
+        "split-episode",
+        "--subtitles",
+        str(subs),
+        "--copy",
+        str(copy_file),
+        "--midpoint",
+        "00:00:06",
+        "--output-dir",
+        str(tmp_path),
+        cwd=tmp_path,
+    )
+    assert code_s == 0 and res_s["part1_subtitle_blocks"] == 2 and res_s["part2_subtitle_blocks"] == 2
+    assert Path(res_s["copy_part1"]).exists() and Path(res_s["copy_part2"]).exists()
+
+    # 2. merge-scripts (with deterministic renumber + OST=1 refresh + validation)
+    p1 = tmp_path / "script_part1.json"
+    p2 = tmp_path / "script_part2.json"
+    p1.write_text(
+        json.dumps(
+            [
+                {
+                    "_id": 1,
+                    "video_id": 1,
+                    "video_name": "ep3.mp4",
+                    "timestamp": "00:00:00,500-00:00:03,500",
+                    "picture": "开场画面",
+                    "narration": "开场第一句解说。",
+                    "OST": 0,
+                }
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    p2.write_text(
+        json.dumps(
+            [
+                {
+                    "_id": 1,
+                    "video_id": 1,
+                    "video_name": "ep3.mp4",
+                    "timestamp": "00:00:04,000-00:00:06,000",
+                    "picture": "高光原声",
+                    "narration": "播放原片+1",
+                    "OST": 1,
+                },
+                {
+                    "_id": 2,
+                    "video_id": 1,
+                    "video_name": "ep3.mp4",
+                    "timestamp": "00:00:06,500-00:00:11,000",
+                    "picture": "中段长镜头",
+                    "narration": "中间第二句解说，后半句也保留。",
+                    "OST": 0,
+                },
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    merged_raw = tmp_path / "script_raw.json"
+    validated = tmp_path / "script_validated.json"
+    code_m, res_m = _run_cli(
+        "merge-scripts",
+        "--inputs",
+        str(p1),
+        str(p2),
+        "--output",
+        str(merged_raw),
+        "--subtitles",
+        str(subs),
+        "--videos",
+        str(src_video),
+        "--narration-copy",
+        str(copy_file),
+        "--validated-output",
+        str(validated),
+        cwd=tmp_path,
+    )
+    assert code_m == 0 and res_m["item_count"] == 3
+    assert res_m["validation"]["valid"] is True
+    assert res_m["validation"]["narration_copy_audit"]["exact_match"] is True
+    merged_items = json.loads(validated.read_text(encoding="utf-8"))
+    assert merged_items[1]["_id"] == 2 and merged_items[1]["narration"] == "播放原片+2"
+
+    # 3. verify-frames + slice-verify
+    vf_dir = tmp_path / "verify_sheets"
+    code_v, res_v = _run_cli(
+        "verify-frames",
+        "--script",
+        str(validated),
+        "--videos",
+        str(src_video),
+        "--output-dir",
+        str(vf_dir),
+        "--rows",
+        "2",
+        cwd=tmp_path,
+    )
+    assert code_v == 0 and res_v["sheet_count"] == 2
+
+    code_sl, res_sl = _run_cli(
+        "slice-verify",
+        "--script",
+        str(validated),
+        "--sheets-dir",
+        str(vf_dir),
+        "--output-dir",
+        str(tmp_path),
+        "--max-sheets-per-shard",
+        "1",
+        "--clips-per-sheet",
+        "2",
+        cwd=tmp_path,
+    )
+    assert code_sl == 0 and res_sl["shard_count"] == 2
+    assert Path(res_sl["shards"][0]["slice_json"]).exists()
+
+    # 4. batch-recheck-sheets
+    win_json = tmp_path / "recheck_windows.json"
+    win_json.write_text(
+        json.dumps([{"name": "clip3_win", "clip_ids": [3], "start": 6.0, "end": 10.0, "interval": 2.0}]),
+        encoding="utf-8",
+    )
+    code_b, res_b = _run_cli(
+        "batch-recheck-sheets",
+        "--video",
+        str(src_video),
+        "--windows-json",
+        str(win_json),
+        "--output-dir",
+        str(tmp_path / "recheck_sheets"),
+        "--subtitles",
+        str(subs),
+        cwd=tmp_path,
+    )
+    assert code_b == 0 and res_b["window_count"] == 1 and res_b["total_sheet_count"] >= 1
+
+    # 5. apply-patches (update #1 timestamp + split #3 into two sub-clips, auto-validate + re-verify)
+    patch_file = tmp_path / "patch_1.json"
+    patch_file.write_text(
+        json.dumps(
+            {
+                "patches": [
+                    {"_id": 1, "timestamp": "00:00:00,600-00:00:03,600"},
+                    {
+                        "_id": 3,
+                        "replace_with": [
+                            {
+                                "timestamp": "00:00:06,200-00:00:08,600",
+                                "picture": "前半镜头",
+                                "narration": "中间第二句解说，",
+                                "OST": 0,
+                            },
+                            {
+                                "timestamp": "00:00:08,700-00:00:11,200",
+                                "picture": "后半镜头",
+                                "narration": "后半句也保留。",
+                                "OST": 0,
+                            },
+                        ],
+                    },
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    recheck_vf_dir = tmp_path / "verify_sheets_recheck"
+    code_p, res_p = _run_cli(
+        "apply-patches",
+        "--script",
+        str(validated),
+        "--patches",
+        str(patch_file),
+        "--output",
+        str(merged_raw),
+        "--subtitles",
+        str(subs),
+        "--videos",
+        str(src_video),
+        "--narration-copy",
+        str(copy_file),
+        "--validated-output",
+        str(validated),
+        "--verify-output-dir",
+        str(recheck_vf_dir),
+        cwd=tmp_path,
+    )
+    assert code_p == 0 and res_p["applied_patch_count"] == 2
+    assert res_p["item_count"] == 4
+    assert res_p["modified_clip_ids"] == [1, 3, 4]
+    assert res_p["validation"]["valid"] is True
+    assert res_p["validation"]["narration_copy_audit"]["exact_match"] is True
+    assert res_p["verify_frames"]["clip_count"] == 3
+    assert Path(res_p["verify_frames"]["sheets"][0]["sheet_path"]).exists()

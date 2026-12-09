@@ -1,7 +1,7 @@
 {
   "name": "narratoai-film-narration",
   "displayName": "NarratoAI Film & TV Narration",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "End-to-end Film & TV narration video creation plugin powered by NarratoAI media pipelines, fixed task-routed Gemini 4 and Claude 5.5 models, and customizable TTS voice engines.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

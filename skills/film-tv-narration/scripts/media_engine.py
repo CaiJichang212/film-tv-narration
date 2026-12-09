@@ -260,6 +260,14 @@ def _write_contact_sheet_image(
     )
 
 
+def _resolve_extract_workers(task_count: int, max_workers: int = 0) -> int:
+    if task_count <= 1:
+        return 1
+    if max_workers and max_workers > 0:
+        return min(task_count, max_workers)
+    return min(task_count, min(8, max(2, os.cpu_count() or 4)))
+
+
 def extract_contact_sheets(
     video_path: str,
     output_dir: str,
@@ -274,6 +282,7 @@ def extract_contact_sheets(
     tile_width: int = 640,
     image_format: str = "jpg",
     jpeg_quality: int = 4,
+    max_workers: int = 0,
 ) -> List[Dict[str, Any]]:
     """Extract tiled contact sheets (compact JPEG by default or lossless PNG) with timestamp & subtitle bars."""
     src = Path(video_path).expanduser().resolve()
@@ -314,14 +323,12 @@ def extract_contact_sheets(
     cjk_font = _find_cjk_font_file()
     font_opt = f"fontfile='{_escape_ffmpeg_filter_path(str(cjk_font))}':" if cjk_font else ""
 
-    sheets: List[Dict[str, Any]] = []
     per_sheet = cols * rows
     with tempfile.TemporaryDirectory() as tmp_dir_str:
         tmp_dir = Path(tmp_dir_str)
-        tile_records: List[Tuple[Path, float, str]] = []
-        tile_h: Optional[int] = None
 
-        for idx, ts in enumerate(ts_list):
+        def _render_tile(task: Tuple[int, float]) -> Tuple[Path, float, str]:
+            idx, ts = task
             ts_ms = int(round(ts * 1000))
             matched = [c.text for c in cues if c.end_ms >= ts_ms - 1000 and c.start_ms <= ts_ms + 1000]
             sub_snippet = " / ".join(matched).strip()
@@ -358,12 +365,20 @@ def extract_contact_sheets(
                 text=True,
                 check=True,
             )
-            if tile_h is None:
-                tile_h = probe_video(str(tile_png))["height"]
-            tile_records.append((tile_png, ts, sub_snippet))
+            return (tile_png, ts, sub_snippet)
 
-        if not tile_records:
+        tile_tasks = list(enumerate(ts_list))
+        if not tile_tasks:
             return []
+
+        workers = _resolve_extract_workers(len(tile_tasks), max_workers)
+        if workers == 1:
+            tile_records = [_render_tile(t) for t in tile_tasks]
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                tile_records = list(pool.map(_render_tile, tile_tasks))
+
+        tile_h = probe_video(str(tile_records[0][0]))["height"]
 
         blank_png = tmp_dir / "blank.png"
         subprocess.run(
@@ -385,10 +400,15 @@ def extract_contact_sheets(
             check=True,
         )
 
+        sheet_jobs: List[Tuple[int, List[Tuple[Path, float, str]], Path]] = []
         for sheet_idx in range(0, len(tile_records), per_sheet):
             batch = tile_records[sheet_idx : sheet_idx + per_sheet]
             sheet_num = sheet_idx // per_sheet + 1
             sheet_path = out_dir / f"sheet_{sheet_num:03d}.{fmt}"
+            sheet_jobs.append((sheet_num, batch, sheet_path))
+
+        def _assemble_sheet(job: Tuple[int, List[Tuple[Path, float, str]], Path]) -> Dict[str, Any]:
+            _sheet_num, batch, sheet_path = job
             _write_contact_sheet_image(
                 [b[0] for b in batch],
                 blank_png,
@@ -400,13 +420,18 @@ def extract_contact_sheets(
                 image_format=fmt,
                 jpeg_quality=q,
             )
-            sheets.append(
-                {
-                    "sheet_path": str(sheet_path),
-                    "timestamps": [b[1] for b in batch],
-                    "subtitles": [b[2] for b in batch],
-                }
-            )
+            return {
+                "sheet_path": str(sheet_path),
+                "timestamps": [b[1] for b in batch],
+                "subtitles": [b[2] for b in batch],
+            }
+
+        sheet_workers = _resolve_extract_workers(len(sheet_jobs), max_workers)
+        if sheet_workers == 1:
+            sheets = [_assemble_sheet(j) for j in sheet_jobs]
+        else:
+            with ThreadPoolExecutor(max_workers=sheet_workers) as pool:
+                sheets = list(pool.map(_assemble_sheet, sheet_jobs))
     return sheets
 
 
@@ -422,6 +447,7 @@ def extract_script_verification_sheets(
     tile_width: int = 640,
     image_format: str = "jpg",
     jpeg_quality: int = 4,
+    max_workers: int = 0,
 ) -> Dict[str, Any]:
     """Extract tiled contact sheets (compact JPEG by default or PNG) for every clip in a validated script JSON.
 
@@ -505,14 +531,12 @@ def extract_script_verification_sheets(
     cjk_font = _find_cjk_font_file()
     font_opt = f"fontfile='{_escape_ffmpeg_filter_path(str(cjk_font))}':" if cjk_font else ""
 
-    sheets: List[Dict[str, Any]] = []
     per_sheet = cols * rows
     with tempfile.TemporaryDirectory() as tmp_dir_str:
         tmp_dir = Path(tmp_dir_str)
-        tile_records: List[Tuple[Path, Dict[str, Any]]] = []
-        tile_h: Optional[int] = None
 
-        for idx, spec in enumerate(sample_specs):
+        def _render_verify_tile(task: Tuple[int, Dict[str, Any]]) -> Tuple[Path, Dict[str, Any]]:
+            idx, spec = task
             txt_file = tmp_dir / f"label_{idx:04d}.txt"
             txt_file.write_text(spec["label"], encoding="utf-8")
 
@@ -543,9 +567,17 @@ def extract_script_verification_sheets(
                 text=True,
                 check=True,
             )
-            if tile_h is None:
-                tile_h = probe_video(str(tile_png))["height"]
-            tile_records.append((tile_png, spec))
+            return (tile_png, spec)
+
+        tile_tasks = list(enumerate(sample_specs))
+        workers = _resolve_extract_workers(len(tile_tasks), max_workers)
+        if workers == 1:
+            tile_records = [_render_verify_tile(t) for t in tile_tasks]
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                tile_records = list(pool.map(_render_verify_tile, tile_tasks))
+
+        tile_h = probe_video(str(tile_records[0][0]))["height"]
 
         blank_png = tmp_dir / "blank.png"
         subprocess.run(
@@ -567,10 +599,15 @@ def extract_script_verification_sheets(
             check=True,
         )
 
+        sheet_jobs: List[Tuple[int, List[Tuple[Path, Dict[str, Any]]], Path]] = []
         for sheet_idx in range(0, len(tile_records), per_sheet):
             batch = tile_records[sheet_idx : sheet_idx + per_sheet]
             sheet_num = sheet_idx // per_sheet + 1
             sheet_path = out_dir / f"verify_sheet_{sheet_num:03d}.{fmt}"
+            sheet_jobs.append((sheet_num, batch, sheet_path))
+
+        def _assemble_verify_sheet(job: Tuple[int, List[Tuple[Path, Dict[str, Any]]], Path]) -> Dict[str, Any]:
+            _sheet_num, batch, sheet_path = job
             _write_contact_sheet_image(
                 [b[0] for b in batch],
                 blank_png,
@@ -582,28 +619,147 @@ def extract_script_verification_sheets(
                 image_format=fmt,
                 jpeg_quality=q,
             )
-            sheets.append(
-                {
-                    "sheet_path": str(sheet_path),
-                    "clips": [
-                        {
-                            "_id": b[1]["_id"],
-                            "video_id": b[1]["video_id"],
-                            "ost": b[1]["ost"],
-                            "timestamp": b[1]["timestamp"],
-                            "sample_second": b[1]["sample_second"],
-                            "frame_index": b[1]["frame_index"],
-                            "label": b[1]["label"],
-                        }
-                        for b in batch
-                    ],
-                }
-            )
+            return {
+                "sheet_path": str(sheet_path),
+                "clips": [
+                    {
+                        "_id": b[1]["_id"],
+                        "video_id": b[1]["video_id"],
+                        "ost": b[1]["ost"],
+                        "timestamp": b[1]["timestamp"],
+                        "sample_second": b[1]["sample_second"],
+                        "frame_index": b[1]["frame_index"],
+                        "label": b[1]["label"],
+                    }
+                    for b in batch
+                ],
+            }
+
+        sheet_workers = _resolve_extract_workers(len(sheet_jobs), max_workers)
+        if sheet_workers == 1:
+            sheets = [_assemble_verify_sheet(j) for j in sheet_jobs]
+        else:
+            with ThreadPoolExecutor(max_workers=sheet_workers) as pool:
+                sheets = list(pool.map(_assemble_verify_sheet, sheet_jobs))
 
     return {
         "clip_count": len(verified_clip_ids),
         "sheet_count": len(sheets),
         "sheets": sheets,
+    }
+
+
+_SHOWINFO_PTS_RE = re.compile(r"pts_time:\s*([0-9]+(?:\.[0-9]+)?)")
+
+
+def detect_scene_cuts(
+    video_path: str,
+    *,
+    threshold: float = 0.35,
+    min_gap_seconds: float = 0.5,
+    start_seconds: float = 0.0,
+    end_seconds: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Detect visual shot/scene cut timestamps via FFmpeg scene-score filter."""
+    src = Path(video_path).expanduser().resolve()
+    if not src.exists():
+        raise FileNotFoundError(f"Video not found: {video_path}")
+    thr = max(0.05, min(0.95, float(threshold)))
+    min_gap = max(0.0, float(min_gap_seconds))
+
+    cmd = ["ffmpeg", "-hide_banner", "-v", "info"]
+    if start_seconds and start_seconds > 0:
+        cmd.extend(["-ss", f"{float(start_seconds):.3f}"])
+    if end_seconds is not None and end_seconds > start_seconds:
+        cmd.extend(["-to", f"{float(end_seconds):.3f}"])
+    cmd.extend([
+        "-i",
+        str(src),
+        "-vf",
+        f"select='gt(scene,{thr:.3f})',showinfo",
+        "-an",
+        "-f",
+        "null",
+        "-",
+    ])
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    offset = float(start_seconds) if (start_seconds and start_seconds > 0) else 0.0
+    cuts: List[Dict[str, Any]] = []
+    last_ts = -1e9
+    for match in _SHOWINFO_PTS_RE.finditer(proc.stderr or ""):
+        ts = round(offset + float(match.group(1)), 2)
+        if ts - last_ts >= min_gap:
+            cuts.append({"seconds": ts, "hms": _format_hms(ts)})
+            last_ts = ts
+    return {
+        "video": str(src),
+        "threshold": thr,
+        "min_gap_seconds": min_gap,
+        "cut_count": len(cuts),
+        "cuts": cuts,
+    }
+
+
+def batch_extract_recheck_sheets(
+    video_path: str,
+    windows: Sequence[Dict[str, Any]],
+    output_dir: str,
+    *,
+    subtitles_path: str = "",
+    cols: int = 2,
+    rows: int = 6,
+    tile_width: int = 640,
+    image_format: str = "jpg",
+    jpeg_quality: int = 4,
+    max_workers: int = 0,
+) -> Dict[str, Any]:
+    """Extract micro-window contact sheets for multiple mismatched clip windows in one CLI call."""
+    out_root = Path(output_dir).expanduser().resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+    results: List[Dict[str, Any]] = []
+    total_sheets = 0
+
+    for idx, win in enumerate(windows, start=1):
+        raw_name = str(win.get("name") or f"win_{idx:02d}").strip()
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name).strip("_") or f"win_{idx:02d}"
+        win_video = str(win.get("video") or video_path)
+        start_sec = float(win.get("start", 0.0))
+        end_sec = float(win["end"]) if win.get("end") is not None else None
+        interval_sec = float(win.get("interval", 1.5))
+        win_dir = out_root / safe_name
+        sheets = extract_contact_sheets(
+            win_video,
+            str(win_dir),
+            interval_seconds=interval_sec,
+            start_seconds=start_sec,
+            end_seconds=end_sec,
+            cols=int(win.get("cols", cols)),
+            rows=int(win.get("rows", rows)),
+            subtitles_path=subtitles_path,
+            tile_width=tile_width,
+            image_format=image_format,
+            jpeg_quality=jpeg_quality,
+            max_workers=max_workers,
+        )
+        total_sheets += len(sheets)
+        results.append(
+            {
+                "name": safe_name,
+                "clip_ids": win.get("clip_ids") or [],
+                "start": start_sec,
+                "end": end_sec,
+                "interval": interval_sec,
+                "output_dir": str(win_dir),
+                "sheet_count": len(sheets),
+                "sheets": [s["sheet_path"] for s in sheets],
+            }
+        )
+
+    return {
+        "output_dir": str(out_root),
+        "window_count": len(results),
+        "total_sheet_count": total_sheets,
+        "windows": results,
     }
 
 

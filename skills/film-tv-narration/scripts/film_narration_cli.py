@@ -20,6 +20,8 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from jianying_exporter import export_plaintext_jianying_draft  # noqa: E402
 from media_engine import (  # noqa: E402
+    batch_extract_recheck_sheets,
+    detect_scene_cuts,
     extract_contact_sheets,
     extract_frames,
     extract_script_verification_sheets,
@@ -178,20 +180,17 @@ def cmd_transcribe(args: argparse.Namespace) -> None:
     _emit({"status": "ok", "backend": backend, "subtitles": generated})
 
 
-def cmd_validate_script(args: argparse.Namespace) -> None:
-    script_path = Path(args.script).expanduser().resolve()
-    if not script_path.exists():
-        _emit({"status": "error", "message": f"Script file not found: {args.script}"}, exit_code=1)
-
-    try:
-        raw_data = json.loads(script_path.read_text(encoding="utf-8"))
-        items = _extract_script_items(raw_data)
-    except Exception as exc:
-        _emit({"status": "ok", "valid": False, "errors": [f"JSON parse error: {exc}"], "item_count": 0})
-        return
-
-    subtitle_text = Path(args.subtitles).expanduser().resolve().read_text(encoding="utf-8")
-    video_paths = [str(Path(v).expanduser().resolve()) for v in (args.videos or [])]
+def _validate_and_save_script(
+    items: List[Dict[str, Any]],
+    *,
+    subtitles_path: str,
+    videos: Optional[List[str]] = None,
+    output_path: str = "",
+    narration_copy_path: str = "",
+    strict_copy: bool = False,
+) -> Dict[str, Any]:
+    subtitle_text = Path(subtitles_path).expanduser().resolve().read_text(encoding="utf-8")
+    video_paths = [str(Path(v).expanduser().resolve()) for v in (videos or [])]
     subtitle_index = build_subtitle_index(subtitle_text, video_paths)
     result = validate_narration_script_items(items, subtitle_index, video_paths)
 
@@ -210,11 +209,10 @@ def cmd_validate_script(args: argparse.Namespace) -> None:
     is_valid = bool(result.valid)
     errors = list(result.errors)
     narration_copy_audit: Optional[Dict[str, Any]] = None
-    narration_copy_arg = getattr(args, "narration_copy", "")
-    if narration_copy_arg:
-        copy_path = Path(narration_copy_arg).expanduser().resolve()
+    if narration_copy_path:
+        copy_path = Path(narration_copy_path).expanduser().resolve()
         if not copy_path.exists():
-            _emit({"status": "error", "message": f"Narration copy file not found: {narration_copy_arg}"}, exit_code=1)
+            raise FileNotFoundError(f"Narration copy file not found: {narration_copy_path}")
         copy_text = copy_path.read_text(encoding="utf-8")
         script_text = "".join(str(item.get("narration") or "") for item in result.items if int(item.get("OST", 0)) == 0)
         copy_norm = re.sub(r"[^\w\u4e00-\u9fff]", "", copy_text)
@@ -235,28 +233,408 @@ def cmd_validate_script(args: argparse.Namespace) -> None:
             "coverage_ratio": coverage_ratio,
             "warning": warning,
         }
-        if bool(getattr(args, "strict_copy", False)) and not (0.98 <= coverage_ratio <= 1.02):
+        if strict_copy and not (0.98 <= coverage_ratio <= 1.02):
             is_valid = False
             errors.append(
                 f"解说正文覆盖率超出严格阈值 98%-102%: {coverage_ratio:.2%} ({len(script_norm)}/{len(copy_norm)} 字符)"
             )
 
-    if is_valid and args.output:
-        out_path = Path(args.output).expanduser().resolve()
+    saved_output: Optional[str] = None
+    if is_valid and output_path:
+        out_path = Path(output_path).expanduser().resolve()
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(result.items, ensure_ascii=False, indent=2), encoding="utf-8")
+        saved_output = str(out_path)
 
     payload: Dict[str, Any] = {
-        "status": "ok",
         "valid": is_valid,
         "errors": errors,
         "item_count": len(result.items),
         "estimated_total_seconds": round(total_ms / 1000.0, 2),
         "estimated_ost_ratio_percent": round((ost1_ms / total_ms) * 100.0, 1) if total_ms > 0 else 0.0,
-        "output": str(Path(args.output).expanduser().resolve()) if (is_valid and args.output) else None,
+        "output": saved_output,
+        "_normalized_items": result.items,
     }
     if narration_copy_audit is not None:
         payload["narration_copy_audit"] = narration_copy_audit
+    return payload
+
+
+def _renumber_script_items(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    renumbered: List[Dict[str, Any]] = []
+    for new_id, raw_item in enumerate(items, start=1):
+        item = dict(raw_item)
+        item["_id"] = new_id
+        if int(item.get("OST", 0)) == 1:
+            item["narration"] = f"播放原片+{new_id}"
+        renumbered.append(item)
+    return renumbered
+
+
+def _parse_time_arg_to_seconds(raw: str) -> float:
+    text = str(raw or "").strip()
+    if not text:
+        raise ValueError("Empty timestamp value")
+    if ":" not in text:
+        return float(text)
+    parts = text.replace(",", ".").split(":")
+    if len(parts) == 2:
+        return int(parts[0]) * 60 + float(parts[1])
+    if len(parts) == 3:
+        return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+    raise ValueError(f"Unsupported timestamp format: {raw}")
+
+
+def cmd_validate_script(args: argparse.Namespace) -> None:
+    script_path = Path(args.script).expanduser().resolve()
+    if not script_path.exists():
+        _emit({"status": "error", "message": f"Script file not found: {args.script}"}, exit_code=1)
+
+    try:
+        raw_data = json.loads(script_path.read_text(encoding="utf-8"))
+        items = _extract_script_items(raw_data)
+    except Exception as exc:
+        _emit({"status": "ok", "valid": False, "errors": [f"JSON parse error: {exc}"], "item_count": 0})
+        return
+
+    payload = _validate_and_save_script(
+        items,
+        subtitles_path=args.subtitles,
+        videos=args.videos or [],
+        output_path=args.output or "",
+        narration_copy_path=getattr(args, "narration_copy", "") or "",
+        strict_copy=bool(getattr(args, "strict_copy", False)),
+    )
+    payload.pop("_normalized_items", None)
+    _emit({"status": "ok", **payload})
+
+
+def cmd_detect_scenes(args: argparse.Namespace) -> None:
+    result = detect_scene_cuts(
+        args.video,
+        threshold=args.threshold,
+        min_gap_seconds=args.min_gap,
+        start_seconds=args.start,
+        end_seconds=args.end,
+    )
+    saved_output: Optional[str] = None
+    if args.output:
+        out_path = Path(args.output).expanduser().resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        if out_path.suffix.lower() == ".json":
+            out_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        else:
+            lines = [
+                f"# Scene cuts for {Path(result['video']).name} (threshold={result['threshold']}, min_gap={result['min_gap_seconds']}s, total={result['cut_count']})"
+            ]
+            for c in result["cuts"]:
+                lines.append(f"{c['hms']} ({c['seconds']:.2f}s)")
+            out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        saved_output = str(out_path)
+    _emit({"status": "ok", "output": saved_output, **result})
+
+
+def cmd_split_episode(args: argparse.Namespace) -> None:
+    sub_path = Path(args.subtitles).expanduser().resolve()
+    if not sub_path.exists():
+        _emit({"status": "error", "message": f"Subtitles file not found: {args.subtitles}"}, exit_code=1)
+    out_dir = Path(args.output_dir).expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    midpoint_sec = _parse_time_arg_to_seconds(args.midpoint)
+    midpoint_ms = int(round(midpoint_sec * 1000))
+
+    raw_sub = sub_path.read_text(encoding="utf-8")
+    blocks = re.split(r"\n\s*\n", raw_sub.strip())
+    header_lines: List[str] = []
+    part1_blocks: List[str] = []
+    part2_blocks: List[str] = []
+    ts_re = re.compile(r"(\d{2}:\d{2}:\d{2}[,\.]\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}[,\.]\d{3})")
+
+    for blk in blocks:
+        stripped = blk.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("# "):
+            header_lines.append(stripped)
+            continue
+        m = ts_re.search(stripped)
+        if not m:
+            if not part2_blocks:
+                part1_blocks.append(stripped)
+            else:
+                part2_blocks.append(stripped)
+            continue
+        start_ms = int(round(_parse_time_arg_to_seconds(m.group(1)) * 1000))
+        if start_ms < midpoint_ms:
+            part1_blocks.append(stripped)
+        else:
+            part2_blocks.append(stripped)
+
+    prefix = ("\n".join(header_lines) + "\n\n") if header_lines else ""
+    sub1_path = out_dir / "subtitles_part1.txt"
+    sub2_path = out_dir / "subtitles_part2.txt"
+    sub1_path.write_text(prefix + "\n\n".join(part1_blocks) + ("\n" if part1_blocks else ""), encoding="utf-8")
+    sub2_path.write_text(prefix + "\n\n".join(part2_blocks) + ("\n" if part2_blocks else ""), encoding="utf-8")
+
+    payload: Dict[str, Any] = {
+        "status": "ok",
+        "midpoint_seconds": round(midpoint_sec, 2),
+        "subtitles_part1": str(sub1_path),
+        "subtitles_part2": str(sub2_path),
+        "part1_subtitle_blocks": len(part1_blocks),
+        "part2_subtitle_blocks": len(part2_blocks),
+    }
+
+    if args.copy:
+        copy_path = Path(args.copy).expanduser().resolve()
+        if not copy_path.exists():
+            _emit({"status": "error", "message": f"Narration copy file not found: {args.copy}"}, exit_code=1)
+        lines = copy_path.read_text(encoding="utf-8").splitlines()
+        if args.copy_split_line and args.copy_split_line > 1:
+            split_idx = min(len(lines), int(args.copy_split_line) - 1)
+        else:
+            total_chars = sum(len(re.sub(r"\s+", "", ln)) for ln in lines)
+            target = total_chars / 2.0
+            acc = 0
+            split_idx = max(1, len(lines) // 2)
+            for i, ln in enumerate(lines):
+                acc += len(re.sub(r"\s+", "", ln))
+                if acc >= target:
+                    split_idx = i + 1
+                    break
+        c1_text = "\n".join(lines[:split_idx]).strip()
+        c2_text = "\n".join(lines[split_idx:]).strip()
+        c1_path = out_dir / "copy_part1.txt"
+        c2_path = out_dir / "copy_part2.txt"
+        c1_path.write_text(c1_text + ("\n" if c1_text else ""), encoding="utf-8")
+        c2_path.write_text(c2_text + ("\n" if c2_text else ""), encoding="utf-8")
+        payload.update(
+            {
+                "copy_part1": str(c1_path),
+                "copy_part2": str(c2_path),
+                "copy_split_line": split_idx + 1,
+                "part1_copy_chars": len(re.sub(r"\s+", "", c1_text)),
+                "part2_copy_chars": len(re.sub(r"\s+", "", c2_text)),
+            }
+        )
+    _emit(payload)
+
+
+def cmd_merge_scripts(args: argparse.Namespace) -> None:
+    merged: List[Dict[str, Any]] = []
+    input_counts: List[Dict[str, Any]] = []
+    for inp in args.inputs:
+        p = Path(inp).expanduser().resolve()
+        if not p.exists():
+            _emit({"status": "error", "message": f"Input script not found: {inp}"}, exit_code=1)
+        part_items = _extract_script_items(json.loads(p.read_text(encoding="utf-8")))
+        merged.extend(part_items)
+        input_counts.append({"path": str(p), "count": len(part_items)})
+
+    renumbered = _renumber_script_items(merged)
+    out_path = Path(args.output).expanduser().resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(renumbered, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    payload: Dict[str, Any] = {
+        "status": "ok",
+        "output": str(out_path),
+        "item_count": len(renumbered),
+        "inputs": input_counts,
+    }
+
+    if args.subtitles:
+        val = _validate_and_save_script(
+            renumbered,
+            subtitles_path=args.subtitles,
+            videos=args.videos or [],
+            output_path=args.validated_output or "",
+            narration_copy_path=args.narration_copy or "",
+            strict_copy=bool(args.strict_copy),
+        )
+        val.pop("_normalized_items", None)
+        payload["validation"] = val
+
+    _emit(payload)
+
+
+def cmd_slice_verify(args: argparse.Namespace) -> None:
+    script_path = Path(args.script).expanduser().resolve()
+    if not script_path.exists():
+        _emit({"status": "error", "message": f"Script file not found: {args.script}"}, exit_code=1)
+    sheets_dir = Path(args.sheets_dir).expanduser().resolve()
+    if not sheets_dir.exists():
+        _emit({"status": "error", "message": f"Sheets directory not found: {args.sheets_dir}"}, exit_code=1)
+
+    items = _extract_script_items(json.loads(script_path.read_text(encoding="utf-8")))
+    sheet_files = sorted(
+        list(sheets_dir.glob("verify_sheet_*.jpg")) + list(sheets_dir.glob("verify_sheet_*.png"))
+    )
+    if not sheet_files:
+        _emit({"status": "error", "message": f"No verify_sheet_* images found in {sheets_dir}"}, exit_code=1)
+
+    out_dir = Path(args.output_dir).expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    max_sheets = max(1, int(args.max_sheets_per_shard))
+    clips_per_sheet = max(1, int(args.clips_per_sheet))
+
+    shards: List[Dict[str, Any]] = []
+    total_sheets = len(sheet_files)
+    shard_count = (total_sheets + max_sheets - 1) // max_sheets
+    base_size = total_sheets // shard_count
+    extra = total_sheets % shard_count
+
+    cursor = 0
+    for shard_idx in range(1, shard_count + 1):
+        count = base_size + (1 if shard_idx <= extra else 0)
+        shard_sheets = sheet_files[cursor : cursor + count]
+        clip_start = cursor * clips_per_sheet
+        clip_end = min(len(items), (cursor + count) * clips_per_sheet)
+        shard_clips = items[clip_start:clip_end]
+        slice_path = out_dir / f"vf_slice_{shard_idx}.json"
+        slice_path.write_text(json.dumps(shard_clips, ensure_ascii=False, indent=2), encoding="utf-8")
+        shards.append(
+            {
+                "shard_id": shard_idx,
+                "slice_json": str(slice_path),
+                "clip_count": len(shard_clips),
+                "clip_ids": [int(c.get("_id", 0)) for c in shard_clips],
+                "sheet_count": len(shard_sheets),
+                "sheets": [str(s) for s in shard_sheets],
+            }
+        )
+        cursor += count
+
+    _emit(
+        {
+            "status": "ok",
+            "script": str(script_path),
+            "total_clips": len(items),
+            "total_sheets": total_sheets,
+            "shard_count": len(shards),
+            "shards": shards,
+        }
+    )
+
+
+def cmd_batch_recheck_sheets(args: argparse.Namespace) -> None:
+    win_path = Path(args.windows_json).expanduser().resolve()
+    if not win_path.exists():
+        _emit({"status": "error", "message": f"Windows JSON not found: {args.windows_json}"}, exit_code=1)
+    raw = json.loads(win_path.read_text(encoding="utf-8"))
+    windows = raw.get("windows", raw) if isinstance(raw, dict) else raw
+    if not isinstance(windows, list):
+        _emit({"status": "error", "message": "Windows JSON must be a list or an object with a 'windows' list"}, exit_code=1)
+
+    result = batch_extract_recheck_sheets(
+        args.video,
+        windows,
+        args.output_dir,
+        subtitles_path=args.subtitles,
+        cols=args.cols,
+        rows=args.rows,
+        tile_width=args.tile_width,
+        image_format=args.format,
+        jpeg_quality=args.jpeg_quality,
+    )
+    _emit({"status": "ok", **result})
+
+
+def cmd_apply_patches(args: argparse.Namespace) -> None:
+    script_path = Path(args.script).expanduser().resolve()
+    if not script_path.exists():
+        _emit({"status": "error", "message": f"Script file not found: {args.script}"}, exit_code=1)
+    items = _extract_script_items(json.loads(script_path.read_text(encoding="utf-8")))
+
+    patch_map: Dict[int, Dict[str, Any]] = {}
+    for p_arg in args.patches:
+        p_path = Path(p_arg).expanduser().resolve()
+        if not p_path.exists():
+            _emit({"status": "error", "message": f"Patch file not found: {p_arg}"}, exit_code=1)
+        raw_p = json.loads(p_path.read_text(encoding="utf-8"))
+        entries = raw_p.get("patches", raw_p) if isinstance(raw_p, dict) else raw_p
+        if not isinstance(entries, list):
+            _emit({"status": "error", "message": f"Patch file {p_arg} must be a list or object with 'patches'"}, exit_code=1)
+        for entry in entries:
+            cid = int(entry["_id"])
+            patch_map[cid] = entry
+
+    patched_items: List[Dict[str, Any]] = []
+    modified_indices: List[int] = []
+    applied_count = 0
+
+    for orig in items:
+        cid = int(orig.get("_id", 0))
+        if cid not in patch_map:
+            patched_items.append(dict(orig))
+            continue
+        applied_count += 1
+        patch = patch_map[cid]
+        if patch.get("delete"):
+            continue
+        if isinstance(patch.get("replace_with"), list) and patch["replace_with"]:
+            for sub_clip in patch["replace_with"]:
+                merged_sub = {
+                    "video_id": orig.get("video_id", 1),
+                    "video_name": orig.get("video_name", ""),
+                    "OST": orig.get("OST", 0),
+                    **sub_clip,
+                }
+                modified_indices.append(len(patched_items))
+                patched_items.append(merged_sub)
+        else:
+            updated = dict(orig)
+            for key in ("timestamp", "picture", "narration", "OST", "video_id", "video_name"):
+                if key in patch and patch[key] is not None:
+                    updated[key] = patch[key]
+            modified_indices.append(len(patched_items))
+            patched_items.append(updated)
+
+    renumbered = _renumber_script_items(patched_items)
+    modified_new_ids = [idx + 1 for idx in modified_indices]
+
+    out_path = Path(args.output).expanduser().resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(renumbered, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    payload: Dict[str, Any] = {
+        "status": "ok",
+        "output": str(out_path),
+        "applied_patch_count": applied_count,
+        "item_count": len(renumbered),
+        "modified_clip_ids": modified_new_ids,
+    }
+
+    verify_source_items = renumbered
+    if args.subtitles:
+        val = _validate_and_save_script(
+            renumbered,
+            subtitles_path=args.subtitles,
+            videos=args.videos or [],
+            output_path=args.validated_output or "",
+            narration_copy_path=args.narration_copy or "",
+            strict_copy=bool(args.strict_copy),
+        )
+        normalized = val.pop("_normalized_items", renumbered)
+        payload["validation"] = val
+        if val.get("valid"):
+            verify_source_items = normalized
+
+    if args.verify_output_dir and args.videos and modified_new_ids:
+        if (not args.subtitles) or payload.get("validation", {}).get("valid", False):
+            verify_res = extract_script_verification_sheets(
+                script_items=verify_source_items,
+                video_paths=args.videos,
+                output_dir=args.verify_output_dir,
+                clip_ids=modified_new_ids,
+                frames_per_clip=2,
+                cols=2,
+                rows=6,
+                image_format="jpg",
+                jpeg_quality=4,
+            )
+            payload["verify_frames"] = verify_res
+
     _emit(payload)
 
 
@@ -530,6 +908,65 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.add_argument("--narration-copy", default="", help="Optional reviewed narration copy text file to audit 100% OST=0 text preservation")
     p_val.add_argument("--strict-copy", action="store_true", help="Fail validation if normalized OST=0 narration coverage falls outside 98%-102% of --narration-copy")
     p_val.set_defaults(func=cmd_validate_script)
+
+    p_scenes = sub.add_parser("detect-scenes", help="Detect visual scene-cut timestamps via FFmpeg for Stage 4A alignment")
+    p_scenes.add_argument("--video", required=True)
+    p_scenes.add_argument("--threshold", type=float, default=0.35, help="FFmpeg scene score threshold 0.05..0.95 (default 0.35)")
+    p_scenes.add_argument("--min-gap", type=float, default=0.5, help="Minimum gap in seconds between reported cuts (default 0.5)")
+    p_scenes.add_argument("--start", type=float, default=0.0)
+    p_scenes.add_argument("--end", type=float, default=None)
+    p_scenes.add_argument("--output", default="", help="Optional output path (.txt or .json)")
+    p_scenes.set_defaults(func=cmd_detect_scenes)
+
+    p_split = sub.add_parser("split-episode", help="Partition subtitles and narration copy at midpoint for Stage 4A sharding")
+    p_split.add_argument("--subtitles", required=True)
+    p_split.add_argument("--midpoint", required=True, help="Midpoint timestamp in seconds or HH:MM:SS")
+    p_split.add_argument("--output-dir", required=True)
+    p_split.add_argument("--copy", default="", help="Optional narration_copy.txt path to partition cleanly")
+    p_split.add_argument("--copy-split-line", type=int, default=0, help="Optional 1-based line number where copy_part2 starts")
+    p_split.set_defaults(func=cmd_split_episode)
+
+    p_merge = sub.add_parser("merge-scripts", help="Merge sharded script JSONs, renumber _id/OST=1, and optionally validate")
+    p_merge.add_argument("--inputs", nargs="+", required=True)
+    p_merge.add_argument("--output", required=True)
+    p_merge.add_argument("--subtitles", default="")
+    p_merge.add_argument("--videos", nargs="*", default=[])
+    p_merge.add_argument("--narration-copy", default="")
+    p_merge.add_argument("--strict-copy", action="store_true")
+    p_merge.add_argument("--validated-output", default="")
+    p_merge.set_defaults(func=cmd_merge_scripts)
+
+    p_slice = sub.add_parser("slice-verify", help="Partition verify-frames sheets and clip JSON into balanced worker shards")
+    p_slice.add_argument("--script", required=True)
+    p_slice.add_argument("--sheets-dir", required=True)
+    p_slice.add_argument("--output-dir", required=True)
+    p_slice.add_argument("--max-sheets-per-shard", type=int, default=6)
+    p_slice.add_argument("--clips-per-sheet", type=int, default=6)
+    p_slice.set_defaults(func=cmd_slice_verify)
+
+    p_brecheck = sub.add_parser("batch-recheck-sheets", help="Extract multiple mismatch micro-window contact sheets in one CLI call")
+    p_brecheck.add_argument("--video", required=True)
+    p_brecheck.add_argument("--windows-json", required=True)
+    p_brecheck.add_argument("--output-dir", required=True)
+    p_brecheck.add_argument("--subtitles", default="")
+    p_brecheck.add_argument("--cols", type=int, default=2)
+    p_brecheck.add_argument("--rows", type=int, default=6)
+    p_brecheck.add_argument("--tile-width", type=int, default=640)
+    p_brecheck.add_argument("--format", choices=["jpg", "png"], default="jpg")
+    p_brecheck.add_argument("--jpeg-quality", type=int, default=4)
+    p_brecheck.set_defaults(func=cmd_batch_recheck_sheets)
+
+    p_patch = sub.add_parser("apply-patches", help="Apply structured Stage 4C visual-fix JSON patches, re-validate, and re-extract modified clips")
+    p_patch.add_argument("--script", required=True)
+    p_patch.add_argument("--patches", nargs="+", required=True)
+    p_patch.add_argument("--output", required=True)
+    p_patch.add_argument("--subtitles", default="")
+    p_patch.add_argument("--videos", nargs="*", default=[])
+    p_patch.add_argument("--narration-copy", default="")
+    p_patch.add_argument("--strict-copy", action="store_true")
+    p_patch.add_argument("--validated-output", default="")
+    p_patch.add_argument("--verify-output-dir", default="")
+    p_patch.set_defaults(func=cmd_apply_patches)
 
     p_vc = sub.add_parser("voice-config", help="Manage custom user TTS voice configuration")
     p_vc.add_argument("voice_action", choices=["show", "list-engines", "set", "import-from-mimo-env"])
