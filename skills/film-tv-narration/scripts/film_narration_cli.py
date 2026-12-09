@@ -19,7 +19,9 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from jianying_exporter import export_plaintext_jianying_draft  # noqa: E402
 from media_engine import (  # noqa: E402
+    extract_contact_sheets,
     extract_frames,
+    extract_script_verification_sheets,
     probe_video,
     render_narration_video,
 )
@@ -83,10 +85,50 @@ def cmd_extract_frames(args: argparse.Namespace) -> None:
     _emit({"status": "ok", "video": str(Path(args.video).expanduser().resolve()), "frames": frames})
 
 
+def cmd_extract_sheets(args: argparse.Namespace) -> None:
+    timestamps = [float(t.strip()) for t in args.timestamps.split(",") if t.strip()] if args.timestamps else None
+    sheets = extract_contact_sheets(
+        args.video,
+        args.output_dir,
+        timestamps=timestamps,
+        interval_seconds=args.interval,
+        start_seconds=args.start,
+        end_seconds=args.end,
+        cols=args.cols,
+        rows=args.rows,
+        subtitles_path=args.subtitles,
+        tile_width=args.tile_width,
+    )
+    _emit({"status": "ok", "video": str(Path(args.video).expanduser().resolve()), "sheets": sheets})
+
+
+def cmd_verify_frames(args: argparse.Namespace) -> None:
+    script_path = Path(args.script).expanduser().resolve()
+    if not script_path.exists():
+        _emit({"status": "error", "message": f"Script file not found: {args.script}"}, exit_code=1)
+    script_items = _extract_script_items(json.loads(script_path.read_text(encoding="utf-8")))
+    clip_ids = [int(c.strip()) for c in args.clip_ids.split(",") if c.strip()] if args.clip_ids else None
+    result = extract_script_verification_sheets(
+        script_items=script_items,
+        video_paths=args.videos,
+        output_dir=args.output_dir,
+        clip_ids=clip_ids,
+        frames_per_clip=args.frames_per_clip,
+        cols=args.cols,
+        rows=args.rows,
+        tile_width=args.tile_width,
+    )
+    _emit({"status": "ok", "script": str(script_path), **result})
+
+
 def cmd_prepare_subtitles(args: argparse.Namespace) -> None:
     video_paths = [str(Path(v).expanduser().resolve()) for v in (args.videos or [])]
     subtitle_paths = [str(Path(s).expanduser().resolve()) for s in args.subtitles]
-    combined = combine_subtitles(subtitle_paths, video_paths)
+    combined = combine_subtitles(
+        subtitle_paths,
+        video_paths,
+        strip_tags=not bool(getattr(args, "keep_tags", False)),
+    )
     out_path = Path(args.output).expanduser().resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(combined, encoding="utf-8")
@@ -316,6 +358,21 @@ def _run_render_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             pitch=pitch,
         )
 
+    reuse_tts_map: Dict[str, Path] = {}
+    reuse_script_arg = getattr(args, "reuse_tts_script", "")
+    reuse_dir_arg = getattr(args, "reuse_tts_dir", "")
+    if reuse_script_arg and reuse_dir_arg:
+        old_script_path = Path(reuse_script_arg).expanduser().resolve()
+        old_tts_dir = Path(reuse_dir_arg).expanduser().resolve()
+        if old_script_path.exists() and old_tts_dir.exists():
+            old_items = _extract_script_items(json.loads(old_script_path.read_text(encoding="utf-8")))
+            for old_idx, old_item in enumerate(old_items, start=1):
+                if int(old_item.get("OST", 0)) == 0:
+                    old_text = str(old_item.get("narration") or "").strip()
+                    old_mp3 = old_tts_dir / f"tts_{old_idx:04d}.mp3"
+                    if old_text and old_mp3.exists() and old_mp3.stat().st_size > 0:
+                        reuse_tts_map[old_text] = old_mp3
+
     result = render_narration_video(
         script_items=script_items,
         video_paths=video_paths,
@@ -331,9 +388,11 @@ def _run_render_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
         subtitle_enabled=not bool(getattr(args, "no_subtitles", False)),
         subtitle_mask_enabled=bool(getattr(args, "subtitle_mask", False)),
         font_name=getattr(args, "font_name", "Hiragino Sans GB"),
-        font_size=int(getattr(args, "font_size", 18)),
+        font_size=int(getattr(args, "font_size", 0)),
         threads=int(getattr(args, "threads", 0)),
         no_upscale=bool(getattr(args, "no_upscale", False)),
+        video_y=getattr(args, "video_y", None),
+        reuse_tts_map=reuse_tts_map or None,
     )
     result["tts_engine"] = engine_id
     result["voice_name"] = voice_name
@@ -373,10 +432,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_frames.add_argument("--count", type=int, default=6)
     p_frames.set_defaults(func=cmd_extract_frames)
 
+    p_sheets = sub.add_parser("extract-sheets", help="Extract lossless tiled PNG contact sheets with timestamps & subtitles")
+    p_sheets.add_argument("--video", required=True)
+    p_sheets.add_argument("--output-dir", required=True)
+    p_sheets.add_argument("--timestamps", default="", help="Comma-separated seconds (e.g. 12.5,45,120)")
+    p_sheets.add_argument("--interval", type=float, default=None, help="Fixed interval in seconds")
+    p_sheets.add_argument("--start", type=float, default=0.0)
+    p_sheets.add_argument("--end", type=float, default=None)
+    p_sheets.add_argument("--cols", type=int, default=2)
+    p_sheets.add_argument("--rows", type=int, default=3)
+    p_sheets.add_argument("--subtitles", default="", help="Optional SRT or combined_subtitles.txt path")
+    p_sheets.add_argument("--tile-width", type=int, default=640)
+    p_sheets.set_defaults(func=cmd_extract_sheets)
+
+    p_verify = sub.add_parser(
+        "verify-frames",
+        help="Extract script-driven lossless PNG contact sheets to visually verify every clip before rendering",
+    )
+    p_verify.add_argument("--script", required=True)
+    p_verify.add_argument("--videos", nargs="+", required=True)
+    p_verify.add_argument("--output-dir", required=True)
+    p_verify.add_argument("--clip-ids", default="", help="Optional comma-separated clip _ids to spot-check (e.g. 3,7,12)")
+    p_verify.add_argument("--frames-per-clip", type=int, default=2)
+    p_verify.add_argument("--cols", type=int, default=2)
+    p_verify.add_argument("--rows", type=int, default=3)
+    p_verify.add_argument("--tile-width", type=int, default=640)
+    p_verify.set_defaults(func=cmd_verify_frames)
+
     p_prep = sub.add_parser("prepare-subtitles", help="Merge one or more SRT files into multi-video format")
     p_prep.add_argument("--videos", nargs="*", default=[])
     p_prep.add_argument("--subtitles", nargs="+", required=True)
     p_prep.add_argument("--output", required=True)
+    p_prep.add_argument("--keep-tags", action="store_true", help="Keep raw HTML/ASS tags instead of stripping them")
     p_prep.set_defaults(func=cmd_prepare_subtitles)
 
     p_asr = sub.add_parser("transcribe", help="Transcribe videos to SRT using MiMo ASR, local FunASR, or FireRedASR")
@@ -445,9 +532,17 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--no-subtitles", action="store_true")
         p.add_argument("--subtitle-mask", action="store_true")
         p.add_argument("--font-name", default="Hiragino Sans GB")
-        p.add_argument("--font-size", type=int, default=18)
+        p.add_argument(
+            "--font-size",
+            type=int,
+            default=0,
+            help="ASS font size in px (0 = auto-scale by resolution height: ~24px@576p, ~30px@720p, ~45px@1080p)",
+        )
         p.add_argument("--threads", type=int, default=0)
         p.add_argument("--no-upscale", action="store_true")
+        p.add_argument("--video-y", type=int, default=None)
+        p.add_argument("--reuse-tts-script", default="")
+        p.add_argument("--reuse-tts-dir", default="")
         if needs_draft:
             p.add_argument("--draft-dir", required=True)
             p.add_argument("--draft-name", default="")

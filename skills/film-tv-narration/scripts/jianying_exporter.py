@@ -84,6 +84,9 @@ def export_plaintext_jianying_draft(
             }
         )
 
+        raw_tts_ms = int(clip.get("tts_dur_ms") or 0)
+        tts_dur_us = min(dur_us, _us(raw_tts_ms)) if raw_tts_ms > 0 else dur_us
+
         tts_path = str(clip.get("tts_path") or "").strip()
         if tts_path and Path(tts_path).exists():
             src_audio = Path(tts_path).expanduser().resolve()
@@ -96,15 +99,15 @@ def export_plaintext_jianying_draft(
                     "type": "extract_music",
                     "path": str(dst_audio),
                     "name": dst_audio.name,
-                    "duration": dur_us,
+                    "duration": tts_dur_us,
                 }
             )
             audio_segments.append(
                 {
                     "id": str(uuid.uuid4()).upper(),
                     "material_id": a_mat_id,
-                    "source_timerange": {"start": 0, "duration": dur_us},
-                    "target_timerange": {"start": start_us, "duration": dur_us},
+                    "source_timerange": {"start": 0, "duration": tts_dur_us},
+                    "target_timerange": {"start": start_us, "duration": tts_dur_us},
                     "volume": 1.0,
                 }
             )
@@ -123,7 +126,7 @@ def export_plaintext_jianying_draft(
                 {
                     "id": str(uuid.uuid4()).upper(),
                     "material_id": t_mat_id,
-                    "target_timerange": {"start": start_us, "duration": dur_us},
+                    "target_timerange": {"start": start_us, "duration": tts_dur_us},
                 }
             )
 

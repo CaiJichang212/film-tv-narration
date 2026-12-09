@@ -26,6 +26,15 @@ VIDEO_HEADER_RE = re.compile(r"^#\s*视频\s*(?P<video_id>\d+)(?:\s*[:：]\s*(?P
 NARRATION_CHARS_PER_SECOND = 5.0
 NARRATION_DURATION_TOLERANCE_SECONDS = 0.5
 PUBLIC_SCRIPT_FIELDS = ["_id", "video_id", "video_name", "timestamp", "picture", "narration", "OST"]
+_HTML_TAG_RE = re.compile(r"</?[a-zA-Z][^>]*>")
+_ASS_OVERRIDE_RE = re.compile(r"\{\\[^}]*\}")
+
+
+def strip_subtitle_markup(text: str) -> str:
+    """Remove HTML (<font ...>, <i>, <b>) and ASS ({\\...}) inline styling tags from subtitle text."""
+    cleaned = _HTML_TAG_RE.sub("", str(text or ""))
+    cleaned = _ASS_OVERRIDE_RE.sub("", cleaned)
+    return cleaned
 
 
 @dataclass(frozen=True)
@@ -84,7 +93,12 @@ def parse_script_timestamp_range(timestamp_range: str) -> Tuple[int, int, str]:
     return start, end, f"{ms_to_timestamp(start)}-{ms_to_timestamp(end)}"
 
 
-def combine_subtitles(subtitle_paths: Sequence[str], video_paths: Optional[Sequence[str]] = None) -> str:
+def combine_subtitles(
+    subtitle_paths: Sequence[str],
+    video_paths: Optional[Sequence[str]] = None,
+    *,
+    strip_tags: bool = True,
+) -> str:
     """Combine one or more SRT files into multi-video '# 视频 N: filename' sections."""
     vpaths = [str(p).strip() for p in (video_paths or []) if str(p).strip()]
     sections: List[str] = []
@@ -92,6 +106,8 @@ def combine_subtitles(subtitle_paths: Sequence[str], video_paths: Optional[Seque
         if not os.path.exists(sub_path):
             raise FileNotFoundError(f"Subtitle file not found: {sub_path}")
         content = read_subtitle_text(sub_path).strip()
+        if strip_tags:
+            content = strip_subtitle_markup(content).strip()
         video_path = vpaths[index - 1] if index <= len(vpaths) else ""
         if video_path:
             header = f"# 视频 {index}: {os.path.basename(video_path)}\n字幕文件: {os.path.basename(sub_path)}"
@@ -157,13 +173,14 @@ def build_subtitle_index(
                 text_lines.append(lines[i].strip())
                 i += 1
             if end_ms > start_ms:
+                clean_text = strip_subtitle_markup(" ".join(text_lines)).strip()
                 cues.append(
                     SubtitleCue(
                         video_id=video_id,
                         video_name=video_name,
                         start_ms=start_ms,
                         end_ms=end_ms,
-                        text=" ".join(text_lines).strip(),
+                        text=clean_text,
                         timestamp=f"{ms_to_timestamp(start_ms)}-{ms_to_timestamp(end_ms)}",
                     )
                 )

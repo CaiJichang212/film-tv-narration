@@ -23,6 +23,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import jianying_exporter  # noqa: E402
 import media_engine  # noqa: E402
+import subtitle_engine  # noqa: E402
 import tts_engine  # noqa: E402
 import voice_profile  # noqa: E402
 
@@ -323,3 +324,299 @@ def test_standalone_ffmpeg_render_and_jianying_export(tmp_path: Path):
     assert draft["video_clip_count"] == 2
     assert draft["audio_clip_count"] == 1
     assert draft["subtitle_count"] == 1
+
+
+def test_ost0_short_tts_trims_clip_and_syncs_subtitles(tmp_path):
+    """Regression test: when script window >> TTS duration, OST=0 must trim to TTS duration with no silent tail."""
+    src_video = tmp_path / "long_sample.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=navy:s=640x360:d=8",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=8",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            str(src_video),
+        ],
+        capture_output=True,
+        check=True,
+    )
+
+    def _short_tts(_text: str, out_file: Path) -> Path:
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=520:duration=1.8",
+                "-c:a",
+                "libmp3lame",
+                str(out_file),
+            ],
+            capture_output=True,
+            check=True,
+        )
+        return out_file
+
+    script_items = [
+        {
+            "_id": 1,
+            "video_id": 1,
+            "video_name": "long_sample.mp4",
+            "timestamp": "00:00:00,000-00:00:06,000",
+            "picture": "超市鱼档",
+            "narration": "可转到白天，一位老爷子陪老伴在超市等打折鱼，从八点半等到九点。",
+            "OST": 0,
+        },
+        {
+            "_id": 2,
+            "video_id": 1,
+            "video_name": "long_sample.mp4",
+            "timestamp": "00:00:06,000-00:00:07,500",
+            "picture": "原片对话",
+            "narration": "播放原片+2",
+            "OST": 1,
+        },
+    ]
+
+    render_out = tmp_path / "synced.mp4"
+    res = media_engine.render_narration_video(
+        script_items=script_items,
+        video_paths=[str(src_video)],
+        output_video_path=render_out,
+        work_dir=tmp_path / "work_sync",
+        tts_synthesizer=_short_tts,
+        aspect="16:9",
+        quality="480p",
+        subtitle_enabled=True,
+    )
+    clip1 = res["clips"][0]
+    # Clip 1 must match ~1.8s TTS duration, NOT the 6.0s script window
+    assert 1500 <= clip1["duration_ms"] <= 2200
+    assert 1500 <= clip1["tts_dur_ms"] <= 2100
+    assert abs(clip1["duration_ms"] - clip1["tts_dur_ms"]) <= 200
+
+    # Subtitle cues must finish at clip1's TTS end (~1.8s), never stretching to 6.0s
+    srt_cues = subtitle_engine.build_subtitle_index(Path(res["subtitle_path"]).read_text(encoding="utf-8"))
+    assert len(srt_cues) == 2
+    assert srt_cues[0].start_ms == 0
+    assert srt_cues[-1].end_ms <= clip1["tts_dur_ms"] + 50
+
+
+def test_split_subtitle_cues_snaps_to_acoustic_silence():
+    text = "可转到白天，一位老爷子陪老伴在超市等打折鱼，从八点半等到九点。"
+    # Real silence intervals from MiMo TTS (total 5474ms; pause before "从八点半等到九点" at 3377..3693ms)
+    silences = [(771, 1038), (3377, 3693), (4368, 4626)]
+    cues = media_engine._split_subtitle_cues(10000, 15474, text, silences_ms=silences)
+    assert len(cues) == 2
+    assert cues[0][0] == 10000
+    assert cues[0][1] == 10000 + (3377 + 3693) // 2
+    assert cues[1][0] == cues[0][1]
+    assert cues[1][1] == 15474
+    assert "打折鱼" in cues[0][2]
+    assert "从八点半等到九点" in cues[1][2]
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not available")
+def test_cli_verify_frames_script_sheets_and_clip_filter(tmp_path: Path):
+    src_video = tmp_path / "ep2.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=darkgreen:s=640x360:d=6:r=25",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(src_video),
+        ],
+        capture_output=True,
+        check=True,
+    )
+
+    script_path = tmp_path / "script_validated.json"
+    script_path.write_text(
+        json.dumps(
+            [
+                {
+                    "_id": 1,
+                    "video_id": 1,
+                    "video_name": "ep2.mp4",
+                    "timestamp": "00:00:00,000-00:00:02,500",
+                    "picture": "主角推门进入办公室",
+                    "narration": "他刚推开办公室的门，就察觉到气氛不对。",
+                    "OST": 0,
+                },
+                {
+                    "_id": 2,
+                    "video_id": 1,
+                    "video_name": "ep2.mp4",
+                    "timestamp": "00:00:03,000-00:00:05,500",
+                    "picture": "反派冷笑摊牌",
+                    "narration": "播放原片+2",
+                    "OST": 1,
+                },
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "verify_sheets"
+    code, payload = _run_cli(
+        "verify-frames",
+        "--script",
+        str(script_path),
+        "--videos",
+        str(src_video),
+        "--output-dir",
+        str(out_dir),
+        "--frames-per-clip",
+        "2",
+        cwd=tmp_path,
+    )
+    assert code == 0 and payload["status"] == "ok"
+    assert payload["clip_count"] == 2
+    assert payload["sheet_count"] == 1
+    sheet_file = Path(payload["sheets"][0]["sheet_path"])
+    assert sheet_file.exists() and sheet_file.stat().st_size > 0
+    clip_entries = payload["sheets"][0]["clips"]
+    assert len(clip_entries) == 4
+    # OST=0 header uses narration snippet; OST=1 header uses picture snippet
+    assert "办公室" in clip_entries[0]["label"]
+    assert "反派冷笑摊牌" in clip_entries[2]["label"]
+
+    # Spot-check filtering by --clip-ids
+    out_dir_filtered = tmp_path / "verify_filtered"
+    code2, payload2 = _run_cli(
+        "verify-frames",
+        "--script",
+        str(script_path),
+        "--videos",
+        str(src_video),
+        "--output-dir",
+        str(out_dir_filtered),
+        "--clip-ids",
+        "2",
+        cwd=tmp_path,
+    )
+    assert code2 == 0 and payload2["clip_count"] == 1
+    assert all(c["_id"] == 2 for c in payload2["sheets"][0]["clips"])
+
+
+def test_strip_subtitle_markup_and_prepare_subtitles(tmp_path: Path):
+    raw_srt = tmp_path / "styled.srt"
+    raw_srt.write_text(
+        '1\n00:00:01,000 --> 00:00:03,000\n<font face="Noto Sans S Chinese Regular" size="22">{\\an8}你好世界</font>\n',
+        encoding="utf-8",
+    )
+    combined = subtitle_engine.combine_subtitles([str(raw_srt)], ["ep1.mp4"])
+    assert "<font" not in combined
+    assert "{\\an8}" not in combined
+    assert "你好世界" in combined
+
+    cues = subtitle_engine.build_subtitle_index(raw_srt.read_text(encoding="utf-8"), ["ep1.mp4"])
+    assert len(cues) == 1
+    assert cues[0].text == "你好世界"
+
+
+def test_resolution_aware_subtitle_layout_and_sync_audit(tmp_path: Path):
+    fs_576, mv_576, _, mc_land = media_engine._resolve_subtitle_layout(1024, 576, 0)
+    fs_1080, mv_1080, _, _ = media_engine._resolve_subtitle_layout(1920, 1080, 0)
+    fs_port, _, _, mc_port = media_engine._resolve_subtitle_layout(1080, 1920, 0)
+    fs_fixed, _, _, _ = media_engine._resolve_subtitle_layout(1920, 1080, 28)
+
+    assert fs_576 == 24
+    assert fs_1080 == 45
+    assert mv_1080 > mv_576
+    assert mc_land == 24
+    assert mc_port == 16
+    assert fs_port == 45
+    assert fs_fixed == 28
+
+    # Render a minimal video and verify built-in sync_audit payload
+    src_video = tmp_path / "src_audit.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=navy:s=640x360:d=5:r=25",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=5",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(src_video),
+        ],
+        capture_output=True,
+        check=True,
+    )
+
+    def _fake_tts(text: str, out_path: Path) -> Path:
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=520:duration=1.5",
+                "-c:a",
+                "libmp3lame",
+                str(out_path),
+            ],
+            capture_output=True,
+            check=True,
+        )
+        return out_path
+
+    res = media_engine.render_narration_video(
+        script_items=[
+            {
+                "_id": 1,
+                "video_id": 1,
+                "video_name": "src_audit.mp4",
+                "timestamp": "00:00:00,000-00:00:04,500",
+                "picture": "测试画面",
+                "narration": "测试字幕与音频同步审计。",
+                "OST": 0,
+            }
+        ],
+        video_paths=[str(src_video)],
+        output_video_path=tmp_path / "out_audit.mp4",
+        work_dir=tmp_path / "work_audit",
+        tts_synthesizer=_fake_tts,
+        aspect="16:9",
+        quality="576p",
+        font_size=0,
+    )
+    assert res["font_size_effective"] == 24
+    assert res["sync_audit"]["passed"] is True
+    assert res["sync_audit"]["ost0_tail_gap_over_500ms_count"] == 0
+    assert res["sync_audit"]["av_delta_seconds"] <= 0.25

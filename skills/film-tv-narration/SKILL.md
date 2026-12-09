@@ -21,6 +21,8 @@ uv run --project "<PLUGIN_DIR>" python \
   <subcommand> [args...]
 ```
 
+> **macOS Sandbox Note**: Inside Antigravity's macOS sandbox, `uv run` may panic in `SystemConfiguration` (`exit 101`). If that happens, invoke `<PLUGIN_DIR>/.venv/bin/python` (or workspace `.venv/bin/python`) directly. Commands that access files outside the workspace, call cloud TTS APIs, or use `h264_videotoolbox` hardware encoding require `BypassSandbox: true`. See [references/troubleshooting-and-best-practices.md](./references/troubleshooting-and-best-practices.md) for the full operational playbook.
+
 Store intermediate files for a run (combined subtitles, plot analysis, narration copy, clip JSON, sampled keyframes, rendered clips) in a dedicated working directory (e.g. `<output_dir>/work_<timestamp>/`).
 
 ## Fixed Task-to-Model Routing (Swarm Authorization)
@@ -52,7 +54,8 @@ Confirm with the user (using sensible defaults if they want to start right away)
 - **Narration Language (`narration_language`)**: default `简体中文（中国）`
 - **Target Word Count (`narration_word_count`)**: `100`–`5000` (default `500`)
 - **Original Sound Ratio (`original_sound_ratio`)**: `0`–`90` in steps of 10 (default `30`%)
-- **Output Settings**: aspect ratio (`16:9` / `9:16` / `1:1`), quality (`480p`–`2160p`), subtitle mask (optional), local BGM file (optional), Jianying draft export (optional)
+- **Output Settings**: aspect ratio (`16:9` / `9:16` / `1:1`), quality (`480p` / `576p` / `720p` / `1080p` / `1440p` / `2160p`), optional `--video-y` vertical offset, `--font-size` (`0` = auto-scale by resolution height), subtitle mask (optional), local BGM file (optional), Jianying draft export (optional).
+  - *Ultrawide TV drama tip*: For `2.37:1` / `576P` sources (e.g. `864×364`), prefer `--aspect 16:9 --quality 576p --video-y 64` (avoid `--no-upscale` in `720p`/`1080p`, which creates 4-sided black bars) so the picture fills full `1024×432` width with a clean `80 px` bottom subtitle strip.
 
 Run `voice-config show` to check the active TTS engine:
 - If `<PLUGIN_DIR>/config/mimo_tts.env` (or `~/.config/video-recap/config.env` or `MIMO_TTS_API_KEY`) is configured, `mimo_tts` (`mimo-v2.5-tts`) is selected automatically by default.
@@ -66,7 +69,7 @@ Run `voice-config show` to check the active TTS engine:
    - Otherwise, run `transcribe --videos ... --backend <mimo|local|firered> --output-dir <work_dir>/subtitles` and then `prepare-subtitles`.
    - If subtitles have ASR typos or need translation to match `narration_language`, dispatch `srt-helper` (`Gemini 4 Hydrogen (Low)`) to clean/translate the SRT while preserving timestamps.
 3. **Optional Multimodal Spot-Check**:
-   - When visual details (character appearance, key props, on-screen text, or ad/intro boundaries) are ambiguous in subtitles, run `extract-frames --video <v> --timestamps <t1,t2,...> --output-dir <work_dir>/frames` and dispatch `frame-checker` (`Gemini 4 Neon (Low)`) to inspect the extracted JPGs with `read_file`.
+   - When visual details (character appearance, key props, on-screen text, or ad/intro/outro boundaries) are ambiguous in subtitles, run `extract-sheets --video <v> --interval <sec> --subtitles <work_dir>/combined_subtitles.txt --output-dir <work_dir>/overview_sheets` (or `extract-frames --video <v> --timestamps <t1,t2,...> --output-dir <work_dir>/frames`) and dispatch `frame-checker` (`Gemini 4 Neon (Low)`) to inspect the extracted images with `read_file`.
 
 ### Stage 2: Plot Analysis (`Gemini 4 Neon (High)`)
 1. If web background is enabled and `drama_name` is provided, **do NOT use Tavily** (`tavily_search.py` / `tavily_api_key`). Always use **Antigravity's built-in `search_web` tool** to gather public synopsis, official character names, and background context, and save concise findings to `<work_dir>/web_context.txt`.
@@ -77,7 +80,7 @@ Run `voice-config show` to check the active TTS engine:
 1. Dispatch `copywriter` (`Claude Sonnet 5.5 (High)`) with the `narration_copy` rules from [references/prompt-templates.md](./references/prompt-templates.md), `<work_dir>/plot_analysis.md`, `<work_dir>/combined_subtitles.txt`, `drama_name`, `drama_genre`, `narration_language`, and `narration_word_count`. Have it write plain text narration copy to `<work_dir>/narration_copy.txt`.
 2. **Human Checkpoint 2**: Present `<work_dir>/narration_copy.txt` to the user for review or wording tweaks.
 
-### Stage 4: Script Matching & Deterministic Validation Loop (`Claude Sonnet 5.5 (Medium)` + `Gemini 4 Hydrogen (Medium)`)
+### Stage 4: Script Matching, Deterministic Validation & Mandatory Visual Scene Verification (`Claude Sonnet 5.5 (Medium)` + `Gemini 4 Hydrogen (Medium)` + `Gemini 4 Neon (Low)`)
 1. Dispatch `script-matcher` (`Claude Sonnet 5.5 (Medium)`) with the `script_matching` rules from [references/prompt-templates.md](./references/prompt-templates.md), `<work_dir>/plot_analysis.md`, `<work_dir>/narration_copy.txt`, `<work_dir>/combined_subtitles.txt`, and `original_sound_ratio`. Have it write strict JSON to `<work_dir>/script_raw.json`.
 2. Run deterministic validation:
    ```bash
@@ -91,10 +94,37 @@ Run `voice-config show` to check the active TTS engine:
    - Round 1: dispatch `script-repairer` (`Gemini 4 Hydrogen (Medium)`) with `script_repair` rules, the validation errors JSON, and the invalid script.
    - Round 2–3 (if still invalid): escalate to `Claude Sonnet 5.5 (High)` to fix remaining structural/timing errors.
    - Re-run `validate-script` until `"valid": true`.
-4. **Human Checkpoint 3**: Show the validated clip count, estimated duration, OST ratio, clickable link to `<work_dir>/script_validated.json`, and active voice configuration (`voice-config show`). Offer `test-tts` preview if desired.
+4. **Mandatory Visual Scene Verification Gate (`verify-frames` + `frame-checker`)**:
+   - Never skip directly from `validate-script` to `render`. Run:
+     ```bash
+     film_narration_cli.py verify-frames \
+       --script <work_dir>/script_validated.json \
+       --videos <v1> [v2 ...] \
+       --output-dir <work_dir>/verify_sheets
+     ```
+   - Dispatch `frame-checker` (`Gemini 4 Neon (Low)`) with the `visual_verification` rules from [references/prompt-templates.md](./references/prompt-templates.md), `<work_dir>/script_validated.json`, and all generated `verify_sheet_*.png` paths so it inspects every clip's actual frames with `read_file`.
+   - If any clip is flagged `MISMATCH` (wrong scene/character, intro/outro/credits/ad/black frame, or target scene only appearing at the tail of an `OST=0` clip):
+     1. Run `extract-sheets --video <v> --start <s1> --end <s2> --interval 3 --subtitles <work_dir>/combined_subtitles.txt --output-dir <work_dir>/recheck_sheets` around the target plot segment so `frame-checker` can identify exact matching timestamps.
+     2. Update the mismatched clip timestamps/descriptions, re-run `validate-script`, and re-verify the modified clips with `verify-frames --clip-ids <fixed_ids> ...` + `frame-checker` until all clips pass.
+5. **Human Checkpoint 3**: Show the validated clip count, visual verification pass status (e.g., `N/N clips visually verified`), estimated duration, OST ratio, clickable link to `<work_dir>/script_validated.json`, and active voice configuration (`voice-config show`). Offer `test-tts` preview if desired.
 
-### Stage 5: Render Final Video
-Run `film_narration_cli.py render --script <work_dir>/script_validated.json --videos <v1> [v2 ...] --output <work_dir>/final_narration.mp4 --aspect <16:9|9:16> --quality <480p|720p|1080p|1440p|2160p>` (plus optional `--subtitle-mask`, `--bgm-file`, or per-run `--tts-engine` / `--voice-name` overrides). Report the rendered video path with a clickable `file://` link.
+### Stage 5: Render Final Video & Mandatory Post-Render Verification
+1. Run `film_narration_cli.py render`:
+   ```bash
+   film_narration_cli.py render \
+     --script <work_dir>/script_validated.json \
+     --videos <v1> [v2 ...] \
+     --output <work_dir>/final_narration.mp4 \
+     --aspect <16:9|9:16|1:1> \
+     --quality <480p|576p|720p|1080p|1440p|2160p> \
+     [--video-y <px>] [--font-size 0] [--subtitle-mask] [--bgm-file <path>] \
+     [--reuse-tts-script <prev_script.json> --reuse-tts-dir <prev_work>/tts_audio]
+   ```
+   - On iterative fixes (`v2`, `v3`, ...), **never overwrite** prior output files; use a new output filename and pass `--reuse-tts-script` + `--reuse-tts-dir` to reuse unchanged TTS audio with zero extra API calls.
+2. **Mandatory Post-Render Verification Gate**:
+   - Inspect `sync_audit` in the `render` JSON output and confirm `passed: true` (`av_delta_seconds <= 0.25` and `ost0_tail_gap_over_500ms_count == 0`).
+   - Run `extract-sheets --video <work_dir>/final_narration.mp4 --timestamps <sample_ts> --subtitles <work_dir>/render_build/narration.srt --output-dir <work_dir>/verify_render` covering representative `OST=0` and `OST=1` moments, and inspect the generated PNG(s) with `read_file` to verify CJK subtitle glyph rendering (no tofu boxes), framing/black bars, and subtitle-to-scene sync.
+   - Report the rendered video path with a clickable `file://` link along with resolution, duration, and verification summary.
 
 ### Stage 6 (Optional): Export Jianying Draft
 If the user requests a Jianying draft, run `film_narration_cli.py export-jianying --script <work_dir>/script_validated.json --videos ... --draft-dir <jianying_draft_folder> --draft-name <name>` and report the exported draft path.
