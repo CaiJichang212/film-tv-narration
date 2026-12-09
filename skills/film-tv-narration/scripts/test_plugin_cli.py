@@ -220,6 +220,63 @@ def test_cli_validate_script_and_voice_config(tmp_path: Path):
     )
     assert code == 0 and val["valid"] is True and cleaned.exists()
 
+    # Verify --narration-copy exact match and --strict-copy failure when text is dropped
+    copy_exact = tmp_path / "copy_exact.txt"
+    copy_exact.write_text("他以为自己逃出了那间房。\n", encoding="utf-8")
+    code_exact, val_exact = _run_cli(
+        "validate-script",
+        "--script",
+        str(valid_script),
+        "--subtitles",
+        str(combined),
+        "--videos",
+        str(tmp_path / "ep1.mp4"),
+        "--narration-copy",
+        str(copy_exact),
+        "--strict-copy",
+        cwd=tmp_path,
+    )
+    assert code_exact == 0 and val_exact["valid"] is True
+    assert val_exact["narration_copy_audit"]["exact_match"] is True
+    assert val_exact["narration_copy_audit"]["coverage_ratio"] == 1.0
+
+    copy_longer = tmp_path / "copy_longer.txt"
+    copy_longer.write_text("他以为自己逃出了那间房。可门外的脚步声却越来越近，彻底断绝了退路。\n", encoding="utf-8")
+    code_warn, val_warn = _run_cli(
+        "validate-script",
+        "--script",
+        str(valid_script),
+        "--subtitles",
+        str(combined),
+        "--videos",
+        str(tmp_path / "ep1.mp4"),
+        "--narration-copy",
+        str(copy_longer),
+        cwd=tmp_path,
+    )
+    assert code_warn == 0 and val_warn["valid"] is True
+    assert val_warn["narration_copy_audit"]["exact_match"] is False
+    assert val_warn["narration_copy_audit"]["warning"]
+
+    strict_out = tmp_path / "strict_should_not_write.json"
+    code_strict, val_strict = _run_cli(
+        "validate-script",
+        "--script",
+        str(valid_script),
+        "--subtitles",
+        str(combined),
+        "--videos",
+        str(tmp_path / "ep1.mp4"),
+        "--narration-copy",
+        str(copy_longer),
+        "--strict-copy",
+        "--output",
+        str(strict_out),
+        cwd=tmp_path,
+    )
+    assert code_strict == 0 and val_strict["valid"] is False
+    assert not strict_out.exists()
+
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not available")
 def test_standalone_ffmpeg_render_and_jianying_export(tmp_path: Path):
@@ -520,6 +577,51 @@ def test_cli_verify_frames_script_sheets_and_clip_filter(tmp_path: Path):
     )
     assert code2 == 0 and payload2["clip_count"] == 1
     assert all(c["_id"] == 2 for c in payload2["sheets"][0]["clips"])
+    assert Path(payload["sheets"][0]["sheet_path"]).suffix == ".jpg"
+
+    # Explicit --format png backward compatibility on verify-frames & extract-sheets
+    out_dir_png = tmp_path / "verify_png"
+    code3, payload3 = _run_cli(
+        "verify-frames",
+        "--script",
+        str(script_path),
+        "--videos",
+        str(src_video),
+        "--output-dir",
+        str(out_dir_png),
+        "--format",
+        "png",
+        cwd=tmp_path,
+    )
+    assert code3 == 0 and Path(payload3["sheets"][0]["sheet_path"]).suffix == ".png"
+
+    sheets_jpg = tmp_path / "sheets_jpg"
+    code4, payload4 = _run_cli(
+        "extract-sheets",
+        "--video",
+        str(src_video),
+        "--timestamps",
+        "1.0,2.5",
+        "--output-dir",
+        str(sheets_jpg),
+        cwd=tmp_path,
+    )
+    assert code4 == 0 and Path(payload4["sheets"][0]["sheet_path"]).suffix == ".jpg"
+
+    sheets_png = tmp_path / "sheets_png"
+    code5, payload5 = _run_cli(
+        "extract-sheets",
+        "--video",
+        str(src_video),
+        "--timestamps",
+        "1.0,2.5",
+        "--output-dir",
+        str(sheets_png),
+        "--format",
+        "png",
+        cwd=tmp_path,
+    )
+    assert code5 == 0 and Path(payload5["sheets"][0]["sheet_path"]).suffix == ".png"
 
 
 def test_strip_subtitle_markup_and_prepare_subtitles(tmp_path: Path):

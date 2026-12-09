@@ -72,3 +72,29 @@ Distilled from real-world end-to-end production runs (including multi-round visu
    - Never overwrite a previous delivery (name iterations `...-v2.mp4`, `...-v3.mp4` with separate `--work-dir render_build_v2`).
    - Pass `--reuse-tts-script <prev_script.json> --reuse-tts-dir <prev_work>/tts_audio` to reuse unchanged TTS audio files with zero extra API calls.
    - For **subtitle-only or style-only fixes** (font, size, margin) where clips and audio are unchanged, re-burn `narration.ass` directly onto `render_build/merged_raw.mp4` with `-c:a copy` and hardware encoding (~1 min for a 15-min video).
+
+---
+
+## 5. Swarm Stability, Lightweight Sharding & Multi-Round QA Playbook
+
+Distilled from complex multi-timeline episode production (flashbacks + dense cross-cuts + 120+ clips + user-annotated screenshot enrichment):
+
+1. **Multimodal Worker Stalls on Large PNGs + Full Subtitles**:
+   - **Symptom**: A single visual worker hangs or times out when asked to read 20–40 raw 2–3 MB PNGs alongside a 3,000-line `combined_subtitles.txt`.
+   - **Fix**: `extract-sheets` and `verify-frames` default to compact FFmpeg `--format jpg` (`--rows 6` on `verify-frames`, cutting ~42 PNGs down to ~21 JPEGs). Partition verification across **2–3 parallel shards** (`vf-check-1..3`), giving each worker **`≤ 6–8` compact JPEGs** and its clip JSON slice only—**never** attach full multi-thousand-line subtitles to visual workers.
+2. **Plugin `.venv` Pure-FFmpeg Boundary (No `PIL`/`Pillow`)**:
+   - **Symptom**: Ad-hoc image-packing scripts executed with `<PLUGIN_DIR>/.venv/bin/python` fail with `ModuleNotFoundError: No module named 'PIL'`.
+   - **Fix**: The plugin's `pyproject.toml` intentionally keeps zero Pillow dependency and uses pure FFmpeg (`mjpeg -q:v 4`, `xstack`). Always rely on `film_narration_cli.py extract-sheets --format jpg` and `verify-frames --format jpg` rather than writing Pillow helpers inside plugin workflows.
+3. **Worker `PERMISSION_DENIED (403)` & Killed Roster Name Collision**:
+   - **Symptom**: A swarm worker fails at launch with `PERMISSION_DENIED (403)` on a specific model tier, or `swarm(action="add")` errors with `the swarm already has a member named "<name>"` after killing a previous worker.
+   - **Fix**: Switch immediately along the cost-safe fallback chain in `model-routing.md` (e.g., `Gemini 4 Neon (Low)` -> `Gemini 4 Hydrogen (Medium)`) and inform the user. Never reuse a killed worker's exact name—always append a version or shard suffix (`frame-checker-2`, `copywriter-v2`, `vc-shard-1..3`).
+4. **Long-Episode `script-matcher` EOF / Timeout**:
+   - **Symptom**: On 3,500+ char scripts (`100+` clips), a single `script-matcher` pass reading full copy + full 3,000-line subtitles + visual logs can stall or hit output limits.
+   - **Fix**: Partition copy, subtitles, and visual logs cleanly at the episode's midpoint timestamp into two non-overlapping halves (`sm-part-1` for `[start, midpoint)` and `sm-part-2` for `[midpoint, end]`). Merge the two JSON arrays in Python, renumber `_id` sequentially `1..N`, refresh `"播放原片+<_id>"`, and verify 100% text preservation with `validate-script --narration-copy <approved_copy.txt>`.
+5. **Fast Micro-Window Recheck Loop for `verify-frames` Mismatches**:
+   - **Symptom**: After round-1 verification of 120+ clips, ~10–15% of clips fail `[1/2]` Opening-Frame Priority due to rapid 2–4s cross-cuts (rearview mirror -> weapon -> windshield -> street), or shifting a clip's window triggers a `validate-script` character-density error (`> 允许上限`).
+   - **Fix**: Extract 1–2s `extract-sheets --start <s1> --end <s2> --interval 1` (or `2`) sheets ONLY on the mismatched micro-windows to locate exact cut frames; split multi-beat sentences at punctuation boundaries into shorter `OST=0` clips so each sub-clip matches one shot cleanly without density overflow; re-run `validate-script --narration-copy` + `verify-frames --clip-ids <fixed_ids>` until **`N/N` PASS**.
+6. **Copy & First-Hand-Only QA Checklist Before Checkpoint 2**:
+   - **Anti-spoiler isolation**: Never import future-episode plots (or unshown characters from series synopsis) into the current episode's narration.
+   - **Multi-era & cast disambiguation**: Verify actor-character photo collages and on-screen identity cards (e.g., young flashback actor vs. adult lead; exact spelling of on-screen character names) before copywriting.
+   - **Timeline math & fourth-wall check**: Verify flashback year + contract years vs. elapsed disappearance years; avoid `"镜头正对着..."` when describing in-scene props; avoid verbatim-quoting an `OST=1` line right before the `OST=1` clip.

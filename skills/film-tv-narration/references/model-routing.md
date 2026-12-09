@@ -21,7 +21,7 @@ Before spawning the first worker in a conversation:
 1. Call `swarm(action="models", all=true)`.
 2. Match each fixed target model and thinking level above against the returned model identifiers / display names (e.g. `Gemini 4 Hydrogen (Low)`, `Gemini 4 Hydrogen (Medium)`, `Gemini 4 Neon (Low)`, `Gemini 4 Neon (High)`, `Claude Sonnet 5.5 (Medium)`, `Claude Sonnet 5.5 (High)`).
 3. Pass that exact model name to `swarm(action="add", name=..., model=..., workspace="inherit", brief=...)`.
-4. Do **not** upgrade to `Claude Opus 5.5` or `Gemini 4 Carbon` unless the user explicitly requests it. If a designated model temporarily hits quota/capacity limits, follow this cost-safe fallback order and inform the user:
+4. Do **not** upgrade to `Claude Opus 5.5` or `Gemini 4 Carbon` unless the user explicitly requests it. If a designated model hits quota/capacity limits or account-tier `PERMISSION_DENIED (403)`, follow this cost-safe fallback order and inform the user:
    - `Claude Sonnet 5.5 (High)` -> `Gemini 4 Neon (High)`
    - `Claude Sonnet 5.5 (Medium)` -> `Gemini 4 Neon (Medium)`
    - `Gemini 4 Neon (High)` -> `Claude Sonnet 5.5 (Medium)` -> `Gemini 4 Neon (Medium)`
@@ -29,8 +29,11 @@ Before spawning the first worker in a conversation:
    - `Gemini 4 Hydrogen (Medium)` -> `Gemini 4 Neon (Low)`
    - `Gemini 4 Hydrogen (Low)` -> `Gemini 4 Hydrogen (Medium)`
 
-## Worker Lifecycle Hygiene
+## Worker Lifecycle Hygiene & Sharding Rules
 
 - Keep briefs self-contained: include input file paths, exact output file path, and the relevant prompt template section from `prompt-templates.md`.
 - Always specify `workspace="inherit"` so workers read and write files directly in the current workspace/task folder without creating extra repo clones.
+- **Never reuse a killed worker's exact roster name**: killed roster names stay reserved within a swarm session. Always append a version or shard suffix when respawning (e.g. `frame-checker-2`, `copywriter-v2`, `vc-shard-1..3`, `vf-check-1..3`, `sm-part-1..2`).
+- **Lightweight Visual Sharding**: Never pass dozens of raw 2–3 MB PNGs or multi-thousand-line subtitle files to a single visual worker (causes context/timeout stalls). Cap each visual worker at **`≤ 6–8` compact JPEG sheets** (`--format jpg --rows 6`, ~150–400 KB each) plus only its clip JSON slice or short annotation notes.
+- **Half-Episode Script-Matching Sharding**: For long episodes (`> 2,500` copy chars or `> 80` expected clips), partition copy, subtitles, and visual notes strictly at the midpoint timestamp into `sm-part-1` and `sm-part-2` (`Claude Sonnet 5.5 (Medium)`) to prevent single-pass EOF drops, then merge and renumber `_id` deterministically before `validate-script`.
 - After a worker finishes and its output file is verified, call `swarm(action="kill", name=...)` to keep the roster clean.

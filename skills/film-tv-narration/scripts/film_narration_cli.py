@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import uuid
 from pathlib import Path
@@ -98,6 +99,8 @@ def cmd_extract_sheets(args: argparse.Namespace) -> None:
         rows=args.rows,
         subtitles_path=args.subtitles,
         tile_width=args.tile_width,
+        image_format=args.format,
+        jpeg_quality=args.jpeg_quality,
     )
     _emit({"status": "ok", "video": str(Path(args.video).expanduser().resolve()), "sheets": sheets})
 
@@ -117,6 +120,8 @@ def cmd_verify_frames(args: argparse.Namespace) -> None:
         cols=args.cols,
         rows=args.rows,
         tile_width=args.tile_width,
+        image_format=args.format,
+        jpeg_quality=args.jpeg_quality,
     )
     _emit({"status": "ok", "script": str(script_path), **result})
 
@@ -202,22 +207,57 @@ def cmd_validate_script(args: argparse.Namespace) -> None:
         except Exception:
             pass
 
-    if result.valid and args.output:
+    is_valid = bool(result.valid)
+    errors = list(result.errors)
+    narration_copy_audit: Optional[Dict[str, Any]] = None
+    narration_copy_arg = getattr(args, "narration_copy", "")
+    if narration_copy_arg:
+        copy_path = Path(narration_copy_arg).expanduser().resolve()
+        if not copy_path.exists():
+            _emit({"status": "error", "message": f"Narration copy file not found: {narration_copy_arg}"}, exit_code=1)
+        copy_text = copy_path.read_text(encoding="utf-8")
+        script_text = "".join(str(item.get("narration") or "") for item in result.items if int(item.get("OST", 0)) == 0)
+        copy_norm = re.sub(r"[^\w\u4e00-\u9fff]", "", copy_text)
+        script_norm = re.sub(r"[^\w\u4e00-\u9fff]", "", script_text)
+        coverage_ratio = round(len(script_norm) / max(1, len(copy_norm)), 4)
+        exact_match = script_norm == copy_norm
+        warning = ""
+        if not exact_match:
+            warning = (
+                f"OST=0 narration coverage {coverage_ratio:.2%} "
+                f"({len(script_norm)}/{len(copy_norm)} normalized chars vs. {copy_path.name})"
+            )
+        narration_copy_audit = {
+            "copy_path": str(copy_path),
+            "copy_norm_chars": len(copy_norm),
+            "script_norm_chars": len(script_norm),
+            "exact_match": exact_match,
+            "coverage_ratio": coverage_ratio,
+            "warning": warning,
+        }
+        if bool(getattr(args, "strict_copy", False)) and not (0.98 <= coverage_ratio <= 1.02):
+            is_valid = False
+            errors.append(
+                f"解说正文覆盖率超出严格阈值 98%-102%: {coverage_ratio:.2%} ({len(script_norm)}/{len(copy_norm)} 字符)"
+            )
+
+    if is_valid and args.output:
         out_path = Path(args.output).expanduser().resolve()
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(result.items, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    _emit(
-        {
-            "status": "ok",
-            "valid": result.valid,
-            "errors": result.errors,
-            "item_count": len(result.items),
-            "estimated_total_seconds": round(total_ms / 1000.0, 2),
-            "estimated_ost_ratio_percent": round((ost1_ms / total_ms) * 100.0, 1) if total_ms > 0 else 0.0,
-            "output": str(Path(args.output).expanduser().resolve()) if (result.valid and args.output) else None,
-        }
-    )
+    payload: Dict[str, Any] = {
+        "status": "ok",
+        "valid": is_valid,
+        "errors": errors,
+        "item_count": len(result.items),
+        "estimated_total_seconds": round(total_ms / 1000.0, 2),
+        "estimated_ost_ratio_percent": round((ost1_ms / total_ms) * 100.0, 1) if total_ms > 0 else 0.0,
+        "output": str(Path(args.output).expanduser().resolve()) if (is_valid and args.output) else None,
+    }
+    if narration_copy_audit is not None:
+        payload["narration_copy_audit"] = narration_copy_audit
+    _emit(payload)
 
 
 def cmd_voice_config(args: argparse.Namespace) -> None:
@@ -432,7 +472,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_frames.add_argument("--count", type=int, default=6)
     p_frames.set_defaults(func=cmd_extract_frames)
 
-    p_sheets = sub.add_parser("extract-sheets", help="Extract lossless tiled PNG contact sheets with timestamps & subtitles")
+    p_sheets = sub.add_parser("extract-sheets", help="Extract tiled contact sheets with timestamps & subtitles")
     p_sheets.add_argument("--video", required=True)
     p_sheets.add_argument("--output-dir", required=True)
     p_sheets.add_argument("--timestamps", default="", help="Comma-separated seconds (e.g. 12.5,45,120)")
@@ -443,11 +483,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_sheets.add_argument("--rows", type=int, default=3)
     p_sheets.add_argument("--subtitles", default="", help="Optional SRT or combined_subtitles.txt path")
     p_sheets.add_argument("--tile-width", type=int, default=640)
+    p_sheets.add_argument("--format", choices=["jpg", "png"], default="jpg", help="Sheet output format (default jpg)")
+    p_sheets.add_argument("--jpeg-quality", type=int, default=4, help="FFmpeg mjpeg quality 2..15 (default 4)")
     p_sheets.set_defaults(func=cmd_extract_sheets)
 
     p_verify = sub.add_parser(
         "verify-frames",
-        help="Extract script-driven lossless PNG contact sheets to visually verify every clip before rendering",
+        help="Extract script-driven contact sheets to visually verify every clip before rendering",
     )
     p_verify.add_argument("--script", required=True)
     p_verify.add_argument("--videos", nargs="+", required=True)
@@ -455,8 +497,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument("--clip-ids", default="", help="Optional comma-separated clip _ids to spot-check (e.g. 3,7,12)")
     p_verify.add_argument("--frames-per-clip", type=int, default=2)
     p_verify.add_argument("--cols", type=int, default=2)
-    p_verify.add_argument("--rows", type=int, default=3)
+    p_verify.add_argument("--rows", type=int, default=6)
     p_verify.add_argument("--tile-width", type=int, default=640)
+    p_verify.add_argument("--format", choices=["jpg", "png"], default="jpg", help="Sheet output format (default jpg)")
+    p_verify.add_argument("--jpeg-quality", type=int, default=4, help="FFmpeg mjpeg quality 2..15 (default 4)")
     p_verify.set_defaults(func=cmd_verify_frames)
 
     p_prep = sub.add_parser("prepare-subtitles", help="Merge one or more SRT files into multi-video format")
@@ -483,6 +527,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.add_argument("--subtitles", required=True)
     p_val.add_argument("--videos", nargs="*", default=[])
     p_val.add_argument("--output", default="")
+    p_val.add_argument("--narration-copy", default="", help="Optional reviewed narration copy text file to audit 100% OST=0 text preservation")
+    p_val.add_argument("--strict-copy", action="store_true", help="Fail validation if normalized OST=0 narration coverage falls outside 98%-102% of --narration-copy")
     p_val.set_defaults(func=cmd_validate_script)
 
     p_vc = sub.add_parser("voice-config", help="Manage custom user TTS voice configuration")

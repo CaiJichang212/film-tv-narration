@@ -209,6 +209,57 @@ def _probe_stream_durations(video_path: str | Path) -> Tuple[float, float, float
     return fmt_dur, v_dur, a_dur
 
 
+def _normalize_sheet_format(image_format: str, jpeg_quality: int) -> Tuple[str, int]:
+    """Normalize contact-sheet format ('jpg'|'png') and clamp FFmpeg mjpeg quality (2..15)."""
+    fmt = "png" if str(image_format).strip().lower() == "png" else "jpg"
+    q = max(2, min(15, int(jpeg_quality)))
+    return fmt, q
+
+
+def _write_contact_sheet_image(
+    batch_paths: Sequence[Path],
+    blank_png: Path,
+    *,
+    per_sheet: int,
+    cols: int,
+    tile_w: int,
+    tile_h: int,
+    sheet_path: Path,
+    image_format: str,
+    jpeg_quality: int,
+) -> None:
+    """Assemble tile PNGs via xstack (if multi-tile) and write either compact JPEG or lossless PNG."""
+    codec_args = ["-c:v", "mjpeg", "-q:v", str(jpeg_quality)] if image_format == "jpg" else ["-c:v", "png"]
+    if per_sheet == 1:
+        if image_format == "png":
+            shutil.copy2(batch_paths[0], sheet_path)
+            return
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", str(batch_paths[0]), "-frames:v", "1", *codec_args, str(sheet_path)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return
+
+    padded_paths = list(batch_paths) + [blank_png] * (per_sheet - len(batch_paths))
+    inputs: List[str] = []
+    for p in padded_paths:
+        inputs.extend(["-i", str(p)])
+    layout_parts = []
+    for cell_idx in range(per_sheet):
+        r = cell_idx // cols
+        c = cell_idx % cols
+        layout_parts.append(f"{c * tile_w}_{r * tile_h}")
+    filter_str = f"xstack=inputs={per_sheet}:layout=" + "|".join(layout_parts)
+    subprocess.run(
+        ["ffmpeg", "-y", *inputs, "-filter_complex", filter_str, *codec_args, str(sheet_path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+
 def extract_contact_sheets(
     video_path: str,
     output_dir: str,
@@ -221,8 +272,10 @@ def extract_contact_sheets(
     rows: int = 3,
     subtitles_path: str = "",
     tile_width: int = 640,
+    image_format: str = "jpg",
+    jpeg_quality: int = 4,
 ) -> List[Dict[str, Any]]:
-    """Extract lossless tiled PNG contact sheets (4-6 frames/sheet) with timestamp & subtitle header bars."""
+    """Extract tiled contact sheets (compact JPEG by default or lossless PNG) with timestamp & subtitle bars."""
     src = Path(video_path).expanduser().resolve()
     if not src.exists():
         raise FileNotFoundError(f"Video not found: {video_path}")
@@ -233,6 +286,7 @@ def extract_contact_sheets(
     cols = max(1, int(cols))
     rows = max(1, int(rows))
     tile_w = max(160, int(round(int(tile_width) / 2)) * 2)
+    fmt, q = _normalize_sheet_format(image_format, jpeg_quality)
 
     if timestamps:
         ts_list = [max(0.0, min(duration, float(t))) if duration > 0 else max(0.0, float(t)) for t in timestamps]
@@ -334,26 +388,18 @@ def extract_contact_sheets(
         for sheet_idx in range(0, len(tile_records), per_sheet):
             batch = tile_records[sheet_idx : sheet_idx + per_sheet]
             sheet_num = sheet_idx // per_sheet + 1
-            sheet_path = out_dir / f"sheet_{sheet_num:03d}.png"
-            if per_sheet == 1:
-                shutil.copy2(batch[0][0], sheet_path)
-            else:
-                padded_paths = [b[0] for b in batch] + [blank_png] * (per_sheet - len(batch))
-                inputs: List[str] = []
-                for p in padded_paths:
-                    inputs.extend(["-i", str(p)])
-                layout_parts = []
-                for cell_idx in range(per_sheet):
-                    r = cell_idx // cols
-                    c = cell_idx % cols
-                    layout_parts.append(f"{c * tile_w}_{r * (tile_h or 392)}")
-                filter_str = f"xstack=inputs={per_sheet}:layout=" + "|".join(layout_parts)
-                subprocess.run(
-                    ["ffmpeg", "-y", *inputs, "-filter_complex", filter_str, "-c:v", "png", str(sheet_path)],
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                )
+            sheet_path = out_dir / f"sheet_{sheet_num:03d}.{fmt}"
+            _write_contact_sheet_image(
+                [b[0] for b in batch],
+                blank_png,
+                per_sheet=per_sheet,
+                cols=cols,
+                tile_w=tile_w,
+                tile_h=tile_h or 392,
+                sheet_path=sheet_path,
+                image_format=fmt,
+                jpeg_quality=q,
+            )
             sheets.append(
                 {
                     "sheet_path": str(sheet_path),
@@ -372,14 +418,16 @@ def extract_script_verification_sheets(
     clip_ids: Optional[Sequence[int]] = None,
     frames_per_clip: int = 2,
     cols: int = 2,
-    rows: int = 3,
+    rows: int = 6,
     tile_width: int = 640,
+    image_format: str = "jpg",
+    jpeg_quality: int = 4,
 ) -> Dict[str, Any]:
-    """Extract lossless tiled PNG contact sheets for every clip in a validated script JSON.
+    """Extract tiled contact sheets (compact JPEG by default or PNG) for every clip in a validated script JSON.
 
     Samples representative frames inside each clip (by default 20% and 75% into the clip)
     and burns `#<id> OST=<0|1> [k/n] HH:MM:SS.ss | <narration/picture>` into each tile header
-    so a multimodal frame-checker can rapidly verify scene match across the entire script.
+    so multimodal frame-checkers can rapidly verify scene match without heavy PNG payloads.
     """
     resolved_videos = [str(Path(v).expanduser().resolve()) for v in video_paths]
     for vp in resolved_videos:
@@ -393,6 +441,7 @@ def extract_script_verification_sheets(
     rows = max(1, int(rows))
     frames_per_clip = max(1, min(4, int(frames_per_clip)))
     tile_w = max(160, int(round(int(tile_width) / 2)) * 2)
+    fmt, q = _normalize_sheet_format(image_format, jpeg_quality)
     allowed_ids = {int(cid) for cid in clip_ids} if clip_ids else None
 
     video_durations: Dict[str, float] = {vp: float(probe_video(vp)["duration_seconds"]) for vp in resolved_videos}
@@ -521,26 +570,18 @@ def extract_script_verification_sheets(
         for sheet_idx in range(0, len(tile_records), per_sheet):
             batch = tile_records[sheet_idx : sheet_idx + per_sheet]
             sheet_num = sheet_idx // per_sheet + 1
-            sheet_path = out_dir / f"verify_sheet_{sheet_num:03d}.png"
-            if per_sheet == 1:
-                shutil.copy2(batch[0][0], sheet_path)
-            else:
-                padded_paths = [b[0] for b in batch] + [blank_png] * (per_sheet - len(batch))
-                inputs: List[str] = []
-                for p in padded_paths:
-                    inputs.extend(["-i", str(p)])
-                layout_parts = []
-                for cell_idx in range(per_sheet):
-                    r = cell_idx // cols
-                    c = cell_idx % cols
-                    layout_parts.append(f"{c * tile_w}_{r * (tile_h or 392)}")
-                filter_str = f"xstack=inputs={per_sheet}:layout=" + "|".join(layout_parts)
-                subprocess.run(
-                    ["ffmpeg", "-y", *inputs, "-filter_complex", filter_str, "-c:v", "png", str(sheet_path)],
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                )
+            sheet_path = out_dir / f"verify_sheet_{sheet_num:03d}.{fmt}"
+            _write_contact_sheet_image(
+                [b[0] for b in batch],
+                blank_png,
+                per_sheet=per_sheet,
+                cols=cols,
+                tile_w=tile_w,
+                tile_h=tile_h or 392,
+                sheet_path=sheet_path,
+                image_format=fmt,
+                jpeg_quality=q,
+            )
             sheets.append(
                 {
                     "sheet_path": str(sheet_path),

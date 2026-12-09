@@ -56,6 +56,7 @@ Confirm with the user (using sensible defaults if they want to start right away)
 - **Original Sound Ratio (`original_sound_ratio`)**: `0`–`90` in steps of 10 (default `30`%)
 - **Output Settings**: aspect ratio (`16:9` / `9:16` / `1:1`), quality (`480p` / `576p` / `720p` / `1080p` / `1440p` / `2160p`), optional `--video-y` vertical offset, `--font-size` (`0` = auto-scale by resolution height), subtitle mask (optional), local BGM file (optional), Jianying draft export (optional).
   - *Ultrawide TV drama tip*: For `2.37:1` / `576P` sources (e.g. `864×364`), prefer `--aspect 16:9 --quality 576p --video-y 64` (avoid `--no-upscale` in `720p`/`1080p`, which creates 4-sided black bars) so the picture fills full `1024×432` width with a clean `80 px` bottom subtitle strip.
+- **First-Hand-Only Mode & Series Continuity**: If the user provides local synopsis/character/actor-collage dictionaries, annotated screenshots, or asks to reuse prior-episode settings without external contamination, record those constraints up front and skip `search_web` in Stage 2.
 
 Run `voice-config show` to check the active TTS engine:
 - If `<PLUGIN_DIR>/config/mimo_tts.env` (or `~/.config/video-recap/config.env` or `MIMO_TTS_API_KEY`) is configured, `mimo_tts` (`mimo-v2.5-tts`) is selected automatically by default.
@@ -68,33 +69,38 @@ Run `voice-config show` to check the active TTS engine:
    - If the user provided `.srt` files, run `prepare-subtitles --videos ... --subtitles ... --output <work_dir>/combined_subtitles.txt`.
    - Otherwise, run `transcribe --videos ... --backend <mimo|local|firered> --output-dir <work_dir>/subtitles` and then `prepare-subtitles`.
    - If subtitles have ASR typos or need translation to match `narration_language`, dispatch `srt-helper` (`Gemini 4 Hydrogen (Low)`) to clean/translate the SRT while preserving timestamps.
-3. **Optional Multimodal Spot-Check**:
-   - When visual details (character appearance, key props, on-screen text, or ad/intro/outro boundaries) are ambiguous in subtitles, run `extract-sheets --video <v> --interval <sec> --subtitles <work_dir>/combined_subtitles.txt --output-dir <work_dir>/overview_sheets` (or `extract-frames --video <v> --timestamps <t1,t2,...> --output-dir <work_dir>/frames`) and dispatch `frame-checker` (`Gemini 4 Neon (Low)`) to inspect the extracted images with `read_file`.
+3. **Optional Multimodal Spot-Check & Character Disambiguation**:
+   - When visual details (character appearance/multi-era youth vs. adult versions, key props, or ad/intro/outro boundaries) are ambiguous in subtitles, run `extract-sheets --video <v> --interval <sec> --subtitles <work_dir>/combined_subtitles.txt --output-dir <work_dir>/overview_sheets` (which defaults to compact `--format jpg`; or `extract-frames`) and dispatch `frame-checker` (`Gemini 4 Neon (Low)`, falling back to `Gemini 4 Hydrogen (Medium)` if needed) to inspect the images (plus any user-supplied actor-character photo collages) with `read_file`. Keep each visual worker at `≤ 6–8` compact images and omit full raw subtitle files; record exact intro/outro hard-exclusion timestamps and hardcoded-subtitle status in `<work_dir>/visual_notes.md`.
 
 ### Stage 2: Plot Analysis (`Gemini 4 Neon (High)`)
-1. If web background is enabled and `drama_name` is provided, **do NOT use Tavily** (`tavily_search.py` / `tavily_api_key`). Always use **Antigravity's built-in `search_web` tool** to gather public synopsis, official character names, and background context, and save concise findings to `<work_dir>/web_context.txt`.
-2. Dispatch `plot-analyst` (`Gemini 4 Neon (High)`) with the `plot_analysis` rules from [references/prompt-templates.md](./references/prompt-templates.md), `<work_dir>/combined_subtitles.txt`, optional `<work_dir>/web_context.txt`, and optional visual notes. Have it write `<work_dir>/plot_analysis.md`.
+1. If web background is enabled and `drama_name` is provided (and the user has **not** restricted to first-hand sources only), **do NOT use Tavily** (`tavily_search.py` / `tavily_api_key`). Always use **Antigravity's built-in `search_web` tool** to gather public synopsis, official character names, and background context, and save concise findings to `<work_dir>/web_context.txt`.
+2. Dispatch `plot-analyst` (`Gemini 4 Neon (High)`) with the `plot_analysis` rules from [references/prompt-templates.md](./references/prompt-templates.md), `<work_dir>/combined_subtitles.txt`, optional `<work_dir>/web_context.txt` / local first-hand docs, and optional `<work_dir>/visual_notes.md`. Have it write `<work_dir>/plot_analysis.md`.
 3. **Human Checkpoint 1**: Present `<work_dir>/plot_analysis.md` to the user for review/edits before continuing.
 
 ### Stage 3: Narration Copywriting (`Claude Sonnet 5.5 (High)`)
-1. Dispatch `copywriter` (`Claude Sonnet 5.5 (High)`) with the `narration_copy` rules from [references/prompt-templates.md](./references/prompt-templates.md), `<work_dir>/plot_analysis.md`, `<work_dir>/combined_subtitles.txt`, `drama_name`, `drama_genre`, `narration_language`, and `narration_word_count`. Have it write plain text narration copy to `<work_dir>/narration_copy.txt`.
-2. **Human Checkpoint 2**: Present `<work_dir>/narration_copy.txt` to the user for review or wording tweaks.
+1. Dispatch `copywriter` (`Claude Sonnet 5.5 (High)`) with the `narration_copy` rules from [references/prompt-templates.md](./references/prompt-templates.md), `<work_dir>/plot_analysis.md`, `<work_dir>/combined_subtitles.txt` (or `<work_dir>/visual_notes.md` + `plot_analysis.md`), `drama_name`, `drama_genre`, `narration_language`, and `narration_word_count`. Have it write plain text narration copy to `<work_dir>/narration_copy.txt`.
+2. **Pre-Checkpoint QA & Annotated-Frame Enrichment (`v2`/`v3`)**:
+   - Before presenting copy, run a quick sanity check on non-whitespace char count, forbidden Markdown/cliché cues, timeline/year arithmetic consistency, no verbatim `OST=1` pre-duplication, and no fourth-wall camera wording.
+   - If the user provides annotated screenshots or scene notes (`第X集标注/`), inspect them across lightweight parallel visual shards (`≤ 6–8` compact JPEGs per worker, no full subtitle dump) into `<work_dir>/tradecraft_visual_details.md`, then dispatch `copywriter-v2` to weave those verified tradecraft/visual details into the user's edited base copy without overwriting their structure.
+3. **Human Checkpoint 2**: Present `<work_dir>/narration_copy.txt` (or enriched `v2`) to the user for review or wording tweaks.
 
 ### Stage 4: Script Matching, Deterministic Validation & Mandatory Visual Scene Verification (`Claude Sonnet 5.5 (Medium)` + `Gemini 4 Hydrogen (Medium)` + `Gemini 4 Neon (Low)`)
-1. Dispatch `script-matcher` (`Claude Sonnet 5.5 (Medium)`) with the `script_matching` rules from [references/prompt-templates.md](./references/prompt-templates.md), `<work_dir>/plot_analysis.md`, `<work_dir>/narration_copy.txt`, `<work_dir>/combined_subtitles.txt`, and `original_sound_ratio`. Have it write strict JSON to `<work_dir>/script_raw.json`.
-2. Run deterministic validation:
+1. Dispatch `script-matcher` (`Claude Sonnet 5.5 (Medium)`) with the `script_matching` rules from [references/prompt-templates.md](./references/prompt-templates.md), `<work_dir>/plot_analysis.md`, `<work_dir>/narration_copy.txt`, `<work_dir>/combined_subtitles.txt`, `<work_dir>/visual_notes.md`, and `original_sound_ratio`. Have it write strict JSON to `<work_dir>/script_raw.json`.
+   - *Long-episode sharding (> 2,500 chars or > 80 expected clips)*: Partition the copy, subtitles, and visual notes cleanly at a midpoint timestamp into two non-overlapping halves (`sm-part-1`, `sm-part-2`) so neither worker hits EOF/timeout, then merge and renumber `_id` (`1..N`) and `"播放原片+<_id>"` deterministically before validation.
+2. Run deterministic validation (pass `--narration-copy` to verify 100% `OST=0` copy preservation):
    ```bash
    film_narration_cli.py validate-script \
      --script <work_dir>/script_raw.json \
      --subtitles <work_dir>/combined_subtitles.txt \
      --videos <v1> [v2 ...] \
+     --narration-copy <work_dir>/narration_copy.txt \
      --output <work_dir>/script_validated.json
    ```
 3. If `validate-script` returns `"valid": false`:
    - Round 1: dispatch `script-repairer` (`Gemini 4 Hydrogen (Medium)`) with `script_repair` rules, the validation errors JSON, and the invalid script.
    - Round 2–3 (if still invalid): escalate to `Claude Sonnet 5.5 (High)` to fix remaining structural/timing errors.
    - Re-run `validate-script` until `"valid": true`.
-4. **Mandatory Visual Scene Verification Gate (`verify-frames` + `frame-checker`)**:
+4. **Mandatory Visual Scene Verification Gate (`verify-frames` + Sharded Checkers)**:
    - Never skip directly from `validate-script` to `render`. Run:
      ```bash
      film_narration_cli.py verify-frames \
@@ -102,11 +108,12 @@ Run `voice-config show` to check the active TTS engine:
        --videos <v1> [v2 ...] \
        --output-dir <work_dir>/verify_sheets
      ```
-   - Dispatch `frame-checker` (`Gemini 4 Neon (Low)`) with the `visual_verification` rules from [references/prompt-templates.md](./references/prompt-templates.md), `<work_dir>/script_validated.json`, and all generated `verify_sheet_*.png` paths so it inspects every clip's actual frames with `read_file`.
-   - If any clip is flagged `MISMATCH` (wrong scene/character, intro/outro/credits/ad/black frame, or target scene only appearing at the tail of an `OST=0` clip):
-     1. Run `extract-sheets --video <v> --start <s1> --end <s2> --interval 3 --subtitles <work_dir>/combined_subtitles.txt --output-dir <work_dir>/recheck_sheets` around the target plot segment so `frame-checker` can identify exact matching timestamps.
-     2. Update the mismatched clip timestamps/descriptions, re-run `validate-script`, and re-verify the modified clips with `verify-frames --clip-ids <fixed_ids> ...` + `frame-checker` until all clips pass.
-5. **Human Checkpoint 3**: Show the validated clip count, visual verification pass status (e.g., `N/N clips visually verified`), estimated duration, OST ratio, clickable link to `<work_dir>/script_validated.json`, and active voice configuration (`voice-config show`). Offer `test-tts` preview if desired.
+     (`verify-frames` defaults to `--format jpg --rows 6`, packing 6 clips / 12 frames per compact JPEG sheet so workers never choke on multi-MB PNGs.)
+   - For > 40 clips, split the generated `verify_sheet_*.jpg` files and corresponding clip JSON slices into 2–3 lightweight parallel shards (`vf-check-1..3`, `≤ 6–8` JPEGs each, **no** full subtitle file) with the `visual_verification` rules from [references/prompt-templates.md](./references/prompt-templates.md), then merge into `<work_dir>/visual_verification.md`.
+   - If any clip is flagged `MISMATCH` (wrong scene/character, intro/outro/credits/ad/black frame, or target scene only appearing at `[2/2]` of an `OST=0` clip):
+     1. Run `extract-sheets --video <v> --start <s1> --end <s2> --interval 2 --subtitles <work_dir>/combined_subtitles.txt --output-dir <work_dir>/recheck_sheets` around ONLY the mismatched micro-windows to locate exact cut timestamps.
+     2. Update mismatched clip timestamps (splitting long cross-scene clips at sentence boundaries if needed to satisfy `validate-script` density limits), re-run `validate-script --narration-copy ...`, and re-verify modified clips with `verify-frames --clip-ids <fixed_ids> ...` until **100% (`N/N`) pass**.
+5. **Human Checkpoint 3**: Show the validated clip count, visual verification pass status (e.g., `N/N clips visually verified`), estimated duration, OST ratio, clickable link to `<work_dir>/script_validated.json` and `<work_dir>/visual_verification.md`, and active voice configuration (`voice-config show`). Offer `test-tts` preview if desired.
 
 ### Stage 5: Render Final Video & Mandatory Post-Render Verification
 1. Run `film_narration_cli.py render`:
