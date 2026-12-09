@@ -63,11 +63,10 @@ Distilled from real-world end-to-end production runs (including multi-round visu
      ```bash
      ffmpeg -i <work_dir>/render_build/tts_audio/tts_0002.mp3 -af silencedetect=noise=-35dB:d=0.12 -f null -
      ```
-3. **Mandatory Post-Render Gate (`sync_audit` + Visual Smoke Check)**:
-   - Inspect `sync_audit` in `render` / `export-jianying` JSON output:
-     - `sync_audit.passed` must be `true` (`av_delta_seconds <= 0.25` and `ost0_tail_gap_over_500ms_count == 0`).
-     - `ost0_max_tail_gap_ms` should be near `0` (typically `< 100 ms`).
-   - Run `extract-sheets --video <final.mp4> --timestamps <t1,t2,...> --subtitles <work_dir>/render_build/narration.srt --output-dir <work_dir>/verify_render` covering representative `OST=0` and `OST=1` timestamps and inspect via `read_file` to verify CJK glyph rendering, framing/black bars, and subtitle-to-scene alignment.
+3. **Mandatory Post-Render Gate (`sync_audit` + `stage5-qa` + `render-qa` Worker)**:
+   - Pass `--qa-output-dir <work_dir>/verify_render` directly to `render` (or run `film_narration_cli.py stage5-qa --video <final.mp4> --output-dir <work_dir>/verify_render` for existing renders) so `sync_audit` verification and 12-frame `OST=0`/`OST=1` QA sheet extraction run in one CLI call.
+   - Confirm `sync_audit.passed` is `true` (`av_delta_seconds <= 0.25`, `ost0_tail_gap_over_500ms_count == 0`, `ost0_max_tail_gap_ms` typically `< 100 ms`).
+   - Dispatch a fresh, zero-history `render-qa` (`Gemini 4 Neon (Low)`) worker to inspect `verify_render/sheet_*.jpg` (never call `read_file` on images in the Coordinator turn) and confirm CJK glyph rendering, framing/black bars, and subtitle-to-scene alignment.
 4. **Fast, Zero-Waste Re-Renders (`v2`/`v3`)**:
    - Never overwrite a previous delivery (name iterations `...-v2.mp4`, `...-v3.mp4` with separate `--work-dir render_build_v2`).
    - Pass `--reuse-tts-script <prev_script.json> --reuse-tts-dir <prev_work>/tts_audio` to reuse unchanged TTS audio files with zero extra API calls.

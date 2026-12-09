@@ -1002,3 +1002,118 @@ def test_stage4_split_merge_slice_recheck_and_apply_patches(tmp_path: Path):
     assert res_p["validation"]["narration_copy_audit"]["exact_match"] is True
     assert res_p["verify_frames"]["clip_count"] == 3
     assert Path(res_p["verify_frames"]["sheets"][0]["sheet_path"]).exists()
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not available")
+def test_stage5_render_with_auto_qa_and_standalone_stage5_qa(tmp_path: Path):
+    src_video = tmp_path / "src_s5.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=navy:s=640x360:d=8:r=25",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=8",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(src_video),
+        ],
+        capture_output=True,
+        check=True,
+    )
+
+    def _fake_tts(text: str, out_path: Path) -> Path:
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=520:duration=1.6",
+                "-c:a",
+                "libmp3lame",
+                str(out_path),
+            ],
+            capture_output=True,
+            check=True,
+        )
+        return out_path
+
+    work_dir = tmp_path / "render_build"
+    out_mp4 = tmp_path / "final_s5.mp4"
+    auto_qa_dir = tmp_path / "verify_render_auto"
+
+    res = media_engine.render_narration_video(
+        script_items=[
+            {
+                "_id": 1,
+                "video_id": 1,
+                "video_name": "src_s5.mp4",
+                "timestamp": "00:00:00,000-00:00:03,000",
+                "picture": "开场解说镜头",
+                "narration": "第一段解说台词。",
+                "OST": 0,
+            },
+            {
+                "_id": 2,
+                "video_id": 1,
+                "video_name": "src_s5.mp4",
+                "timestamp": "00:00:03,000-00:00:05,500",
+                "picture": "高光原声镜头",
+                "narration": "播放原片+2",
+                "OST": 1,
+            },
+            {
+                "_id": 3,
+                "video_id": 1,
+                "video_name": "src_s5.mp4",
+                "timestamp": "00:00:05,500-00:00:08,000",
+                "picture": "结尾解说镜头",
+                "narration": "结尾总结解说。",
+                "OST": 0,
+            },
+        ],
+        video_paths=[str(src_video)],
+        output_video_path=out_mp4,
+        work_dir=work_dir,
+        tts_synthesizer=_fake_tts,
+        aspect="16:9",
+        quality="576p",
+        font_size=0,
+        qa_output_dir=str(auto_qa_dir),
+        qa_sample_count=6,
+    )
+    assert Path(res["manifest_path"]).exists()
+    assert res["sync_audit"]["passed"] is True
+    assert "render_qa" in res
+    assert res["render_qa"]["sheet_count"] >= 1
+    assert Path(res["render_qa"]["sheets"][0]).exists()
+
+    # Standalone stage5-qa CLI auto-discovers render_build/render_manifest.json
+    standalone_qa_dir = tmp_path / "verify_render_cli"
+    code, payload = _run_cli(
+        "stage5-qa",
+        "--video",
+        str(out_mp4),
+        "--output-dir",
+        str(standalone_qa_dir),
+        "--sample-count",
+        "6",
+        cwd=tmp_path,
+    )
+    assert code == 0 and payload["status"] == "ok"
+    assert payload["sync_audit"]["passed"] is True
+    assert payload["resolution"] == "1024x576"
+    assert payload["sheet_count"] >= 1
+    assert len(payload["sampled_timestamps"]) >= 3
+    assert Path(payload["sheets"][0]).exists()

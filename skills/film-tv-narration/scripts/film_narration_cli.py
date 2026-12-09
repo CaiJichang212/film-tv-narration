@@ -21,6 +21,7 @@ if str(SCRIPT_DIR) not in sys.path:
 from jianying_exporter import export_plaintext_jianying_draft  # noqa: E402
 from media_engine import (  # noqa: E402
     batch_extract_recheck_sheets,
+    build_stage5_render_qa,
     detect_scene_cuts,
     extract_contact_sheets,
     extract_frames,
@@ -811,6 +812,8 @@ def _run_render_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
         no_upscale=bool(getattr(args, "no_upscale", False)),
         video_y=getattr(args, "video_y", None),
         reuse_tts_map=reuse_tts_map or None,
+        qa_output_dir=getattr(args, "qa_output_dir", "") or "",
+        qa_sample_count=int(getattr(args, "qa_sample_count", 12) or 12),
     )
     result["tts_engine"] = engine_id
     result["voice_name"] = voice_name
@@ -821,6 +824,44 @@ def _run_render_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
 def cmd_render(args: argparse.Namespace) -> None:
     result = _run_render_pipeline(args)
     _emit({"status": "ok", **result})
+
+
+def cmd_stage5_qa(args: argparse.Namespace) -> None:
+    clip_manifest = None
+    sync_audit = None
+    subtitles_path = args.subtitles or ""
+
+    manifest_arg = getattr(args, "manifest", "") or ""
+    manifest_candidates = [Path(manifest_arg).expanduser().resolve()] if manifest_arg else []
+    if not manifest_candidates:
+        vid_parent = Path(args.video).expanduser().resolve().parent
+        default_manifest = vid_parent / "render_build" / "render_manifest.json"
+        if default_manifest.exists():
+            manifest_candidates.append(default_manifest)
+
+    for mpath in manifest_candidates:
+        if mpath.exists():
+            mdata = json.loads(mpath.read_text(encoding="utf-8"))
+            clip_manifest = mdata.get("clips")
+            sync_audit = mdata.get("sync_audit")
+            if not subtitles_path and mdata.get("subtitle_path"):
+                subtitles_path = str(mdata["subtitle_path"])
+            break
+
+    qa = build_stage5_render_qa(
+        args.video,
+        args.output_dir,
+        subtitles_path=subtitles_path,
+        clip_manifest=clip_manifest,
+        sync_audit=sync_audit,
+        sample_count=args.sample_count,
+        cols=args.cols,
+        rows=args.rows,
+        tile_width=args.tile_width,
+        image_format=args.format,
+        jpeg_quality=args.jpeg_quality,
+    )
+    _emit({"status": "ok", **qa})
 
 
 def cmd_export_jianying(args: argparse.Namespace) -> None:
@@ -1026,10 +1067,32 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--video-y", type=int, default=None)
         p.add_argument("--reuse-tts-script", default="")
         p.add_argument("--reuse-tts-dir", default="")
+        p.add_argument(
+            "--qa-output-dir",
+            default="",
+            help="Optional directory to auto-extract Stage 5 post-render QA contact sheets right after render",
+        )
+        p.add_argument("--qa-sample-count", type=int, default=12, help="Number of representative QA frames to sample (default 12)")
         if needs_draft:
             p.add_argument("--draft-dir", required=True)
             p.add_argument("--draft-name", default="")
         p.set_defaults(func=handler)
+
+    p_s5qa = sub.add_parser(
+        "stage5-qa",
+        help="One-shot Stage 5 post-render audit: probe streams, verify sync, and extract representative QA contact sheets",
+    )
+    p_s5qa.add_argument("--video", required=True)
+    p_s5qa.add_argument("--output-dir", required=True)
+    p_s5qa.add_argument("--subtitles", default="", help="Optional rendered narration.srt path")
+    p_s5qa.add_argument("--manifest", default="", help="Optional render_build/render_manifest.json path")
+    p_s5qa.add_argument("--sample-count", type=int, default=12)
+    p_s5qa.add_argument("--cols", type=int, default=2)
+    p_s5qa.add_argument("--rows", type=int, default=3)
+    p_s5qa.add_argument("--tile-width", type=int, default=640)
+    p_s5qa.add_argument("--format", choices=["jpg", "png"], default="jpg")
+    p_s5qa.add_argument("--jpeg-quality", type=int, default=4)
+    p_s5qa.set_defaults(func=cmd_stage5_qa)
 
     return parser
 

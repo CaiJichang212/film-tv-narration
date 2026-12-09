@@ -1278,6 +1278,8 @@ def render_narration_video(
     no_upscale: bool = False,
     video_y: Optional[int] = None,
     reuse_tts_map: Optional[Dict[str, Path]] = None,
+    qa_output_dir: str = "",
+    qa_sample_count: int = 12,
 ) -> Dict[str, Any]:
     """Pure-FFmpeg end-to-end Film & TV Narration renderer with hardware encoding & concurrent stages."""
     out_video = Path(output_video_path).expanduser().resolve()
@@ -1498,14 +1500,165 @@ def render_narration_video(
         "ost0_tail_gap_over_500ms_count": over_500_count,
     }
 
-    return {
+    manifest_path = work / "render_manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "video_path": str(out_video),
+                "subtitle_path": str(srt_path),
+                "ass_path": str(ass_path),
+                "duration_seconds": round(fmt_dur or probe_media_duration(out_video), 3),
+                "resolution": f"{width}x{height}",
+                "font_size_effective": resolved_fs,
+                "sync_audit": sync_audit,
+                "clips": clip_manifest,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    result_payload: Dict[str, Any] = {
         "video_path": str(out_video),
         "subtitle_path": str(srt_path),
         "ass_path": str(ass_path),
+        "manifest_path": str(manifest_path),
         "duration_seconds": round(fmt_dur or probe_media_duration(out_video), 3),
         "resolution": f"{width}x{height}",
         "font_size_effective": resolved_fs,
         "clip_count": len(clip_manifest),
         "sync_audit": sync_audit,
         "clips": clip_manifest,
+    }
+    if qa_output_dir:
+        result_payload["render_qa"] = build_stage5_render_qa(
+            str(out_video),
+            qa_output_dir,
+            subtitles_path=str(srt_path) if srt_path.exists() else "",
+            clip_manifest=clip_manifest,
+            sync_audit=sync_audit,
+            sample_count=qa_sample_count,
+        )
+    return result_payload
+
+
+def _pick_evenly(candidates: Sequence[float], count: int) -> List[float]:
+    if count <= 0 or not candidates:
+        return []
+    if len(candidates) <= count:
+        return list(candidates)
+    if count == 1:
+        return [candidates[len(candidates) // 2]]
+    step = (len(candidates) - 1) / float(count - 1)
+    return [candidates[int(round(i * step))] for i in range(count)]
+
+
+def build_stage5_render_qa(
+    video_path: str,
+    output_dir: str,
+    *,
+    subtitles_path: str = "",
+    clip_manifest: Optional[Sequence[Dict[str, Any]]] = None,
+    sync_audit: Optional[Dict[str, Any]] = None,
+    sample_count: int = 12,
+    cols: int = 2,
+    rows: int = 3,
+    tile_width: int = 640,
+    image_format: str = "jpg",
+    jpeg_quality: int = 4,
+    max_workers: int = 0,
+) -> Dict[str, Any]:
+    """One-shot Stage 5 post-render audit: probe streams, select representative OST=0/1 frames, extract QA sheets."""
+    src = Path(video_path).expanduser().resolve()
+    if not src.exists():
+        raise FileNotFoundError(f"Rendered video not found: {video_path}")
+
+    meta = probe_video(str(src))
+    fmt_dur, v_dur, a_dur = _probe_stream_durations(src)
+    duration = float(fmt_dur or meta.get("duration_seconds") or 0.0)
+    av_delta = round(abs(v_dur - a_dur), 3) if (v_dur > 0 and a_dur > 0) else 0.0
+
+    effective_audit: Dict[str, Any]
+    if sync_audit:
+        effective_audit = dict(sync_audit)
+    else:
+        effective_audit = {
+            "passed": bool(av_delta <= 0.25),
+            "video_duration_seconds": round(v_dur, 3),
+            "audio_duration_seconds": round(a_dur, 3),
+            "av_delta_seconds": av_delta,
+        }
+
+    n_samples = max(2, int(sample_count))
+    ost0_mids: List[float] = []
+    ost1_mids: List[float] = []
+
+    if clip_manifest:
+        cursor_ms = 0
+        for clip in clip_manifest:
+            dur_ms = max(100, int(clip.get("duration_ms", 0)))
+            mid_sec = round(min(max(0.2, (cursor_ms + dur_ms * 0.5) / 1000.0), max(0.2, duration - 0.2)), 2)
+            if int(clip.get("ost", 0)) == 1:
+                ost1_mids.append(mid_sec)
+            else:
+                ost0_mids.append(mid_sec)
+            cursor_ms += dur_ms
+    elif subtitles_path and Path(subtitles_path).expanduser().exists():
+        cues = build_subtitle_index(read_subtitle_text(Path(subtitles_path).expanduser().resolve()), [str(src)])
+        for cue in cues:
+            mid_sec = round(min(max(0.2, (cue.start_ms + cue.end_ms) / 2000.0), max(0.2, duration - 0.2)), 2)
+            ost0_mids.append(mid_sec)
+        # Detect gaps >= 3s between subtitle cues (typical OST=1 raw-dialogue windows)
+        for idx in range(len(cues) - 1):
+            gap_ms = cues[idx + 1].start_ms - cues[idx].end_ms
+            if gap_ms >= 3000:
+                gap_mid = round((cues[idx].end_ms + cues[idx + 1].start_ms) / 2000.0, 2)
+                if 0.2 < gap_mid < max(0.3, duration - 0.2):
+                    ost1_mids.append(gap_mid)
+
+    picked: List[float] = []
+    if ost0_mids or ost1_mids:
+        ost1_target = min(len(ost1_mids), max(0, n_samples // 3))
+        ost0_target = min(len(ost0_mids), n_samples - ost1_target)
+        picked.extend(_pick_evenly(ost0_mids, ost0_target))
+        picked.extend(_pick_evenly(ost1_mids, ost1_target))
+
+    # Deduplicate and top up evenly across video if fewer than requested
+    unique_ts = sorted({round(t, 2) for t in picked if 0.0 <= t <= max(0.1, duration)})
+    if len(unique_ts) < min(n_samples, max(2, int(duration))):
+        fallback_n = max(2, n_samples)
+        step = duration / (fallback_n + 1) if duration > 0 else 0.5
+        for i in range(fallback_n):
+            cand = round(step * (i + 1), 2)
+            if all(abs(cand - u) >= 0.4 for u in unique_ts):
+                unique_ts.append(cand)
+            if len(unique_ts) >= n_samples:
+                break
+        unique_ts = sorted(unique_ts)[:n_samples]
+
+    sheet_details = extract_contact_sheets(
+        str(src),
+        output_dir,
+        timestamps=unique_ts,
+        cols=cols,
+        rows=rows,
+        subtitles_path=subtitles_path,
+        tile_width=tile_width,
+        image_format=image_format,
+        jpeg_quality=jpeg_quality,
+        max_workers=max_workers,
+    )
+
+    return {
+        "video_path": str(src),
+        "resolution": f"{meta.get('width', 0)}x{meta.get('height', 0)}",
+        "duration_seconds": round(duration, 3),
+        "video_codec": meta.get("video_codec", ""),
+        "audio_codec": meta.get("audio_codec", ""),
+        "sync_audit": effective_audit,
+        "sampled_timestamps": unique_ts,
+        "sheet_count": len(sheet_details),
+        "sheets": [s["sheet_path"] for s in sheet_details],
+        "sheet_details": sheet_details,
     }
