@@ -1,0 +1,330 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+"""Standalone multi-engine TTS synthesizer with zero dependency on the NarratoAI repository."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import subprocess
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import requests
+
+
+def _synthesize_mimo_tts(text: str, voice_name: str, output_file: Path, options: Dict[str, Any]) -> None:
+    api_key = str(options.get("api_key", "") or "").strip()
+    if not api_key:
+        raise RuntimeError(
+            "MiMo TTS API key is missing. Set it in plugin config/mimo_tts.env or run "
+            "'voice-config set --engine mimo_tts --option api_key=...'."
+        )
+
+    base_url = str(options.get("api_url", "https://api.xiaomimimo.com/v1") or "https://api.xiaomimimo.com/v1").rstrip("/")
+    endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+    model = str(options.get("model", "mimo-v2.5-tts") or "mimo-v2.5-tts")
+    timeout = int(options.get("timeout", 90) or 90)
+    retries = max(1, int(options.get("retries", 2) or 2) + 1)
+    style_instruction = str(options.get("style_instruction", "") or "").strip()
+
+    ext = output_file.suffix.lstrip(".").lower()
+    audio_format = ext if ext in {"wav", "mp3", "pcm", "pcm16"} else str(options.get("audio_format", "mp3") or "mp3")
+
+    messages: List[Dict[str, str]] = []
+    if style_instruction:
+        messages.append({"role": "user", "content": style_instruction})
+    messages.append({"role": "assistant", "content": text.strip()})
+
+    payload = {
+        "model": model,
+        "messages": messages,
+        "audio": {
+            "format": audio_format,
+            "voice": str(voice_name or "冰糖").strip() or "冰糖",
+        },
+    }
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+
+    last_error: Optional[Exception] = None
+    audio_bytes: Optional[bytes] = None
+    for _ in range(retries):
+        try:
+            resp = requests.post(endpoint, headers=headers, json=payload, timeout=timeout)
+            resp.raise_for_status()
+            data = resp.json()
+            audio_b64 = (
+                data.get("choices", [{}])[0]
+                .get("message", {})
+                .get("audio", {})
+                .get("data", "")
+            )
+            if not audio_b64:
+                raise RuntimeError(f"MiMo TTS response missing audio data: {str(data)[:200]}")
+            audio_bytes = base64.b64decode(audio_b64)
+            break
+        except Exception as exc:
+            last_error = exc
+
+    if not audio_bytes:
+        raise RuntimeError(f"MiMo TTS synthesis failed: {last_error}")
+
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+    output_file.write_bytes(audio_bytes)
+
+
+def _synthesize_edge_tts(
+    text: str,
+    voice_name: str,
+    output_file: Path,
+    *,
+    rate: float = 1.0,
+    pitch: float = 1.0,
+) -> None:
+    import edge_tts
+
+    voice = str(voice_name or "zh-CN-YunxiNeural").strip()
+    for suffix in ("-Female", "-Male"):
+        if voice.endswith(suffix):
+            voice = voice[: -len(suffix)]
+
+    rate_pct = int(round((float(rate) - 1.0) * 100))
+    rate_str = f"{rate_pct:+d}%"
+    pitch_hz = int(round((float(pitch) - 1.0) * 20))
+    pitch_str = f"{pitch_hz:+d}Hz"
+
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+
+    async def _run() -> None:
+        comm = edge_tts.Communicate(text=text.strip(), voice=voice, rate=rate_str, pitch=pitch_str)
+        await comm.save(str(output_file))
+
+    asyncio.run(_run())
+
+
+def _synthesize_doubao_tts(
+    text: str,
+    voice_name: str,
+    output_file: Path,
+    options: Dict[str, Any],
+    *,
+    rate: float = 1.0,
+) -> None:
+    api_key = str(options.get("api_key", "") or "").strip()
+    token = str(options.get("token", "") or "").strip()
+    appid = str(options.get("appid", "") or "").strip()
+    cluster = str(options.get("cluster", "volcano_tts") or "volcano_tts").strip()
+
+    if not api_key and not (appid and token):
+        raise RuntimeError("Doubao TTS requires 'api_key' (or legacy 'appid' + 'token').")
+
+    url = "https://openspeech.bytedance.com/api/v1/tts"
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["x-api-key"] = api_key
+    else:
+        headers["Authorization"] = f"Bearer;{token}"
+
+    payload = {
+        "app": {"appid": appid, "token": token or api_key, "cluster": cluster},
+        "user": {"uid": "narratoai-plugin"},
+        "audio": {
+            "voice_type": str(voice_name or "BV700_V2_streaming").strip(),
+            "encoding": "mp3",
+            "speed_ratio": float(rate),
+            "volume_ratio": float(options.get("volume", 1.0)),
+            "pitch_ratio": float(options.get("pitch", 1.0)),
+        },
+        "request": {
+            "reqid": str(uuid.uuid4()),
+            "text": text.strip(),
+            "operation": "query",
+        },
+    }
+    resp = requests.post(url, headers=headers, json=payload, timeout=60)
+    resp.raise_for_status()
+    data = resp.json()
+    audio_b64 = data.get("data", "")
+    if not audio_b64:
+        raise RuntimeError(f"Doubao TTS error: {data.get('message', str(data)[:200])}")
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+    output_file.write_bytes(base64.b64decode(audio_b64))
+
+
+def _synthesize_qwen3_tts(text: str, voice_name: str, output_file: Path, options: Dict[str, Any]) -> None:
+    api_key = str(options.get("api_key", "") or "").strip()
+    if not api_key:
+        raise RuntimeError("Qwen3 TTS requires 'api_key' (DashScope API Key).")
+    voice = str(voice_name or "Cherry").replace("qwen3:", "").strip()
+    model = str(options.get("model_name", "qwen3-tts-flash") or "qwen3-tts-flash")
+    resp = requests.post(
+        "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        json={"model": model, "input": {"text": text.strip(), "voice": voice}},
+        timeout=60,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    audio_url = data.get("output", {}).get("audio", {}).get("url", "")
+    if not audio_url:
+        raise RuntimeError(f"Qwen3 TTS did not return audio URL: {str(data)[:200]}")
+    audio_resp = requests.get(audio_url, timeout=60)
+    audio_resp.raise_for_status()
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+    output_file.write_bytes(audio_resp.content)
+
+
+def _synthesize_azure_speech(
+    text: str,
+    voice_name: str,
+    output_file: Path,
+    options: Dict[str, Any],
+    *,
+    rate: float = 1.0,
+) -> None:
+    key = str(options.get("speech_key", "") or "").strip()
+    region = str(options.get("speech_region", "") or "").strip()
+    if not key or not region:
+        raise RuntimeError("Azure Speech requires 'speech_key' and 'speech_region'.")
+    voice = str(voice_name or "zh-CN-XiaoxiaoMultilingualNeural").strip()
+    rate_pct = int(round((float(rate) - 1.0) * 100))
+    ssml = (
+        f"<speak version='1.0' xml:lang='zh-CN'>"
+        f"<voice name='{voice}'><prosody rate='{rate_pct:+d}%'>{text.strip()}</prosody></voice></speak>"
+    )
+    resp = requests.post(
+        f"https://{region}.tts.speech.microsoft.com/cognitiveservices/v1",
+        headers={
+            "Ocp-Apim-Subscription-Key": key,
+            "Content-Type": "application/ssml+xml",
+            "X-Microsoft-OutputFormat": "audio-24khz-48kbitrate-mono-mp3",
+        },
+        data=ssml.encode("utf-8"),
+        timeout=60,
+    )
+    resp.raise_for_status()
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+    output_file.write_bytes(resp.content)
+
+
+def _synthesize_local_http_tts(
+    engine_id: str,
+    text: str,
+    voice_name: str,
+    output_file: Path,
+    options: Dict[str, Any],
+    *,
+    rate: float = 1.0,
+) -> None:
+    api_url = str(options.get("api_url", "") or "").strip()
+    if not api_url:
+        raise RuntimeError(f"{engine_id} requires 'api_url' pointing to your local TTS service.")
+
+    ref_audio = str(options.get("reference_audio", "") or "").strip()
+    if not ref_audio and ":" in voice_name:
+        candidate = voice_name.split(":", 1)[1].strip()
+        if Path(candidate).exists():
+            ref_audio = candidate
+
+    if engine_id in {"indextts_macos", "indextts2"} and ref_audio and Path(ref_audio).exists():
+        endpoint = api_url.rstrip("/")
+        if not endpoint.endswith("/v1/audio/speech/upload"):
+            endpoint = f"{endpoint}/v1/audio/speech/upload"
+        form_data: Dict[str, Any] = {
+            "input": text.strip(),
+            "speed": str(options.get("speed", rate)),
+        }
+        if options.get("emotion"):
+            form_data["emotion"] = str(options["emotion"])
+        with Path(ref_audio).open("rb") as fh:
+            resp = requests.post(endpoint, data=form_data, files={"reference_audio": fh}, timeout=120)
+        resp.raise_for_status()
+        output_file.parent.mkdir(parents=True, exist_ok=True)
+        output_file.write_bytes(resp.content)
+        return
+
+    payload = {
+        "text": text.strip(),
+        "voice": voice_name,
+        "speed": float(options.get("speed", rate)),
+        **{k: v for k, v in options.items() if k != "api_url" and v != ""},
+    }
+    if ref_audio:
+        payload["reference_audio"] = ref_audio
+    resp = requests.post(api_url, json=payload, timeout=120)
+    resp.raise_for_status()
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+    output_file.write_bytes(resp.content)
+
+
+def _apply_atempo(audio_path: Path, rate: float) -> None:
+    """Adjust audio tempo cleanly via FFmpeg atempo without altering pitch."""
+    speed = float(rate)
+    if abs(speed - 1.0) <= 0.01:
+        return
+    factors: List[float] = []
+    remaining = speed
+    while remaining > 2.0:
+        factors.append(2.0)
+        remaining /= 2.0
+    while remaining < 0.5:
+        factors.append(0.5)
+        remaining /= 0.5
+    factors.append(remaining)
+    filter_chain = ",".join(f"atempo={f:.3f}" for f in factors)
+    tmp_path = audio_path.with_name(f"{audio_path.stem}_tempo{audio_path.suffix}")
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(audio_path),
+            "-af",
+            filter_chain,
+            str(tmp_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    tmp_path.replace(audio_path)
+
+
+def synthesize_tts(
+    *,
+    text: str,
+    engine_id: str,
+    voice_name: str,
+    output_file: str | Path,
+    options: Dict[str, Any],
+    rate: float = 1.0,
+    pitch: float = 1.0,
+) -> Path:
+    """Dispatch TTS synthesis across all supported standalone engines."""
+    out = Path(output_file).expanduser().resolve()
+    engine = str(engine_id or "").strip().lower()
+
+    if engine in {"mimo_tts", "mimo-tts"}:
+        _synthesize_mimo_tts(text, voice_name, out, options)
+        _apply_atempo(out, rate)
+    elif engine == "edge_tts":
+        _synthesize_edge_tts(text, voice_name, out, rate=rate, pitch=pitch)
+    elif engine == "doubaotts":
+        _synthesize_doubao_tts(text, voice_name, out, options, rate=rate)
+    elif engine == "qwen3_tts":
+        _synthesize_qwen3_tts(text, voice_name, out, options)
+    elif engine == "azure_speech":
+        _synthesize_azure_speech(text, voice_name, out, options, rate=rate)
+    elif engine in {"soulvoice", "indextts", "indextts_macos", "indextts2", "omnivoice", "voxcpm_05b", "voxcpm_2b"}:
+        _synthesize_local_http_tts(engine, text, voice_name, out, options, rate=rate)
+    else:
+        raise ValueError(f"Unsupported TTS engine: {engine_id}")
+
+    if not out.exists() or out.stat().st_size == 0:
+        raise RuntimeError(f"TTS engine '{engine_id}' completed without generating audio at {out}")
+    return out

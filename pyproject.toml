@@ -1,0 +1,19 @@
+[project]
+name = "narratoai-film-narration-plugin"
+version = "1.0.0"
+description = "Standalone Antigravity plugin for Film & TV Narration (影视解说) with pure FFmpeg media pipeline and customizable TTS engines."
+requires-python = ">=3.11"
+dependencies = [
+    "requests>=2.32.0",
+    "edge-tts>=7.0.0",
+    "tomli>=2.0.1; python_version < '3.11'",
+    "tomli-w>=1.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.uv]
+package = false

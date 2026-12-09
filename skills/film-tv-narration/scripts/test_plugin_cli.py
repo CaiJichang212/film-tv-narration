@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+"""Standalone automated tests for the NarratoAI Film & TV Narration Antigravity Plugin."""
+
+from __future__ import annotations
+
+import base64
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+PLUGIN_ROOT = SCRIPTS_DIR.parents[2]
+
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import jianying_exporter  # noqa: E402
+import media_engine  # noqa: E402
+import tts_engine  # noqa: E402
+import voice_profile  # noqa: E402
+
+
+ALLOWED_PLUGIN_JSON_FIELDS = {
+    "name",
+    "displayName",
+    "version",
+    "description",
+    "logo",
+    "suggestedPrompts",
+    "author",
+    "homepage",
+    "repository",
+    "disabled",
+}
+
+
+def _run_cli(*args: str, cwd: Path | None = None) -> tuple[int, dict]:
+    cli_path = SCRIPTS_DIR / "film_narration_cli.py"
+    proc = subprocess.run(
+        [sys.executable, str(cli_path), *args],
+        cwd=str(cwd) if cwd else None,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    payload = json.loads(proc.stdout) if proc.stdout.strip() else {}
+    return proc.returncode, payload
+
+
+def test_plugin_manifest_structure_and_portability():
+    manifest_path = PLUGIN_ROOT / "plugin.json"
+    assert manifest_path.exists()
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    assert set(manifest.keys()).issubset(ALLOWED_PLUGIN_JSON_FIELDS)
+    assert manifest["name"] == "narratoai-film-narration"
+    assert len(manifest["suggestedPrompts"]) == 3
+    assert (PLUGIN_ROOT / manifest["logo"]).exists()
+    assert (PLUGIN_ROOT / "pyproject.toml").exists()
+    assert (PLUGIN_ROOT / ".gitignore").exists()
+    assert (PLUGIN_ROOT / "config" / "mimo_tts.env.example").exists()
+    assert (PLUGIN_ROOT / "rules" / "AGENTS.md").exists()
+    assert (PLUGIN_ROOT / "skills" / "film-tv-narration" / "SKILL.md").exists()
+
+    # Ensure zero personal hardcoded paths or NarratoAI app.* imports in publishable files
+    for file_path in PLUGIN_ROOT.rglob("*"):
+        if not file_path.is_file():
+            continue
+        if file_path.name in {"mimo_tts.env", "test_plugin_cli.py"} or ".venv" in file_path.parts or "__pycache__" in file_path.parts:
+            continue
+        if file_path.suffix in {".py", ".md", ".json", ".toml", ".example"}:
+            text = file_path.read_text(encoding="utf-8")
+            assert "/Users/lzc" not in text, f"Hardcoded personal path found in {file_path}"
+            if file_path.suffix == ".py":
+                assert "from app." not in text, f"External NarratoAI import found in {file_path}"
+                assert "import app." not in text, f"External NarratoAI import found in {file_path}"
+
+
+def test_voice_profile_mimo_auto_and_shared_user_edge_fallback(tmp_path: Path, monkeypatch):
+    # Case 1: User has MiMo config env -> defaults to mimo_tts
+    mimo_env = tmp_path / "mimo_tts.env"
+    mimo_env.write_text(
+        'export MIMO_SPEECH_API_KEY=sk-mimo-unit-test-123456\n'
+        'export MIMO_TTS_API_KEY="$MIMO_SPEECH_API_KEY"\n'
+        'export MIMO_TTS_API_URL="https://api.xiaomimimo.com/v1"\n'
+        'export MIMO_TTS_MODEL="mimo-v2.5-tts"\n'
+        'export MIMO_TTS_VOICE="冰糖"\n'
+        'export TTS_TIMEOUT=90\n'
+        'export TTS_RETRIES=2\n',
+        encoding="utf-8",
+    )
+    profile_path = tmp_path / "voice_config.toml"
+    profile = voice_profile.load_voice_profile(profile_path, mimo_env_path=mimo_env)
+    assert profile["active"]["tts_engine"] == "mimo_tts"
+    assert profile["active"]["voice_name"] == "冰糖"
+    assert profile["engines"]["mimo_tts"]["api_key"] == "sk-mimo-unit-test-123456"
+
+    redacted = voice_profile.redact_profile(profile)
+    assert "***" in redacted["engines"]["mimo_tts"]["api_key"]
+    assert "sk-mimo-unit-test-123456" not in json.dumps(redacted)
+
+    # Case 2: Brand new shared user with no MiMo env -> automatically falls back to zero-config edge_tts
+    monkeypatch.setattr(voice_profile, "PLUGIN_MIMO_ENV_PATH", tmp_path / "missing_plugin.env")
+    monkeypatch.setattr(voice_profile, "LEGACY_MIMO_ENV_PATH", tmp_path / "missing_legacy.env")
+    monkeypatch.delenv("MIMO_ENV_FILE", raising=False)
+    monkeypatch.delenv("MIMO_TTS_API_KEY", raising=False)
+    monkeypatch.delenv("MIMO_SPEECH_API_KEY", raising=False)
+    shared_profile = voice_profile.load_voice_profile(tmp_path / "new_user.toml")
+    assert shared_profile["active"]["tts_engine"] == "edge_tts"
+    assert shared_profile["active"]["voice_name"] == "zh-CN-YunxiNeural"
+
+
+def test_mimo_tts_protocol(tmp_path: Path):
+    captured = {}
+    fake_mp3 = b"ID3FAKE_MP3_BYTES_STANDALONE"
+
+    class _FakeResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"choices": [{"message": {"audio": {"data": base64.b64encode(fake_mp3).decode("ascii")}}}]}
+
+    def _fake_post(url, headers=None, json=None, timeout=None):
+        captured["url"] = url
+        captured["json"] = json
+        return _FakeResp()
+
+    out = tmp_path / "out.mp3"
+    with patch("requests.post", side_effect=_fake_post):
+        tts_engine.synthesize_tts(
+            text="测试小米语音合成。",
+            engine_id="mimo_tts",
+            voice_name="冰糖",
+            output_file=out,
+            options={
+                "api_key": "sk-test",
+                "api_url": "https://api.xiaomimimo.com/v1",
+                "model": "mimo-v2.5-tts",
+                "style_instruction": "悬疑克制",
+                "timeout": 90,
+                "retries": 1,
+            },
+        )
+
+    assert out.read_bytes() == fake_mp3
+    assert captured["url"] == "https://api.xiaomimimo.com/v1/chat/completions"
+    assert captured["json"]["audio"] == {"format": "mp3", "voice": "冰糖"}
+
+
+def test_cli_validate_script_and_voice_config(tmp_path: Path):
+    srt_file = tmp_path / "ep1.srt"
+    srt_file.write_text(
+        "1\n00:00:00,000 --> 00:00:02,000\n他以为自己逃出了房间。\n\n"
+        "2\n00:00:02,200 --> 00:00:04,000\n你真的以为能离开吗？\n",
+        encoding="utf-8",
+    )
+    combined = tmp_path / "combined.txt"
+    code, prep = _run_cli(
+        "prepare-subtitles",
+        "--videos",
+        str(tmp_path / "ep1.mp4"),
+        "--subtitles",
+        str(srt_file),
+        "--output",
+        str(combined),
+        cwd=tmp_path,
+    )
+    assert code == 0 and prep["status"] == "ok"
+
+    valid_script = tmp_path / "valid.json"
+    valid_script.write_text(
+        json.dumps(
+            {
+                "items": [
+                    {
+                        "_id": 1,
+                        "video_id": 1,
+                        "video_name": "ep1.mp4",
+                        "timestamp": "00:00:00,000-00:00:02,000",
+                        "picture": "主角推开门",
+                        "narration": "他以为自己逃出了那间房。",
+                        "OST": 0,
+                    },
+                    {
+                        "_id": 2,
+                        "video_id": 1,
+                        "video_name": "ep1.mp4",
+                        "timestamp": "00:00:02,200-00:00:04,000",
+                        "picture": "反派质问主角",
+                        "narration": "播放原片+2",
+                        "OST": 1,
+                    },
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    cleaned = tmp_path / "cleaned.json"
+    code, val = _run_cli(
+        "validate-script",
+        "--script",
+        str(valid_script),
+        "--subtitles",
+        str(combined),
+        "--videos",
+        str(tmp_path / "ep1.mp4"),
+        "--output",
+        str(cleaned),
+        cwd=tmp_path,
+    )
+    assert code == 0 and val["valid"] is True and cleaned.exists()
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not available")
+def test_standalone_ffmpeg_render_and_jianying_export(tmp_path: Path):
+    # Generate a real 4-second synthetic test video with audio using ffmpeg
+    src_video = tmp_path / "sample.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=640x360:d=4:r=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=4",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "aac",
+            "-shortest",
+            str(src_video),
+        ],
+        capture_output=True,
+        check=True,
+    )
+
+    probe = media_engine.probe_video(str(src_video))
+    assert probe["width"] == 640 and probe["height"] == 360 and probe["has_audio"] is True
+
+    frames = media_engine.extract_frames(str(src_video), str(tmp_path / "frames"), timestamps=[1.0, 2.5])
+    assert len(frames) == 2 and all(Path(f["path"]).exists() for f in frames)
+
+    # Synthetic TTS helper creating a real 1.5s mp3 via ffmpeg
+    def _fake_tts(_text: str, out_file: Path) -> Path:
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=660:duration=1.5",
+                "-c:a",
+                "libmp3lame",
+                str(out_file),
+            ],
+            capture_output=True,
+            check=True,
+        )
+        return out_file
+
+    script_items = [
+        {
+            "_id": 1,
+            "video_id": 1,
+            "video_name": "sample.mp4",
+            "timestamp": "00:00:00,000-00:00:01,500",
+            "picture": "蓝色开场画面",
+            "narration": "他以为自己终于逃出了房间。",
+            "OST": 0,
+        },
+        {
+            "_id": 2,
+            "video_id": 1,
+            "video_name": "sample.mp4",
+            "timestamp": "00:00:02,000-00:00:03,500",
+            "picture": "原片片段",
+            "narration": "播放原片+2",
+            "OST": 1,
+        },
+    ]
+
+    render_out = tmp_path / "final.mp4"
+    res = media_engine.render_narration_video(
+        script_items=script_items,
+        video_paths=[str(src_video)],
+        output_video_path=render_out,
+        work_dir=tmp_path / "work",
+        tts_synthesizer=_fake_tts,
+        aspect="16:9",
+        quality="480p",
+        subtitle_enabled=False,
+        subtitle_mask_enabled=True,
+    )
+    assert render_out.exists() and render_out.stat().st_size > 0
+    assert res["clip_count"] == 2 and res["duration_seconds"] >= 2.5
+
+    draft_root = tmp_path / "jianying_drafts"
+    draft_root.mkdir()
+    draft = jianying_exporter.export_plaintext_jianying_draft(
+        draft_root_dir=draft_root,
+        draft_name="TestDraft",
+        clips=res["clips"],
+        aspect="16:9",
+        quality="480p",
+    )
+    draft_dir = Path(draft["draft_path"])
+    assert (draft_dir / "draft_content.json").exists()
+    assert (draft_dir / "draft_meta_info.json").exists()
+    assert draft["video_clip_count"] == 2
+    assert draft["audio_clip_count"] == 1
+    assert draft["subtitle_count"] == 1

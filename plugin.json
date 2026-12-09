@@ -1,0 +1,12 @@
+{
+  "name": "narratoai-film-narration",
+  "displayName": "NarratoAI Film & TV Narration",
+  "version": "1.0.0",
+  "description": "End-to-end Film & TV narration video creation plugin powered by NarratoAI media pipelines, fixed task-routed Gemini 4 and Claude 5.5 models, and customizable TTS voice engines.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "帮我用影视解说模式制作这部电影的 800 字中文解说视频",
+    "配置我的自定义语音模型（如豆包 TTS / IndexTTS 语音克隆）并试听效果",
+    "分析当前视频和字幕，先生成剧情理解与解说文案，确认后再剪辑成片并导出剪映草稿"
+  ]
+}

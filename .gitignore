@@ -1,0 +1,11 @@
+# Local secrets & runtime artifacts (never commit or publish)
+config/mimo_tts.env
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+.DS_Store
