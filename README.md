@@ -29,3 +29,23 @@
 - 「帮我用影视解说模式制作 `/path/to/movie.mp4` 的 800 字中文解说视频」
 - 「查看当前语音配置并试听效果，或切换自定义 TTS 模型」
 - 「先对 `/path/to/ep1.mp4` 转写字幕并做剧情理解，确认后再剪辑成片并导出剪映草稿」
+
+# 推荐
+## 1. 亲测用了5年的高性价、稳定可靠机场
+
+BigME网络特性
+中国移动入口以及搭配AWSHK以其卓越的网络特性，获得广大用户欢迎，高达2000Mbps快速的连接，最具有性价比的传输速度。
+
+https://1s.bigmeok.me/user#/register?code=oSULdqK5
+
+新用户九折！（复制后到平台兑换）：happy90%
+使用该优惠券，用户首次九折优惠！
+
+<img width="1137" height="786" alt="image" src="https://github.com/user-attachments/assets/8ff48962-0196-4d98-a6b4-53174697a697" />
+
+## 美国高质量静态住宅 ISP 代理
+年底促销，优惠力度很大，部分低至2.8折。
+
+IPIPGO - 全球代理IP服务商，9000W+纯净IP。业务包含：动态/静态IP、SERP API，爬虫，注册立享7×24小时专业技术支持。
+
+注册地址：https://www.ipipgo.com?inviteLink=RHaxbPfk
