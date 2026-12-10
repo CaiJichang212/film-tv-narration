@@ -24,6 +24,32 @@ Distilled directly from NarratoAI's `app/services/prompts/film_tv_narration/` mo
 
 ---
 
+## 1.5 Packaging Strategy (`packager` — Gemini 4 Neon (High))
+
+**Goal**: After Stage 2 plot analysis (and before Stage 3 copywriting), read `<work_dir>/plot_analysis.md`, `<work_dir>/visual_notes.md`, and `references/packaging-methodology.md` (do **not** load full raw subtitles or contact-sheet images) to produce a high-CTR, anti-clickbait packaging plan at `<work_dir>/packaging.md`.
+
+**Rules**:
+- Treat **Title + Thumbnail** as one cooperative promise: cover delivers a 0.5-second visual/emotional spike (`4–10` Chinese chars), while title delivers logical contrast, stakes, and SEO keywords (`《drama_name》`). Keep title-vs-cover bigram overlap `<= 45%`.
+- Respect platform truncation rules (`target_platform`, default `bilibili`: total `<= 40` chars, sweet spot `22–34` chars, golden front `15` chars with zero bloated `【XX深度解说】` prefix).
+- Separate twists into `keep_secret` (forbidden in title/cover) vs `tease_outcome` (usable as curiosity gap without revealing the *how/why*).
+- Never use cheap marketing-account clickbait (`震惊`, `必看神作`, `全网疯传`, `不看后悔`, etc.) or curiosity-diluting conjunctions (`并且`, `以及`).
+- Output strictly these 6 Markdown sections to `<work_dir>/packaging.md`:
+  1. `## Selected Packaging` (pre-populated with Top 1 recommendation, updated after Checkpoint 1 user choice):
+     - `- Target Platform: <bilibili|youtube|douyin|xiaohongshu>`
+     - `- Drama Name: <drama_name>`
+     - `- Selected Title: <Top 1 title>`
+     - `- Selected Thumbnail Text: <Top 1 cover short text>`
+     - `- Selected Cover Timestamps: <HH:MM:SS, HH:MM:SS, HH:MM:SS>`
+     - `- keep_secret: <comma-separated spoiler-forbidden terms or 无>`
+  2. `## 一、核心爆点与剧透红线`（外部背书、最强反差/冲突、核心情绪组合、`keep_secret` 与 `tease_outcome` 分级清单）
+  3. `## 二、候选标题与封面矩阵（4 流派 10 条）`（Markdown 表格：`# | 流派 | 标题 | 封面短文案 | 情绪/钩子逻辑`）
+  4. `## 三、Top 3 精选组合与封面构图建议`（针对 Top 3 给出 3 元素构图方案、色调对比及精确原片高清抽帧时间戳 `HH:MM:SS`）
+  5. `## 四、讲稿前 15 秒 Hook 承接指令`（指定 1–2 个适配自 `packaging-methodology.md §4` 的黄金 Hook 公式，明确告诉 `copywriter` 首段 100–160 字必须先兑现什么冲突/台词、严守哪条剧透红线、全篇叙事重心如何分配）
+  6. `## 五、发布简介与 SEO 标签`（2–3 句精简简介 + 8–12 个精准 `#标签`）
+- **Mandatory Deterministic Self-Check**: Before posting `@coordinator [done]`, run `python3 <work_dir>/_worker_tools.py lint-packaging --packaging-file <work_dir>/packaging.md` inside the sandbox and fix any `errors` on Top 3 candidates so all Top 3 pass cleanly (`passed: true`, `packaging_score >= 85`).
+
+---
+
 ## 2. Narration Copywriting (`copywriter` — Gemini 4 Neon (High))
 
 **Goal**: Write clean, reviewable narration prose for `《drama_name》` without timestamps, JSON, numbering, headings, or Markdown.
@@ -38,10 +64,11 @@ Distilled directly from NarratoAI's `app/services/prompts/film_tv_narration/` mo
 - `恐怖/惊悚`: 突出异常细节、压迫感、未知危险和心理悬念
 - 自定义类型：严格服从用户填写的方向
 
-**Opening Hook Formula**:
-1. 点出主角或关键人物面临的压力/困境；
-2. 抛出违背常识、关系突变或危险升级的反常信息；
-3. 留下悬念问题（为什么这样做、谁在撒谎、结局会走向何方）。
+**Opening Hook Formula & Packaging Alignment**:
+1. 若存在已确认的 `<work_dir>/packaging.md`，必须以其中 `## Selected Packaging` 与 `## 四、讲稿前 15 秒 Hook 承接指令` 为叙事北极星：开篇首段（约 100–160 字，对应前 15 秒）必须**正面兑现**选定标题与封面抛出的核心困境、反差或悬念，禁止用慢节奏背景科普或“大家好/欢迎收看”寒暄开场；严守 `keep_secret` 剧透红线，把压轴反转留到后段引爆。
+2. 点出主角或关键人物面临的压力/困境（附具体时间/数字或生死赌注）；
+3. 抛出违背常识、关系突变或危险升级的反常信息；
+4. 留下悬念问题（为什么这样做、谁在撒谎、结局会走向何方）。
 
 **Writing Rules**:
 - Strictly use `narration_language`.
@@ -55,7 +82,7 @@ Distilled directly from NarratoAI's `app/services/prompts/film_tv_narration/` mo
   1. Clearly separate fictional drama codenames/organizations from real-world cases (never conflate them);
   2. Cite only official public disclosures (approved pseudonyms and legal outcomes) with **zero actionable tradecraft or illicit operational details**;
   3. Anchor educational takeaways to applicable public statutes/hotlines (e.g., statutory reporting duties and public safety hotlines).
-- **Target Length & Anti-Rewrite Rule**: `narration_word_count ± 7%` (CJK counted by non-whitespace chars; other languages by words). **Never** scan or execute `<PLUGIN_DIR>` CLI binaries inside the sandbox (that triggers sandbox errors); instead run the workspace-local zero-dep helper `python3 <work_dir>/_worker_tools.py audit-copy --copy <work_dir>/narration_copy.txt --target-chars <N> ...` once (if present), or let Coordinator run `audit-copy`. If the first draft is already inside `target ± 7%` with zero rule violations, **do NOT rewrite** to chase the exact center; allow **at most 1 localized `edit_file` pass**—never perform repeated full-file `write_file` rewrites.
+- **Target Length & Anti-Rewrite Rule**: `narration_word_count ± 7%` (CJK counted by non-whitespace chars; other languages by words). **Never** scan or execute `<PLUGIN_DIR>` CLI binaries inside the sandbox (that triggers sandbox errors); instead run the workspace-local zero-dep helper `python3 <work_dir>/_worker_tools.py audit-copy --copy <work_dir>/narration_copy.txt --packaging <work_dir>/packaging.md --target-chars <N> ...` once (if present; confirm `hook_audit.total_score >= 70`), or let Coordinator run `audit-copy`. If the first draft is already inside `target ± 7%` with zero rule violations and `hook_audit.passed == true`, **do NOT rewrite** to chase the exact center; allow **at most 1 localized `edit_file` pass**—never perform repeated full-file `write_file` rewrites.
 - Output **only** the narration prose.
 
 ---

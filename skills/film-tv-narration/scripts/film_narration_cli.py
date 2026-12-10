@@ -35,6 +35,12 @@ from media_engine import (  # noqa: E402
     probe_video,
     render_narration_video,
 )
+from packaging_linter import (  # noqa: E402
+    audit_packaging_markdown,
+    lint_packaging,
+    parse_packaging_markdown,
+    score_opening_hook,
+)
 from subtitle_engine import (  # noqa: E402
     DEFAULT_VALIDATION_VOICE_RATE,
     NARRATION_CHARS_PER_SECOND,
@@ -101,7 +107,11 @@ def cmd_probe(args: argparse.Namespace) -> None:
 
 
 def cmd_extract_frames(args: argparse.Namespace) -> None:
-    timestamps = [float(t.strip()) for t in args.timestamps.split(",") if t.strip()] if args.timestamps else None
+    timestamps = (
+        [_parse_time_arg_to_seconds(t.strip()) for t in args.timestamps.split(",") if t.strip()]
+        if args.timestamps
+        else None
+    )
     frames = extract_frames(args.video, args.output_dir, timestamps=timestamps, count=args.count)
     _emit({"status": "ok", "video": str(Path(args.video).expanduser().resolve()), "frames": frames})
 
@@ -2176,27 +2186,89 @@ def cmd_audit_copy(args: argparse.Namespace) -> None:
     if missing_required:
         issues.append(f"缺少必含关键词: {missing_required}")
 
-    _emit(
-        {
-            "status": "ok",
-            "copy_path": str(copy_path),
-            "passed": len(issues) == 0,
-            "non_ws_chars": non_ws_chars,
-            "cjk_chars": cjk_chars,
-            "paragraph_count": len(paragraphs),
-            "sentence_count": len(sentences),
-            "avg_sentence_chars": round(sum(sent_lens) / max(1, len(sent_lens)), 1),
-            "max_sentence_chars": max(sent_lens) if sent_lens else 0,
-            "target_check": target_check,
-            "markdown_hits": md_hits,
-            "ost_meta_hits": ost_hits,
-            "fourth_wall_hits": fw_hits,
-            "forbid_hits": forbid_hits,
-            "missing_required": missing_required,
-            "term_counts": term_counts,
-            "issues": issues,
-        }
+    hook_audit: Optional[Dict[str, Any]] = None
+    pkg_title = getattr(args, "title", "") or ""
+    pkg_thumb = getattr(args, "thumb", "") or ""
+    pkg_drama = getattr(args, "drama_name", "") or ""
+    pkg_path_arg = getattr(args, "packaging", "") or ""
+    if pkg_path_arg:
+        pp = Path(pkg_path_arg).expanduser().resolve()
+        if not pp.exists():
+            _emit({"status": "error", "message": f"Packaging file not found: {pkg_path_arg}"}, exit_code=1)
+        parsed_pkg = parse_packaging_markdown(pp.read_text(encoding="utf-8"))
+        sel_pkg = parsed_pkg.get("selected") or {}
+        if not pkg_title:
+            pkg_title = sel_pkg.get("title") or (sel_pkg.get("fallback_top_candidate") or {}).get("title", "")
+        if not pkg_thumb:
+            pkg_thumb = sel_pkg.get("thumb_text") or (sel_pkg.get("fallback_top_candidate") or {}).get("thumb_text", "")
+        if not pkg_drama:
+            pkg_drama = sel_pkg.get("drama_name") or ""
+    if pkg_title or pkg_thumb or pkg_path_arg:
+        hook_audit = score_opening_hook(
+            text,
+            title=pkg_title,
+            thumb_text=pkg_thumb,
+            drama_name=pkg_drama,
+        )
+
+    out_payload: Dict[str, Any] = {
+        "status": "ok",
+        "copy_path": str(copy_path),
+        "passed": len(issues) == 0,
+        "non_ws_chars": non_ws_chars,
+        "cjk_chars": cjk_chars,
+        "paragraph_count": len(paragraphs),
+        "sentence_count": len(sentences),
+        "avg_sentence_chars": round(sum(sent_lens) / max(1, len(sent_lens)), 1),
+        "max_sentence_chars": max(sent_lens) if sent_lens else 0,
+        "target_check": target_check,
+        "markdown_hits": md_hits,
+        "ost_meta_hits": ost_hits,
+        "fourth_wall_hits": fw_hits,
+        "forbid_hits": forbid_hits,
+        "missing_required": missing_required,
+        "term_counts": term_counts,
+        "issues": issues,
+    }
+    if hook_audit is not None:
+        out_payload["hook_audit"] = hook_audit
+    _emit(out_payload)
+
+
+def cmd_lint_packaging(args: argparse.Namespace) -> None:
+    """Deterministic Stage 2.5 Title + Thumbnail + Opening Hook linter."""
+    forbid_list = [w.strip() for w in (args.spoiler_forbid or "").split(",") if w.strip()]
+    hook_text = args.hook or ""
+    if args.copy and Path(args.copy).expanduser().exists():
+        hook_text = Path(args.copy).expanduser().read_text(encoding="utf-8")
+
+    if args.packaging_file:
+        res = audit_packaging_markdown(
+            args.packaging_file,
+            platform=args.platform or "",
+            drama_name=args.drama_name or "",
+            spoiler_forbid=forbid_list,
+            hook_text=hook_text,
+        )
+        if getattr(args, "compact", False):
+            compact_res = {k: v for k, v in res.items() if k != "candidates"}
+            _emit({"status": "ok", **compact_res})
+            return
+        _emit({"status": "ok", **res})
+        return
+
+    if not args.title:
+        _emit({"status": "error", "message": "Provide either --packaging-file or --title"}, exit_code=1)
+
+    res = lint_packaging(
+        args.title,
+        args.thumb or "",
+        platform=args.platform or "bilibili",
+        drama_name=args.drama_name or "",
+        spoiler_forbid=forbid_list,
+        hook_text=hook_text,
     )
+    _emit({"status": "ok", **res})
 
 
 def cmd_compress_images(args: argparse.Namespace) -> None:
@@ -2801,6 +2873,8 @@ def cmd_run_state(args: argparse.Namespace) -> None:
         state["combined_subtitles"] = str(Path(args.subtitles).expanduser().resolve())
     if args.plot_analysis:
         state["plot_analysis"] = str(Path(args.plot_analysis).expanduser().resolve())
+    if getattr(args, "packaging", ""):
+        state["packaging"] = str(Path(args.packaging).expanduser().resolve())
     if args.narration_copy:
         state["narration_copy"] = str(Path(args.narration_copy).expanduser().resolve())
     if args.visual_notes:
@@ -2839,10 +2913,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_probe.add_argument("--videos", nargs="+", required=True)
     p_probe.set_defaults(func=cmd_probe)
 
-    p_frames = sub.add_parser("extract-frames", help="Extract keyframe JPGs for multimodal verification")
+    p_frames = sub.add_parser("extract-frames", help="Extract keyframe JPGs for multimodal verification or cover base frames")
     p_frames.add_argument("--video", required=True)
     p_frames.add_argument("--output-dir", required=True)
-    p_frames.add_argument("--timestamps", default="", help="Comma-separated seconds (e.g. 12.5,45,120)")
+    p_frames.add_argument("--timestamps", default="", help="Comma-separated seconds or HH:MM:SS timestamps (e.g. 12.5,00:05:30,00:12:45)")
     p_frames.add_argument("--count", type=int, default=6)
     p_frames.set_defaults(func=cmd_extract_frames)
 
@@ -3036,7 +3110,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_audit.add_argument("--forbid", default="", help="Comma-separated forbidden spoiler/timeline-error phrases")
     p_audit.add_argument("--require", default="", help="Comma-separated required keywords from user notes/annotations")
     p_audit.add_argument("--terms", default="", help="Comma-separated proper nouns to count in copy and subtitles")
+    p_audit.add_argument("--packaging", default="", help="Optional Stage 2.5 packaging.md to score opening-hook alignment")
+    p_audit.add_argument("--title", default="", help="Optional selected video title to score opening-hook alignment")
+    p_audit.add_argument("--thumb", default="", help="Optional selected thumbnail short text to score opening-hook alignment")
+    p_audit.add_argument("--drama-name", default="", help="Optional drama name excluded from title-vs-hook token alignment")
     p_audit.set_defaults(func=cmd_audit_copy)
+
+    p_lpkg = sub.add_parser("lint-packaging", help="Deterministic Stage 2.5 Title + Thumbnail + Opening Hook linter")
+    p_lpkg.add_argument("--packaging-file", default="", help="Optional packaging.md path to batch-lint all candidates and selected row")
+    p_lpkg.add_argument("--title", default="", help="Single candidate title to lint")
+    p_lpkg.add_argument("--thumb", default="", help="Optional paired thumbnail short text (4-10 chars recommended)")
+    p_lpkg.add_argument("--platform", default="", help="Target platform: bilibili (default), youtube, douyin, xiaohongshu")
+    p_lpkg.add_argument("--drama-name", default="", help="Official drama/movie title for SEO presence check")
+    p_lpkg.add_argument("--spoiler-forbid", default="", help="Comma-separated keep_secret spoiler phrases forbidden in title/thumb")
+    p_lpkg.add_argument("--hook", default="", help="Optional inline opening hook text to score (0-100)")
+    p_lpkg.add_argument("--copy", default="", help="Optional narration_copy.txt path to score opening hook alignment")
+    p_lpkg.add_argument("--compact", action="store_true", help="Emit concise summary without full candidate breakdown")
+    p_lpkg.set_defaults(func=cmd_lint_packaging)
 
     p_cimg = sub.add_parser("compress-images", help="Batch-compress PNG/JPG reference/annotation images to compact <=1280px JPEGs via pure FFmpeg")
     p_cimg.add_argument("--input-dir", required=True)
@@ -3186,6 +3276,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rstate.add_argument("--video", action="append", default=[])
     p_rstate.add_argument("--subtitles", default="")
     p_rstate.add_argument("--plot-analysis", default="")
+    p_rstate.add_argument("--packaging", default="")
     p_rstate.add_argument("--narration-copy", default="")
     p_rstate.add_argument("--visual-notes", default="")
     p_rstate.add_argument("--scene-cuts", default="")

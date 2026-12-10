@@ -12,6 +12,7 @@ This plugin enforces fixed, cost-effective task-level model assignment across An
 | Visual Mismatch Micro-Window Patching & Recheck | `vf-fix-*` / `vf-recheck-final` | `Gemini 4 Neon` | `Low` | Fresh zero-history multimodal workers that inspect Stage 4C micro-windows and output structured JSON patches for `apply-patches` |
 | Post-Render Visual QA | `render-qa` | `Gemini 4 Neon` | `Low` | Fresh zero-history visual worker that inspects Stage 5 `verify_render/sheet_*.jpg` for CJK glyphs, framing, and subtitle sync in ~20s |
 | Plot Analysis & Web Synthesis | `plot-analyst` | `Gemini 4 Neon` | `High` | Deep long-context reasoning over multi-episode subtitles + Antigravity `search_web` context |
+| Packaging Strategy (Title, Cover & Hook Anchor) | `packager` | `Gemini 4 Neon` | `High` | High-CTR title/thumbnail psychology, spoiler redline design, and opening-hook alignment (reads compact `plot_analysis.md` + `visual_notes.md` only) |
 | Narration Copywriting | `copywriter` | `Gemini 4 Neon` | `High` | High-quality narrative hooks, pacing, factual fidelity, and literary expression across long episodes |
 | Segment Planning & Script Matching | `script-matcher` / `sm-part-*` | `Gemini 4 Neon` | `Medium` | Strong structured JSON compliance, timestamp alignment, and OST ratio accuracy with fast throughput |
 | Script Validation Repair (Round 1) | `script-repairer` | `Gemini 4 Hydrogen` | `Medium` | Fast targeted JSON/timestamp fixes from deterministic validation errors |

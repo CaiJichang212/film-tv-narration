@@ -1,8 +1,8 @@
 {
   "name": "narratoai-film-narration",
   "displayName": "NarratoAI Film & TV Narration",
-  "version": "1.5.0",
-  "description": "End-to-end Film & TV narration video creation plugin powered by NarratoAI media pipelines, fixed task-routed Gemini 4 Neon/Hydrogen models (with thinking levels), and customizable TTS voice engines.",
+  "version": "2.0.0",
+  "description": "End-to-end Film & TV narration video creation plugin powered by NarratoAI media pipelines, Packaging-First title/cover/hook linting (Stage 2.5), fixed task-routed Gemini 4 Neon/Hydrogen models (with thinking levels), and customizable TTS voice engines.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "帮我用影视解说模式制作这部电影的 800 字中文解说视频",

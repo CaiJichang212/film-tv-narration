@@ -15,7 +15,21 @@ import json
 import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+_PLATFORM_RULES: Dict[str, Dict[str, int]] = {
+    "bilibili": {"max_chars": 40, "ideal_min": 20, "ideal_max": 35, "front_window": 15, "mobile_cutoff": 30, "thumb_ideal_min": 4, "thumb_ideal_max": 10, "thumb_hard_max": 14},
+    "youtube": {"max_chars": 38, "max_ascii_chars": 70, "ideal_min": 18, "ideal_max": 34, "front_window": 18, "front_ascii_window": 45, "mobile_cutoff": 28, "mobile_ascii_cutoff": 55, "thumb_ideal_min": 3, "thumb_ideal_max": 8, "thumb_hard_max": 12, "thumb_ascii_ideal_max": 22, "thumb_ascii_hard_max": 30},
+    "douyin": {"max_chars": 30, "ideal_min": 14, "ideal_max": 24, "front_window": 10, "mobile_cutoff": 20, "thumb_ideal_min": 4, "thumb_ideal_max": 8, "thumb_hard_max": 12},
+    "xiaohongshu": {"max_chars": 22, "ideal_min": 12, "ideal_max": 20, "front_window": 10, "mobile_cutoff": 18, "thumb_ideal_min": 4, "thumb_ideal_max": 8, "thumb_hard_max": 12},
+}
+_CLICKBAIT_WORDS = ("震惊", "惊呆了", "全网疯传", "不看后悔", "千万别错过", "必看神作", "居然发生这种事", "看到最后我哭了", "太震撼了", "转发收藏")
+_DILUTING_CONJ = ("并且", "以及", "与此同时", "而且还")
+_GREETING_OPENERS = ("大家好", "欢迎来到", "欢迎收看", "今天给大家带来", "今天我们来聊聊", "本期视频", "废话不多说")
+_TENSION_KW = ("死", "杀", "疯", "崩", "失忆", "反转", "黑化", "真相", "秘密", "绝望", "骗", "救", "逃", "毁", "爆", "神剧", "回归", "惨", "炸", "赌", "命", "血", "暗", "冤", "仇", "泪", "刀", "险", "洗牌", "对立", "反目", "灭口", "重逢", "篡改", "造假", "失控", "深渊")
+_CONTRAST_KW = ("却", "竟", "竟然", "偏偏", "可", "然而", "没想到", "结果", "居然", "反而", "根本不是", "而是", "谁料", "不料")
+_QUESTION_KW = ("？", "?", "究竟", "到底", "怎么", "为何", "为什么", "谁")
+_STOPGRAMS: Set[str] = {"这个", "那个", "我们", "他们", "她们", "你们", "一个", "已经", "没有", "因为", "所以", "但是", "如果", "就是", "不是", "还是", "可以", "自己", "什么", "怎么", "时候", "第一", "第1", "神剧", "解说", "剧情", "视频", "电影", "韩剧", "美剧", "国产", "高分", "一口", "看完", "深度", "解析", "系列", "回归", "开局", "竟然", "居然", "变成", "成了", "结果"}
 
 _OST_META_CLICHES = (
     "直接听",
@@ -81,6 +95,187 @@ def _extract_items(raw_data: Any) -> List[Dict[str, Any]]:
     raise ValueError("Script JSON must be a list or an object with 'items'/'clips'")
 
 
+def _extract_pkg_tokens(text: str, exclude_text: str = "") -> Set[str]:
+    cleaned = str(text or "")
+    if exclude_text:
+        for part in re.split(r"[\s,/|]+", exclude_text.strip()):
+            if len(part) >= 2:
+                cleaned = cleaned.replace(part, " ")
+    cleaned = re.sub(r"(?:第\s*\d+\s*集|EP\s*\d+|S\d+E\d+|\b0?\d\b$)", " ", cleaned, flags=re.IGNORECASE)
+    toks: Set[str] = set()
+    for m in re.findall(r"[A-Za-z0-9]{2,}", cleaned):
+        if m.lower() not in {"ep", "s01", "s02"}:
+            toks.add(m.lower())
+    for seg in re.findall(r"[\u4e00-\u9fff]{2,}", cleaned):
+        for i in range(len(seg) - 1):
+            bg = seg[i : i + 2]
+            if bg not in _STOPGRAMS:
+                toks.add(bg)
+    return toks
+
+
+def _score_hook_light(text: str, title: str = "", thumb: str = "", drama_name: str = "") -> Dict[str, Any]:
+    paras = [p.strip() for p in re.split(r"\n\s*\n", str(text or "").strip()) if p.strip()]
+    ex = paras[0] if paras else str(text or "").strip()
+    if len(re.sub(r"\s+", "", ex)) > 220:
+        ex = ex[:200]
+    warns: List[str] = []
+    has_num = bool(re.search(r"\d+|[一二三四五六七八九十百千万两]+(?:年|天|小时|分钟|秒|名|个|条|次|起)", ex))
+    spec = (9 if has_num else 0) + min(16, len({w for w in _TENSION_KW if w in ex}) * 4)
+    cur = min(15, len({w for w in _CONTRAST_KW if w in ex}) * 5) + min(10, len({w for w in _QUESTION_KW if w in ex}) * 5)
+    align = 20
+    psrc = f"{title} {thumb}".strip()
+    if psrc:
+        pt = _extract_pkg_tokens(psrc, drama_name)
+        et = _extract_pkg_tokens(ex, drama_name)
+        if pt:
+            m = sorted(pt & et)
+            r = len(m) / len(pt)
+            align = 25 if (r >= 0.35 or len(m) >= 4) else 20 if (r >= 0.22 or len(m) >= 3) else 15 if (r >= 0.12 or len(m) >= 2) else 10 if len(m) == 1 else 4
+            if align < 15:
+                warns.append(f"开篇与标题/封面呼应度偏低（命中 {len(m)}/{len(pt)}）")
+    pacing = 25
+    gh = [g for g in _GREETING_OPENERS if g in ex.lower()]
+    if gh:
+        pacing -= 15
+        warns.append(f"开篇含寒暄套话: {gh}")
+    sents = [s.strip() for s in re.split(r"[。！？!?]+", ex) if s.strip()]
+    slens = [len(re.sub(r"\s+", "", s)) for s in sents]
+    avg_l = round(sum(slens) / max(1, len(slens)), 1)
+    if len(sents) < 2:
+        pacing -= 6
+    if avg_l > 36:
+        pacing -= 6
+    pacing = max(0, pacing)
+    total = spec + cur + align + pacing
+    return {"total_score": total, "passed": total >= 70 and not gh, "dimensions": {"specificity_stakes": spec, "curiosity_contrast": cur, "promise_alignment": align, "spoken_pacing": pacing}, "warnings": warns}
+
+
+def _lint_one_pkg(title: str, thumb: str = "", platform: str = "bilibili", drama_name: str = "", forbid: Sequence[str] = (), hook_text: str = "") -> Dict[str, Any]:
+    plat = (platform or "bilibili").strip().lower()
+    if plat not in _PLATFORM_RULES:
+        plat = "bilibili"
+    r = _PLATFORM_RULES[plat]
+    ct, cth = str(title or "").strip(), str(thumb or "").strip()
+    errs, warns = [], []
+    if not ct:
+        return {"passed": False, "packaging_score": 0, "platform": plat, "title": ct, "thumb_text": cth, "errors": ["标题不能为空"], "warnings": []}
+    cjk_heavy = len(re.findall(r"[\u4e00-\u9fff]", ct)) >= max(3, int(len(ct) * 0.25))
+    max_c = r["max_chars"] if cjk_heavy else r.get("max_ascii_chars", r["max_chars"])
+    fw = r["front_window"] if cjk_heavy else r.get("front_ascii_window", r["front_window"])
+    mc = r["mobile_cutoff"] if cjk_heavy else r.get("mobile_ascii_cutoff", r["mobile_cutoff"])
+    line1, prev = ct[:fw], ct[:mc] + ("..." if len(ct) > mc else "")
+    if len(ct) > max_c:
+        errs.append(f"标题总长 {len(ct)} 字超出 {plat} 上限（≤{max_c}）")
+    elif cjk_heavy and (len(ct) > r["ideal_max"] or len(ct) < r["ideal_min"]):
+        warns.append(f"标题长度 {len(ct)} 字不在推荐区间 {r['ideal_min']}–{r['ideal_max']}")
+    mp = re.match(r"^(【[^】]+】|\[[^\]]+\])", ct)
+    if mp:
+        if len(mp.group(1)) >= 8:
+            errs.append(f"开头冗余括号前缀占用 {len(mp.group(1))} 字")
+        elif len(mp.group(1)) >= 5:
+            warns.append(f"开头括号前缀占用 {len(mp.group(1))} 字")
+    if not (re.search(r"\d+|[一二三四五六七八九十百千万]+|[！!?？]", line1) or any(k in line1 for k in _TENSION_KW)):
+        warns.append(f"前 {fw} 字缺少强冲突或情绪钩子")
+    cb = [w for w in _CLICKBAIT_WORDS if w in ct or w in cth]
+    if cb:
+        errs.append(f"命中廉价营销号词: {cb}")
+    cj = [w for w in _DILUTING_CONJ if w in ct]
+    if cj:
+        warns.append(f"含稀释并列连词: {cj}")
+    sp = [w.strip() for w in forbid if w.strip() and (w.strip() in ct or w.strip() in cth)]
+    if sp:
+        errs.append(f"命中剧透红线词: {sp}")
+    if drama_name and drama_name.strip() and drama_name.strip() not in ct:
+        warns.append(f"标题未含精确剧名「{drama_name.strip()}」")
+    th_len = len(re.sub(r"\s+", "", cth))
+    th_cjk = len(re.findall(r"[\u4e00-\u9fff]", cth)) >= max(3, int(len(cth) * 0.25)) if cth else True
+    th_hard = r["thumb_hard_max"] if th_cjk else r.get("thumb_ascii_hard_max", 28)
+    th_ideal = r["thumb_ideal_max"] if th_cjk else r.get("thumb_ascii_ideal_max", 20)
+    ov = 0.0
+    if cth:
+        if th_len > th_hard:
+            errs.append(f"封面文案 {th_len} 字过长（上限 ≤{th_hard}）")
+        elif th_len > th_ideal or th_len < r["thumb_ideal_min"]:
+            warns.append(f"封面文案 {th_len} 字不在黄金区间 {r['thumb_ideal_min']}–{th_ideal}")
+        tt, tht = _extract_pkg_tokens(ct, drama_name), _extract_pkg_tokens(cth, drama_name)
+        if tht:
+            ov = round(len(tt & tht) / len(tht), 3)
+            if ov > 0.65:
+                errs.append(f"封面与标题高度重复（重合率 {ov:.0%}）")
+            elif ov > 0.45:
+                warns.append(f"封面与标题重复度偏高（重合率 {ov:.0%}）")
+    score = max(0, min(100, 100 - len(errs) * 22 - len(warns) * 8))
+    out: Dict[str, Any] = {"passed": len(errs) == 0, "packaging_score": score, "platform": plat, "title": ct, "title_chars": len(ct), "mobile_line1": line1, "mobile_preview": prev, "thumb_text": cth, "thumb_chars": th_len, "title_thumb_overlap_ratio": ov, "errors": errs, "warnings": warns}
+    if hook_text:
+        out["hook_audit"] = _score_hook_light(hook_text, ct, cth, drama_name)
+    return out
+
+
+def _parse_pkg_md(md_text: str) -> Dict[str, Any]:
+    def _ef(pats: Sequence[str]) -> str:
+        for pat in pats:
+            m = re.search(pat, md_text, flags=re.IGNORECASE | re.MULTILINE)
+            if m:
+                v = m.group(1).strip().strip("`*_ ")
+                if v and not v.startswith("<") and v not in {"待选", "TBD", "None", "无"}:
+                    return v
+        return ""
+    sel = {
+        "title": _ef([r"(?:Selected\s*Title|选定标题|最终标题)\s*[:：]\s*(.+)$"]),
+        "thumb_text": _ef([r"(?:Selected\s*Thumb(?:nail)?\s*Text|选定封面文案|封面短文案)\s*[:：]\s*(.+)$"]),
+        "platform": _ef([r"(?:Target\s*Platform|目标平台)\s*[:：]\s*([A-Za-z0-9_-]+)"]).lower(),
+        "drama_name": _ef([r"(?:Drama\s*Name|作品名称|剧名)\s*[:：]\s*《?([^》\n]+)》?$"]),
+        "spoiler_forbid": [w.strip().strip("`\"'“”") for w in re.split(r"[,，、;；/|]+", _ef([r"(?:keep_secret|Spoiler\s*Forbid|剧透红线(?:禁用词)?)\s*[:：]\s*(.+)$"])) if w.strip() and w.strip() not in {"无", "None", "N/A"}],
+    }
+    cands: List[Dict[str, str]] = []
+    lines = md_text.splitlines()
+    i = 0
+    while i < len(lines):
+        ln = lines[i].strip()
+        if ln.startswith("|") and ln.endswith("|") and i + 1 < len(lines) and lines[i + 1].strip().startswith("|") and "---" in lines[i + 1]:
+            hdrs = [c.strip().lower() for c in ln.strip("|").split("|")]
+            tc = next((k for k, h in enumerate(hdrs) if "标题" in h or "title" in h), -1)
+            thc = next((k for k, h in enumerate(hdrs) if "封面" in h or "thumb" in h or "cover" in h), -1)
+            if tc >= 0:
+                j = i + 2
+                while j < len(lines) and lines[j].strip().startswith("|"):
+                    cells = [c.strip().strip("`*") for c in lines[j].strip().strip("|").split("|")]
+                    if len(cells) > tc and cells[tc] and not cells[tc].startswith("<"):
+                        cands.append({"title": cells[tc], "thumb_text": cells[thc] if 0 <= thc < len(cells) else ""})
+                    j += 1
+                i = j
+                continue
+        i += 1
+    return {"selected": sel, "candidates": cands}
+
+
+def cmd_lint_packaging(args: argparse.Namespace) -> None:
+    forbid = [w.strip() for w in (args.spoiler_forbid or "").split(",") if w.strip()]
+    hook = args.hook or ""
+    if args.copy and Path(args.copy).expanduser().exists():
+        hook = Path(args.copy).expanduser().read_text(encoding="utf-8")
+    if args.packaging_file:
+        p = Path(args.packaging_file).expanduser().resolve()
+        parsed = _parse_pkg_md(p.read_text(encoding="utf-8"))
+        sel = parsed["selected"]
+        plat = args.platform or sel.get("platform") or "bilibili"
+        dn = args.drama_name or sel.get("drama_name") or ""
+        fb = forbid or sel.get("spoiler_forbid") or []
+        sel_res = _lint_one_pkg(sel["title"], sel.get("thumb_text", ""), plat, dn, fb, hook) if sel.get("title") else None
+        cand_res = []
+        for idx, c in enumerate(parsed["candidates"], start=1):
+            r = _lint_one_pkg(c["title"], c.get("thumb_text", ""), plat, dn, fb, hook if (idx == 1 and not sel_res and hook) else "")
+            r["index"] = idx
+            cand_res.append(r)
+        passed_c = sum(1 for c in cand_res if c["passed"])
+        _emit({"status": "ok", "packaging_path": str(p), "platform": plat, "passed": (sel_res["passed"] if sel_res else True) and (passed_c > 0 if cand_res else bool(sel_res)), "selected": sel_res, "candidate_count": len(cand_res), "passed_candidate_count": passed_c, "candidates": cand_res})
+        return
+    if not args.title:
+        _emit({"status": "error", "message": "Provide --packaging-file or --title"}, exit_code=1)
+    _emit({"status": "ok", **_lint_one_pkg(args.title, args.thumb or "", args.platform or "bilibili", args.drama_name or "", forbid, hook)})
+
+
 def cmd_audit_copy(args: argparse.Namespace) -> None:
     copy_path = Path(args.copy).expanduser().resolve()
     if not copy_path.exists():
@@ -135,7 +330,18 @@ def cmd_audit_copy(args: argparse.Namespace) -> None:
     if missing_required:
         issues.append(f"缺少必含词: {missing_required}")
 
-    _emit({
+    hook_audit: Optional[Dict[str, Any]] = None
+    pt, pth, pdn = getattr(args, "title", "") or "", getattr(args, "thumb", "") or "", getattr(args, "drama_name", "") or ""
+    if getattr(args, "packaging", "") and Path(args.packaging).expanduser().exists():
+        parsed_pkg = _parse_pkg_md(Path(args.packaging).expanduser().read_text(encoding="utf-8"))
+        sel = parsed_pkg["selected"]
+        pt = pt or sel.get("title") or (parsed_pkg["candidates"][0]["title"] if parsed_pkg["candidates"] else "")
+        pth = pth or sel.get("thumb_text") or (parsed_pkg["candidates"][0]["thumb_text"] if parsed_pkg["candidates"] else "")
+        pdn = pdn or sel.get("drama_name") or ""
+    if pt or pth or getattr(args, "packaging", ""):
+        hook_audit = _score_hook_light(text, pt, pth, pdn)
+
+    payload: Dict[str, Any] = {
         "status": "ok",
         "copy_path": str(copy_path),
         "passed": len(issues) == 0,
@@ -153,7 +359,10 @@ def cmd_audit_copy(args: argparse.Namespace) -> None:
         "missing_required": missing_required,
         "term_counts": term_counts,
         "issues": issues,
-    })
+    }
+    if hook_audit is not None:
+        payload["hook_audit"] = hook_audit
+    _emit(payload)
 
 
 def cmd_check_shard(args: argparse.Namespace) -> None:
@@ -287,7 +496,22 @@ def main() -> None:
     p_ac.add_argument("--forbid", default="")
     p_ac.add_argument("--require", default="")
     p_ac.add_argument("--terms", default="")
+    p_ac.add_argument("--packaging", default="")
+    p_ac.add_argument("--title", default="")
+    p_ac.add_argument("--thumb", default="")
+    p_ac.add_argument("--drama-name", default="")
     p_ac.set_defaults(func=cmd_audit_copy)
+
+    p_lp = sub.add_parser("lint-packaging")
+    p_lp.add_argument("--packaging-file", default="")
+    p_lp.add_argument("--title", default="")
+    p_lp.add_argument("--thumb", default="")
+    p_lp.add_argument("--platform", default="")
+    p_lp.add_argument("--drama-name", default="")
+    p_lp.add_argument("--spoiler-forbid", default="")
+    p_lp.add_argument("--hook", default="")
+    p_lp.add_argument("--copy", default="")
+    p_lp.set_defaults(func=cmd_lint_packaging)
 
     p_cs = sub.add_parser("check-shard")
     p_cs.add_argument("--script", required=True)

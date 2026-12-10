@@ -36,6 +36,7 @@ This skill **explicitly instructs** you to use the `swarm` tool to pin each reas
    - **Subtitle correction / translation (`srt-helper`)**: `Gemini 4 Hydrogen (Low)`
    - **Keyframe visual verification & QA (`frame-checker` / `vf-check-*` / `vf-fix-*` / `render-qa`)**: `Gemini 4 Neon (Low)`
    - **Plot analysis + Antigravity web background (`plot-analyst`)**: `Gemini 4 Neon (High)`
+   - **Packaging strategy: title, cover & opening-hook anchor (`packager`)**: `Gemini 4 Neon (High)`
    - **Narration copywriting (`copywriter`)**: `Gemini 4 Neon (High)`
    - **Segment planning & timestamp matching (`script-matcher` / `sm-part-*`)**: `Gemini 4 Neon (Medium)`
    - **Script JSON repair (`script-repairer`)**: `Gemini 4 Hydrogen (Medium)` for Round 1; escalate to `Gemini 4 Neon (High)` if Round 2–3 is needed
@@ -52,6 +53,7 @@ Confirm with the user (using sensible defaults if they want to start right away)
 - **Subtitle file(s)**: optional existing `.srt` / `.ass` / `.ssa` file(s); if absent, transcribe in Stage 1
 - **Film / TV Title (`drama_name`)** & **Genre (`drama_genre`)**: e.g. `剧情/情感`, `悬疑/犯罪`, `动作/冒险`, `喜剧/轻松`, `科幻/奇幻`, `历史/战争`, `恐怖/惊悚`, or custom
 - **Narration Language (`narration_language`)**: default `简体中文（中国）`
+- **Target Platform (`target_platform`)**: default `bilibili` (also supports `youtube`, `douyin`, `xiaohongshu`; used by Stage 2.5 title/cover packaging & `lint-packaging`, can be skipped if the user explicitly opts out of packaging)
 - **Target Word Count (`narration_word_count`)**: `100`–`5000` (default `500`)
 - **Original Sound Ratio (`original_sound_ratio`)**: `0`–`90` in steps of 10 (default `30`%)
 - **Output Settings**: aspect ratio (`16:9` / `9:16` / `1:1`), quality (`480p` / `576p` / `720p` / `1080p` / `1440p` / `2160p`), optional `--video-y` vertical offset, `--font-size` (`0` = auto-scale by resolution height), subtitle mask (optional), local BGM file (optional), single-pass parallel subtitle burn-in (**default when no BGM is used**, saving ~90s and avoiding secondary H.264 compression; pass `--two-pass` only if you want `merged_raw.mp4` preserved), Jianying draft export (optional).
@@ -78,15 +80,25 @@ Run `voice-config show` to check the active TTS engine:
 ### Stage 2: Plot Analysis (`Gemini 4 Neon (High)`)
 1. If web background is enabled and `drama_name` is provided (and the user has **not** restricted to first-hand sources only), **do NOT use Tavily** (`tavily_search.py` / `tavily_api_key`). Always use **Antigravity's built-in `search_web` tool** to gather public synopsis, official character names, and background context, and save concise findings to `<work_dir>/web_context.txt`.
 2. Dispatch `plot-analyst` (`Gemini 4 Neon (High)`) with a compact brief pointing to `prompt-templates.md §1`, `<work_dir>/combined_subtitles.txt`, optional `<work_dir>/web_context.txt` / local first-hand docs, and optional `<work_dir>/visual_notes.md`. Have it write `<work_dir>/plot_analysis.md` (cross-checking manual notes against on-screen subtitle years/arithmetic and surfacing any first-hand vs. external-case tension cleanly).
-3. **Human Checkpoint 1**: Present `<work_dir>/plot_analysis.md` (and any first-hand vs. real-world case decision if applicable) to the user for review/edits before continuing.
+
+### Stage 2.5: Packaging Strategy — Title, Cover & Opening-Hook Anchor (`Gemini 4 Neon (High)`)
+> **Packaging First**: Lock the video's title, cover short-text/framing, spoiler redlines, and opening 15s hook promise **before** writing `narration_copy.txt`, so the script and edits fulfill the exact click promise without wasted rewrites. Skip only if the user explicitly opts out.
+
+1. *(Optional, non-First-Hand-Only runs only)* Run at most 1 lightweight `search_web` query for recent high-CTR title patterns of the same show/genre on `target_platform` and save concise takeaways to `<work_dir>/packaging_refs.txt` (skip automatically in First-Hand-Only mode).
+2. Dispatch `packager` (`Gemini 4 Neon (High)`) with a compact brief pointing to `prompt-templates.md §1.5`, `references/packaging-methodology.md`, `<work_dir>/plot_analysis.md`, `<work_dir>/visual_notes.md` (and optional `packaging_refs.txt`), `drama_name`, `drama_genre`, and `target_platform` (default `bilibili`). Have it write `<work_dir>/packaging.md` and self-validate all candidates inside the sandbox via `python3 <work_dir>/_worker_tools.py lint-packaging --packaging-file <work_dir>/packaging.md`.
+3. Extract clean, full-resolution cover candidate base frames from the Top 3 candidate timestamps in `packaging.md` (takes `< 2s`):
+   ```bash
+   film-narration extract-frames --video <v1> --timestamps "<ts1>,<ts2>,<ts3>" --output-dir <work_dir>/cover_candidates
+   ```
+4. **Human Checkpoint 1 (Merged Plot + Packaging Gate)**: Present `<work_dir>/plot_analysis.md` summary (plus any first-hand vs. real-world case decision) **together with** `<work_dir>/packaging.md` Top 3 title/cover pairs (with `lint-packaging` scores & `<work_dir>/cover_candidates/` links). Ask the user to confirm plot accuracy and pick 1 primary packaging direction, then record the selection in `<work_dir>/packaging.md` (`## Selected Packaging`) before proceeding to Stage 3.
 
 ### Stage 3: Narration Copywriting (`Gemini 4 Neon (High)`)
-1. Dispatch `copywriter` (`Gemini 4 Neon (High)`) with a compact brief pointing to `prompt-templates.md §2`, `<work_dir>/plot_analysis.md`, `<work_dir>/combined_subtitles.txt` (plus any user-supplied local authoritative case compilations directly to `copywriter`—do not read 600+ line case files into Coordinator), `drama_name`, `drama_genre`, `narration_language`, and `narration_word_count` (`±7%` tolerance; max 1 localized `edit_file` pass—never repeated full-file `write_file` rewrites). Have it write plain text narration copy to `<work_dir>/narration_copy.txt`.
+1. Dispatch `copywriter` (`Gemini 4 Neon (High)`) with a compact brief pointing to `prompt-templates.md §2`, `<work_dir>/plot_analysis.md`, `<work_dir>/packaging.md` (locked selected title, cover text, spoiler redlines, and opening 15s hook anchor), `<work_dir>/combined_subtitles.txt` (plus any user-supplied local authoritative case compilations directly to `copywriter`—do not read 600+ line case files into Coordinator), `drama_name`, `drama_genre`, `narration_language`, and `narration_word_count` (`±7%` tolerance; max 1 localized `edit_file` pass—never repeated full-file `write_file` rewrites). Have it write plain text narration copy to `<work_dir>/narration_copy.txt`.
 2. **Pre-Checkpoint Deterministic Audit (`audit-copy`) & Annotated-Frame Enrichment (`v2`/`v3`)**:
-   - Run `film_narration_cli.py audit-copy --copy <work_dir>/narration_copy.txt --subtitles <work_dir>/combined_subtitles.txt --target-chars <N> [--forbid ...] [--require ...] [--terms ...]` to verify word count, zero Markdown/OST meta-clichés/fourth-wall wording, timeline arithmetic redlines, annotation keyword coverage, and proper-noun spelling.
+   - Run `film_narration_cli.py audit-copy --copy <work_dir>/narration_copy.txt --subtitles <work_dir>/combined_subtitles.txt --packaging <work_dir>/packaging.md --target-chars <N> [--forbid ...] [--require ...] [--terms ...]` to verify word count, zero Markdown/OST meta-clichés/fourth-wall wording, timeline arithmetic redlines, annotation keyword coverage, proper-noun spelling, AND `hook_audit` (opening 15s promise alignment & score `>= 70`).
    - If the user provides annotated screenshots (`第X集标注/`), compress them via `compress-images` and inspect across lightweight parallel visual shards (`≤ 6–8` compact JPEGs per worker, no full subtitle dump) into `<work_dir>/tradecraft_visual_details.md`, then dispatch `copywriter-v2` to weave those verified details into the user's edited base copy.
 3. **Human Checkpoint 2 & Mandatory Phase A → Phase B Handoff Gate**:
-   - Present `<work_dir>/narration_copy.txt` (or enriched `v2`) and `audit-copy` summary to the user for review.
+   - Present `<work_dir>/narration_copy.txt` (or enriched `v2`) and `audit-copy` summary (including `hook_audit` score) to the user for review.
    - **Hard Context Hygiene Gate (`> 80k` tokens or `> 100` expected clips)**: At Checkpoint 2, automatically persist `<work_dir>/run_state.json`:
      ```bash
      film-narration run-state save \
@@ -96,6 +108,7 @@ Run `voice-config show` to check the active TTS engine:
        --video <v1> \
        --subtitles <work_dir>/combined_subtitles.txt \
        --plot-analysis <work_dir>/plot_analysis.md \
+       --packaging <work_dir>/packaging.md \
        --narration-copy <work_dir>/narration_copy.txt \
        --visual-notes <work_dir>/visual_notes.md \
        --scene-cuts <work_dir>/scene_cuts.txt \
@@ -218,7 +231,7 @@ Run `voice-config show` to check the active TTS engine:
    - Inspect `sync_audit` (`passed: true`, `av_delta_seconds <= 0.25`, `ost0_tail_gap_over_500ms_count == 0`), `pacing_audit` (`ost0_freeze_pad_count == 0`, `max_tts_src_ratio`, `worst_clips`), and `timings_sec` in the `render` (or `stage5-qa`) JSON output.
    - Dispatch a fresh, zero-history `render-qa` worker (`Gemini 4 Neon (Low)`) with `prompt-templates.md §8` and the `verify_render/sheet_*.jpg` paths (typically 2 compact JPEGs) to verify CJK subtitle glyph rendering (no tofu boxes), framing/black bars, hardcoded-subtitle clearance, and subtitle-to-scene sync. Kill `render-qa` once its concise 5-line verdict is received.
    - *(For multi-episode series)* Persist series defaults for the next episode via `film_narration_cli.py series-profile save --path <series_root>/<drama_name>_series_profile.json --from-manifest <render_manifest.json>`.
-   - Report the rendered video path with a clickable `file://` link along with resolution, duration, `sync_audit`, and `render-qa` summary.
+   - Report the rendered video path with a clickable `file://` link along with resolution, duration, `sync_audit`, and `render-qa` summary, **plus a Final Publishing Packaging Bundle** (if `<work_dir>/packaging.md` exists: final title, cover short-text, clickable links to `<work_dir>/cover_candidates/*.jpg`, concise video description, recommended SEO tags, and a quick check that the rendered opening 15s fulfills the title/cover promise).
 
 ### Stage 6 (Optional): Export Jianying Draft
 If the user requests a Jianying draft, run `film_narration_cli.py export-jianying --script <work_dir>/script_validated.json --videos ... --draft-dir <jianying_draft_folder> --draft-name <name>` and report the exported draft path.
