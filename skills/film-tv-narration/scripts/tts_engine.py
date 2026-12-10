@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import random
 import subprocess
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -53,7 +55,7 @@ def _synthesize_mimo_tts(text: str, voice_name: str, output_file: Path, options:
 
     last_error: Optional[Exception] = None
     audio_bytes: Optional[bytes] = None
-    for _ in range(retries):
+    for attempt in range(retries):
         try:
             resp = requests.post(endpoint, headers=headers, json=payload, timeout=timeout)
             resp.raise_for_status()
@@ -70,6 +72,8 @@ def _synthesize_mimo_tts(text: str, voice_name: str, output_file: Path, options:
             break
         except Exception as exc:
             last_error = exc
+            if attempt + 1 < retries:
+                time.sleep(min(8.0, 0.5 * (2**attempt) + random.uniform(0.0, 0.35)))
 
     if not audio_bytes:
         raise RuntimeError(f"MiMo TTS synthesis failed: {last_error}")
@@ -262,11 +266,11 @@ def _synthesize_local_http_tts(
     output_file.write_bytes(resp.content)
 
 
-def _apply_atempo(audio_path: Path, rate: float) -> None:
-    """Adjust audio tempo cleanly via FFmpeg atempo without altering pitch."""
+def build_atempo_filter_chain(rate: float) -> str:
+    """Build FFmpeg atempo filter chain for any positive playback speed rate (empty string if ~1.0)."""
     speed = float(rate)
     if abs(speed - 1.0) <= 0.01:
-        return
+        return ""
     factors: List[float] = []
     remaining = speed
     while remaining > 2.0:
@@ -276,7 +280,19 @@ def _apply_atempo(audio_path: Path, rate: float) -> None:
         factors.append(0.5)
         remaining /= 0.5
     factors.append(remaining)
-    filter_chain = ",".join(f"atempo={f:.3f}" for f in factors)
+    return ",".join(f"atempo={f:.3f}" for f in factors)
+
+
+def engine_uses_post_atempo(engine_id: str) -> bool:
+    """Return True when the TTS engine relies on FFmpeg atempo post-processing rather than native API rate."""
+    return str(engine_id or "").strip().lower() in {"mimo_tts", "mimo-tts"}
+
+
+def _apply_atempo(audio_path: Path, rate: float) -> None:
+    """Adjust audio tempo cleanly via FFmpeg atempo without altering pitch."""
+    filter_chain = build_atempo_filter_chain(rate)
+    if not filter_chain:
+        return
     tmp_path = audio_path.with_name(f"{audio_path.stem}_tempo{audio_path.suffix}")
     subprocess.run(
         [
@@ -304,6 +320,7 @@ def synthesize_tts(
     options: Dict[str, Any],
     rate: float = 1.0,
     pitch: float = 1.0,
+    apply_atempo: bool = True,
 ) -> Path:
     """Dispatch TTS synthesis across all supported standalone engines."""
     out = Path(output_file).expanduser().resolve()
@@ -311,7 +328,8 @@ def synthesize_tts(
 
     if engine in {"mimo_tts", "mimo-tts"}:
         _synthesize_mimo_tts(text, voice_name, out, options)
-        _apply_atempo(out, rate)
+        if apply_atempo:
+            _apply_atempo(out, rate)
     elif engine == "edge_tts":
         _synthesize_edge_tts(text, voice_name, out, rate=rate, pitch=pitch)
     elif engine == "doubaotts":

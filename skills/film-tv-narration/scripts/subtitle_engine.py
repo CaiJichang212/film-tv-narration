@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -28,6 +28,8 @@ NARRATION_DURATION_TOLERANCE_SECONDS = 0.5
 PUBLIC_SCRIPT_FIELDS = ["_id", "video_id", "video_name", "timestamp", "picture", "narration", "OST"]
 _HTML_TAG_RE = re.compile(r"</?[a-zA-Z][^>]*>")
 _ASS_OVERRIDE_RE = re.compile(r"\{\\[^}]*\}")
+_ASS_TIME_RE = re.compile(r"^(?P<h>\d+):(?P<m>\d{1,2}):(?P<s>\d{1,2})[.,](?P<frac>\d{1,3})$")
+_ASS_DRAWING_RE = re.compile(r"\{\\[^}]*p[1-9][^}]*\}", re.IGNORECASE)
 
 
 def strip_subtitle_markup(text: str) -> str:
@@ -35,6 +37,95 @@ def strip_subtitle_markup(text: str) -> str:
     cleaned = _HTML_TAG_RE.sub("", str(text or ""))
     cleaned = _ASS_OVERRIDE_RE.sub("", cleaned)
     return cleaned
+
+
+def _ass_timestamp_to_ms(raw: str) -> Optional[int]:
+    m = _ASS_TIME_RE.match(str(raw or "").strip())
+    if not m:
+        return None
+    h = int(m.group("h"))
+    mm = int(m.group("m"))
+    s = int(m.group("s"))
+    frac = m.group("frac")
+    if len(frac) == 1:
+        ms = int(frac) * 100
+    elif len(frac) == 2:
+        ms = int(frac) * 10
+    else:
+        ms = int(frac[:3])
+    return ((h * 60 + mm) * 60 + s) * 1000 + ms
+
+
+def _looks_like_ass(content: str, sub_path: str = "") -> bool:
+    if sub_path and Path(sub_path).suffix.lower() in {".ass", ".ssa"}:
+        return True
+    low = str(content or "").lower()
+    return "[events]" in low and "dialogue:" in low and not SRT_RANGE_RE.search(content)
+
+
+def ass_to_srt_text(content: str, *, strip_tags: bool = True) -> str:
+    """Convert ASS/SSA subtitle text to canonical SRT blocks in pure Python."""
+    in_events = False
+    field_names: List[str] = [
+        "layer",
+        "start",
+        "end",
+        "style",
+        "name",
+        "marginl",
+        "marginr",
+        "marginv",
+        "effect",
+        "text",
+    ]
+    parsed: List[Tuple[int, int, int, str]] = []
+
+    for order_idx, raw_line in enumerate(str(content or "").splitlines()):
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_events = line.lower() == "[events]"
+            continue
+        if not in_events:
+            # Also tolerate standalone Dialogue: snippets without an [Events] header
+            if not line.lower().startswith("dialogue:"):
+                continue
+        if line.lower().startswith("format:"):
+            cols = [c.strip().lower() for c in line.split(":", 1)[1].split(",") if c.strip()]
+            if cols:
+                field_names = cols
+            continue
+        if not line.lower().startswith("dialogue:"):
+            continue
+
+        body = line.split(":", 1)[1].lstrip()
+        max_splits = max(1, len(field_names) - 1)
+        parts = body.split(",", max_splits)
+        if len(parts) < len(field_names):
+            continue
+        row = {field_names[i]: parts[i].strip() for i in range(len(field_names))}
+        start_ms = _ass_timestamp_to_ms(row.get("start", ""))
+        end_ms = _ass_timestamp_to_ms(row.get("end", ""))
+        if start_ms is None or end_ms is None or end_ms <= start_ms:
+            continue
+
+        raw_text = row.get("text", "")
+        if _ASS_DRAWING_RE.search(raw_text):
+            continue
+        text = raw_text.replace("\\N", " ").replace("\\n", " ").replace("\\h", " ")
+        if strip_tags:
+            text = strip_subtitle_markup(text)
+        text = re.sub(r"\s+", " ", text).strip()
+        if not text:
+            continue
+        parsed.append((start_ms, end_ms, order_idx, text))
+
+    parsed.sort(key=lambda item: (item[0], item[1], item[2]))
+    blocks: List[str] = []
+    for idx, (s_ms, e_ms, _ord, text) in enumerate(parsed, start=1):
+        blocks.append(f"{idx}\n{ms_to_timestamp(s_ms)} --> {ms_to_timestamp(e_ms)}\n{text}")
+    return "\n\n".join(blocks) + ("\n" if blocks else "")
 
 
 @dataclass(frozen=True)
@@ -52,6 +143,57 @@ class ScriptValidationResult:
     valid: bool
     errors: List[str]
     items: List[Dict[str, Any]]
+    warnings: List[str] = field(default_factory=list)
+
+
+def _flexible_time_to_ms(raw: str) -> int:
+    text = str(raw or "").strip().replace(",", ".")
+    if not text:
+        raise ValueError("Empty timestamp value")
+    if ":" not in text:
+        return max(0, int(round(float(text) * 1000)))
+    parts = text.split(":")
+    if len(parts) == 2:
+        return max(0, int(round((int(parts[0]) * 60 + float(parts[1])) * 1000)))
+    if len(parts) == 3:
+        return max(0, int(round((int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])) * 1000)))
+    raise ValueError(f"Unsupported timestamp format: {raw}")
+
+
+def parse_exclude_ranges(raw: str) -> List[Tuple[Optional[int], int, int]]:
+    """Parse comma-separated hard-exclusion ranges into [(video_id_or_None, start_ms, end_ms), ...].
+
+    Supports formats like:
+      - '00:00:00-00:00:08,00:03:29-00:04:33,00:49:19-00:51:51'
+      - '00:00:00,000-00:00:08,000' (when split on ';' or whitespace, or smart regex)
+      - '1:00:00:00-00:00:08' (video_id prefix)
+      - '0-8.5,209-273' (seconds)
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return []
+    # Split on ';' or ',' NOT followed by 3 digits (so '00:00:00,000' milliseconds stay intact)
+    tokens = [t.strip() for t in re.split(r"[;]|,(?!\d{3}(?:\b|-|$))", text) if t.strip()]
+    ranges: List[Tuple[Optional[int], int, int]] = []
+    for tok in tokens:
+        if "-" not in tok:
+            raise ValueError(f"排除区间格式应为 'start-end'，收到: {tok}")
+        s_raw, e_raw = (p.strip() for p in tok.split("-", 1))
+        vid: Optional[int] = None
+        # Detect explicit video_id prefix (e.g. '1:00:00:00-00:00:08' or '2:10-20'):
+        # left side has strictly more colons than right side and starts with a positive integer >= 1.
+        if s_raw.count(":") > e_raw.count(":") and ":" in s_raw:
+            cand_vid, cand_s = s_raw.split(":", 1)
+            cand_vid_s = cand_vid.strip()
+            if cand_vid_s.isdigit() and int(cand_vid_s) >= 1:
+                vid = int(cand_vid_s)
+                s_raw = cand_s.strip()
+        s_ms = _flexible_time_to_ms(s_raw)
+        e_ms = _flexible_time_to_ms(e_raw)
+        if e_ms <= s_ms:
+            raise ValueError(f"排除区间结束时间必须大于开始时间: {tok}")
+        ranges.append((vid, s_ms, e_ms))
+    return ranges
 
 
 def read_subtitle_text(path: str | Path) -> str:
@@ -99,21 +241,23 @@ def combine_subtitles(
     *,
     strip_tags: bool = True,
 ) -> str:
-    """Combine one or more SRT files into multi-video '# 视频 N: filename' sections."""
+    """Combine one or more SRT/ASS/SSA files into multi-video '# 视频 N: filename' sections."""
     vpaths = [str(p).strip() for p in (video_paths or []) if str(p).strip()]
     sections: List[str] = []
     for index, sub_path in enumerate(subtitle_paths, start=1):
         if not os.path.exists(sub_path):
             raise FileNotFoundError(f"Subtitle file not found: {sub_path}")
-        content = read_subtitle_text(sub_path).strip()
-        if strip_tags:
-            content = strip_subtitle_markup(content).strip()
+        raw_content = read_subtitle_text(sub_path).strip()
+        if _looks_like_ass(raw_content, str(sub_path)):
+            content = ass_to_srt_text(raw_content, strip_tags=strip_tags).strip()
+        else:
+            content = strip_subtitle_markup(raw_content).strip() if strip_tags else raw_content
         video_path = vpaths[index - 1] if index <= len(vpaths) else ""
         if video_path:
             header = f"# 视频 {index}: {os.path.basename(video_path)}\n字幕文件: {os.path.basename(sub_path)}"
         else:
             header = f"# 视频 {index}\n字幕文件: {os.path.basename(sub_path)}"
-        sections.append(f"{header}\n{content}".strip())
+        sections.append(f"{header}\n\n{content}".strip() if content else header)
     return "\n\n".join(sections)
 
 
@@ -158,6 +302,8 @@ def build_subtitle_index(
     vpaths = [str(p).strip() for p in (video_paths or []) if str(p).strip()]
     cues: List[SubtitleCue] = []
     for video_id, video_name, section_text in _split_subtitle_sections(subtitle_content, vpaths):
+        if _looks_like_ass(section_text):
+            section_text = ass_to_srt_text(section_text, strip_tags=True)
         lines = section_text.splitlines()
         i = 0
         while i < len(lines):
@@ -233,11 +379,16 @@ def validate_narration_script_items(
     items: Any,
     subtitle_index: Sequence[SubtitleCue],
     video_paths: Optional[Iterable[str]] = None,
+    *,
+    exclude_ranges: Optional[Sequence[Tuple[Optional[int], int, int]]] = None,
+    video_durations_ms: Optional[Dict[int, int]] = None,
+    long_clip_warn_chars: int = 45,
 ) -> ScriptValidationResult:
-    """Validate Film & TV narration clip JSON against timestamps, overlaps, OST, and pacing rules."""
+    """Validate Film & TV narration clip JSON against timestamps, overlaps, exclusions, OST, and pacing rules."""
     errors: List[str] = []
+    warnings: List[str] = []
     if not isinstance(items, list) or not items:
-        return ScriptValidationResult(False, ["解说脚本 items 必须是非空数组"], [])
+        return ScriptValidationResult(False, ["解说脚本 items 必须是非空数组"], [], [])
 
     vpaths = [str(p).strip() for p in (video_paths or []) if str(p).strip()]
     normalized_items = normalize_script_video_sources(items, vpaths)
@@ -248,6 +399,8 @@ def validate_narration_script_items(
     ranges_by_video: Dict[int, List[Tuple[int, int, int]]] = {}
     seen_ids = set()
     required_fields = ["_id", "video_id", "video_name", "timestamp", "picture", "narration", "OST"]
+    ex_ranges = list(exclude_ranges or [])
+    dur_map = dict(video_durations_ms or {})
 
     for index, item in enumerate(normalized_items):
         if not isinstance(item, dict):
@@ -303,12 +456,25 @@ def validate_narration_script_items(
                             )
                     ranges_by_video.setdefault(vid, []).append((start_ms, end_ms, item_id))
 
-                    cues_for_vid = [c for c in subtitle_index if c.video_id == vid]
-                    if cues_for_vid:
-                        min_s = min(c.start_ms for c in cues_for_vid)
-                        max_e = max(c.end_ms for c in cues_for_vid)
-                        if start_ms > max_e + 5000 or end_ms < max(0, min_s - 5000):
-                            errors.append(f"片段 _id={item_id} 时间戳 {canonical_ts} 超出视频 {vid} 字幕范围")
+                    for ex_vid, ex_start, ex_end in ex_ranges:
+                        if (ex_vid is None or ex_vid == vid) and start_ms < ex_end and end_ms > ex_start:
+                            errors.append(
+                                f"片段 _id={item_id} 时间戳 {canonical_ts} 命中硬排除区间 ({ms_to_timestamp(ex_start)}-{ms_to_timestamp(ex_end)})"
+                            )
+
+                    vid_dur_ms = dur_map.get(vid, 0)
+                    if vid_dur_ms > 0:
+                        if start_ms >= vid_dur_ms or end_ms > vid_dur_ms + 1000:
+                            errors.append(
+                                f"片段 _id={item_id} 时间戳 {canonical_ts} 超出视频 {vid} 总时长 ({ms_to_timestamp(vid_dur_ms)})"
+                            )
+                    else:
+                        cues_for_vid = [c for c in subtitle_index if c.video_id == vid]
+                        if cues_for_vid:
+                            min_s = min(c.start_ms for c in cues_for_vid)
+                            max_e = max(c.end_ms for c in cues_for_vid)
+                            if start_ms > max_e + 5000 or end_ms < max(0, min_s - 5000):
+                                errors.append(f"片段 _id={item_id} 时间戳 {canonical_ts} 超出视频 {vid} 字幕范围")
 
                 if ost == 0:
                     max_chars = _max_narration_chars(start_ms, end_ms)
@@ -316,6 +482,10 @@ def validate_narration_script_items(
                     if actual_chars > max_chars:
                         errors.append(
                             f"片段 _id={item_id} 解说字数过密 ({actual_chars} 字 > 允许上限 {max_chars} 字，时长 {(end_ms - start_ms)/1000:.1f}s)"
+                        )
+                    elif long_clip_warn_chars > 0 and actual_chars > long_clip_warn_chars:
+                        warnings.append(
+                            f"片段 _id={item_id} 解说字数较长 ({actual_chars} 字 > {long_clip_warn_chars} 字)，建议按句号/逗号拆分以提升音画节奏"
                         )
         except ValueError as exc:
             errors.append(f"片段 _id={item_id} 时间戳无效: {exc}")
@@ -357,7 +527,7 @@ def validate_narration_script_items(
         for item in normalized_items
         if isinstance(item, dict)
     ]
-    return ScriptValidationResult(valid=len(errors) == 0, errors=errors, items=cleaned)
+    return ScriptValidationResult(valid=len(errors) == 0, errors=errors, items=cleaned, warnings=warnings)
 
 
 def _seconds_to_srt(seconds: float) -> str:

@@ -21,8 +21,8 @@ Distilled from real-world end-to-end production runs (including multi-round visu
 
 ## 2. Subtitle Cleaning, Fonts & Resolution-Aware Framing
 
-1. **Automatic HTML/ASS Tag Stripping**:
-   - `prepare-subtitles` automatically strips `<font ...>`, `<i>`, `<b>`, and `{\...}` ASS styling tags from `.srt` files (pass `--keep-tags` only if raw markup is explicitly needed). This saves LLM tokens and keeps contact-sheet headers clean.
+1. **Native `.srt` / `.ass` / `.ssa` Support & Automatic Markup Stripping**:
+   - `prepare-subtitles` natively parses `.srt`, `.ass`, and `.ssa` subtitle files (stripping `<font ...>`, `<i>`, `<b>`, and `{\...}` ASS tags, ignoring `Comment:`/vector-drawing lines, converting `\N` to spaces, and inserting a clean blank line after `# 视频 N:` headers so `split-episode` never swallows Cue #1). Pass `--keep-tags` only if raw markup is explicitly needed.
 2. **Never Use `PingFang SC` with FFmpeg `libass` on macOS**:
    - **Symptom**: All Chinese subtitles silently render as tofu boxes (`□□□`) with zero FFmpeg errors.
    - **Fix**: Default font is `Hiragino Sans GB` (with cross-platform CJK font fallback for contact-sheet `drawtext`). Always inspect a rendered frame after Stage 5 to verify glyph rendering.
@@ -42,11 +42,13 @@ Distilled from real-world end-to-end production runs (including multi-round visu
    - Note intro/outro hard-exclusion timestamps (e.g. license card, opening credits, ending song) and mark cross-cut location switches explicitly so narration stays inside the matching location's sub-window.
 2. **Hook Clip Timestamp Allocation**:
    - Because `validate-script` enforces strict non-overlap within each `video_id`, opening hook clips (`_id=1..N`) that preview later plot moments must claim small dedicated sub-windows so they do not starve or shift the later chronological scene.
-3. **Pre-Dialogue Opening Footage vs. `validate-script`**:
-   - `validate-script` checks that every clip overlaps `[first_subtitle_start - 5s, last_subtitle_end + 5s]`. Avoid assigning clips to completely silent opening seconds before `first_subtitle_start - 5s` unless you intentionally extend the clip's `end_ms` into that range.
-4. **Mandatory Pre-Render Gate (`verify-frames` + `frame-checker`)**:
-   - Always run `verify-frames` and have `frame-checker` inspect every `verify_sheet_*.png`.
+3. **Silent Post-Dialogue Ending Footage vs. `validate-script` & Hard Exclusions**:
+   - Always pass `--videos <v1> ...` and `--exclude-ranges "00:00:00-00:00:08,..."` to `validate-script`, `merge-scripts`, and `apply-patches`. When real video files are provided, `validate-script` validates timestamps against the true video duration (bounded by `--exclude-ranges`) instead of capping at `last_subtitle_end + 5s`, so silent suspense endings can be split cleanly into standard 20–35 char clips rather than forced into one 80+ char clip.
+4. **Mandatory Pre-Render Gate (`verify-frames` + `slice-verify` + `vf-check-*`)**:
+   - Always run `verify-frames --compact` and `slice-verify` (each `vf_slice_k.json` embeds exact absolute `sheet_paths` to prevent missing-subdirectory errors) and have parallel `vf-check-*` workers inspect every `verify_sheet_*.jpg`.
    - Enforce **Opening-Frame Priority (`OST=0`)**: Frame `[1/2]` (~20% into the clip) must already depict the target scene/character. Because `_render_single_clip` trims from the tail when TTS is shorter than the clip window, a clip whose target scene only appears at `[2/2]` will show the wrong scene in the rendered video!
+5. **Unified Script JSON Shape**:
+   - Sharded inputs (`script_part*.json`) may be either `{"items": [...]}` or a top-level list `[...]`, while `vf_slice_*.json` / `recheck_slice.json` use `{"sheet_paths": [...], "clips": [...]}`. All CLI subcommands normalize via `_extract_script_items`, and canonical validated outputs (`script_raw.json`, `script_validated.json`) are always top-level JSON arrays `[...]`.
 
 ---
 
@@ -87,19 +89,21 @@ Distilled from complex multi-timeline episode production (flashbacks + dense cro
 3. **Worker `PERMISSION_DENIED (403)` & Killed Roster Name Collision**:
    - **Symptom**: A swarm worker fails at launch with `PERMISSION_DENIED (403)` on a specific model tier, or `swarm(action="add")` errors with `the swarm already has a member named "<name>"` after killing a previous worker.
    - **Fix**: Switch immediately along the cost-safe fallback chain in `model-routing.md` (e.g., `Gemini 4 Neon (Low)` -> `Gemini 4 Hydrogen (Medium)`) and inform the user. Never reuse a killed worker's exact name—always append a version or shard suffix (`frame-checker-2`, `copywriter-v2`, `vc-shard-1..3`).
-4. **Long-Episode `script-matcher` EOF / Timeout**:
-   - **Symptom**: On 3,500+ char scripts (`100+` clips), a single `script-matcher` pass reading full copy + full 3,000-line subtitles + visual logs can stall or hit output limits.
-   - **Fix**: Run `film_narration_cli.py detect-scenes --video <v> --output <work_dir>/scene_cuts.txt` for shot-boundary anchors and `film_narration_cli.py split-episode --subtitles ... --copy ... --midpoint ... --output-dir <work_dir>` to partition cleanly into two non-overlapping halves (`sm-part-1` and `sm-part-2`). Merge, renumber `_id`/`播放原片+<_id>`, and validate 100% text preservation in one command with `film_narration_cli.py merge-scripts --inputs script_part1.json script_part2.json --output script_raw.json --subtitles ... --videos ... --narration-copy ... --validated-output script_validated.json`.
-5. **Zero-Image Coordinator & Parallel Micro-Window Fix Loop for Stage 4C Mismatches**:
-   - **Symptom**: Reading 30–50 micro-window / recheck JPEG sheets directly in the Coordinator's main conversation context bloats context past 330k–360k tokens, causing 180–280s per-turn latency and repeated 5-minute `stream idle timeout` failures that also poison Stage 5.
+4. **Long-Episode `script-matcher` `EOF` Deadlock & 4-Shard Sandbox Protocol**:
+   - **Symptom**: On 3,000+ char scripts (`150+` clips), a single `script-matcher` stalls, OR when `WORK_DIR` is outside the workspace, a sandboxed worker generates a 900-line JSON in `/tmp`, reads the entire JSON back via `read_file`, and tries to re-emit it via `write_file`, triggering repeated upstream `streamGenerateContent: EOF` loops.
    - **Fix**:
-     1. **Never** call `read_file` on images in the main Coordinator turn.
-     2. Auto-shard Round-1 verification with `film_narration_cli.py slice-verify --script ... --sheets-dir ... --output-dir ... --max-sheets-per-shard 6`.
-     3. Cluster all mismatched `_id`s into `<work_dir>/recheck_windows.json` and run `film_narration_cli.py batch-recheck-sheets` in one CLI call.
-     4. Dispatch 2–4 fresh, parallel `vf-fix-1..N` (`Gemini 4 Neon (Low)`) workers to inspect `≤ 6–8` JPEGs each and write structured JSON patch files (`patch_1.json .. patch_N.json`).
-     5. Run `film_narration_cli.py apply-patches --script ... --patches patch_*.json --output script_raw.json --subtitles ... --videos ... --narration-copy ... --validated-output script_validated.json --verify-output-dir verify_sheets_recheck` in **one CLI call**, then dispatch a fresh `vf-recheck-final` (`Gemini 4 Neon (Low)`) worker to confirm **`N/N` PASS**.
-     6. Keep the Coordinator model consistent across Checkpoints (avoid toggling Plan Mode once execution begins) so prompt caching remains active.
-6. **Copy & First-Hand-Only QA Checklist Before Checkpoint 2**:
-   - **Anti-spoiler isolation**: Never import future-episode plots (or unshown characters from series synopsis) into the current episode's narration.
-   - **Multi-era & cast disambiguation**: Verify actor-character photo collages and on-screen identity cards (e.g., young flashback actor vs. adult lead; exact spelling of on-screen character names) before copywriting.
-   - **Timeline math & fourth-wall check**: Verify flashback year + contract years vs. elapsed disappearance years; avoid `"镜头正对着..."` when describing in-scene props; avoid verbatim-quoting an `OST=1` line right before the `OST=1` clip.
+     1. Run `stage1-prep` (or `detect-scenes --compact`) for shot-boundary anchors and run `film_narration_cli.py split-episode --subtitles ... --copy ... --scene-cuts ... --output-dir <work_dir>` (auto-defaults to **4 shards** `sm-part-1..4` when copy `> 3,000` chars, or 2 shards otherwise; each shard gets its own `scene_cuts_part{k}.txt`).
+     2. **Never read back >300-line JSON to re-emit via `write_file`**: when `WORK_DIR` is outside the workspace, let each `sm-part-k` write & self-check `script_part{k}.json` inside `/tmp/narratoai_<run_id>/`, report the absolute path on the board, and have the Coordinator run one `BypassSandbox: true` `merge-scripts --inputs /tmp/.../script_part1.json ... --output <work_dir>/script_raw.json --subtitles ... --videos ... --narration-copy ... --exclude-ranges ... --validated-output <work_dir>/script_validated.json`.
+5. **Zero-Image Coordinator, `< 120k` Context Budget & One-Round Stage 4C Convergence**:
+   - **Symptom**: Reading contact sheets, plugin source code, large external case compilations, or full `vf_part_*.md` in Coordinator bloats context past 300k tokens (slowing every turn from 12s to 40–59s and causing 5-minute timeouts); coarse `1.5s` recheck windows miss 1.5s close-ups; missing locked neighbors cause patch overlaps; `vf-recheck-final` reading 1,800-line full scripts takes 144s instead of 20s; double-quoted `zsh` `python -c "..."` with Markdown backticks corrupts reports.
+   - **Fix**:
+     1. **Never** call `read_file` on images, plugin `.py` source, 600+ line docs, or full `vf_part_*.md` in Coordinator; pass `--compact` on verbose CLI calls; harvest parallel workers in batches (avoid per-worker wakeup/kill churn); never toggle Plan Mode once execution starts; hand off from Phase A (Stage 0–3) to Phase B (Stage 4–5) via `<work_dir>/run_state.json` if context approaches `120k` after Checkpoint 2.
+     2. Run `film_narration_cli.py assemble-vf-report --parts vf_part_*.md --script script_validated.json --output visual_verification.md` (zero shell backtick hazards; never use double-quoted `python -c "..."` with backticks—if ad-hoc Python is ever needed, use single-quoted heredoc `python3 - <<'PY'`).
+     3. Run `film_narration_cli.py plan-recheck --script ... --vf-report visual_verification.md --video ... --scene-cuts ... --subtitles ... --exclude-ranges ... --output-dir recheck_sheets --extract --compact` to auto-cluster mismatches with adaptive **`0.5s`/`0.75s`/`1.5s`** intervals, locked neighbors, exact `free_gaps`, and balanced `recheck_shard_1..N.json`.
+     4. Dispatch parallel `vf-fix-1..N` (`Gemini 4 Neon (Low)`) reading only their `recheck_shard_k.json` + JPEGs to output `patch_1..N.json` (proactively splitting dual-beat short close-ups on Round 1 via `replace_with`).
+     5. Run `film_narration_cli.py apply-patches ... --exclude-ranges ... --verify-output-dir verify_sheets_recheck --compact` (automatically emits lightweight `verify_sheets_recheck/recheck_slice.json` containing only modified clips + sheet paths), dispatch a fresh `vf-recheck-final` (~20s) reading only `recheck_slice.json` + those JPEGs, and finalize with `assemble-vf-report --recheck vf_recheck_final.md`.
+6. **Copy, Role-Dictionary & First-Hand-Only QA Checklist Before Checkpoint 2**:
+   - **Deterministic `audit-copy`**: Always run `film_narration_cli.py audit-copy --copy <narration_copy.txt> --subtitles <combined_subtitles.txt> --target-chars <N> --forbid ... --require ... --terms ...` before Checkpoint 2; give `copywriter` a `±7%` tolerance band and max 1 localized `edit_file` pass to avoid 6-round full-file rewrite loops.
+   - **Role dictionary on ALL visual workers**: Attach lightweight `_演员角色对照.csv` to every Stage 1 visual worker (including intro/outro boundary checkers) so character names are never misspelled.
+   - **Anti-spoiler & real-case compliance**: Never import future-episode plots into current narration; if the user supplies local authoritative real-world case compilations, enforce the 3 compliance redlines (separate fiction from reality, official public pseudonyms/outcomes only with zero actionable details, anchor to statutes/public hotlines).
+   - **Manual-note cross-check & timeline math**: When manual notes conflict with on-screen subtitle years/durations, subtitles win; avoid `"镜头正对着..."` fourth-wall wording; avoid verbatim-quoting an `OST=1` line right before the `OST=1` clip.

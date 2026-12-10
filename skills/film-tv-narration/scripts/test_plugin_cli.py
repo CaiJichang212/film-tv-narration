@@ -1117,3 +1117,683 @@ def test_stage5_render_with_auto_qa_and_standalone_stage5_qa(tmp_path: Path):
     assert payload["sheet_count"] >= 1
     assert len(payload["sampled_timestamps"]) >= 3
     assert Path(payload["sheets"][0]).exists()
+
+
+def test_split_episode_preserves_first_cue_and_auto_4_shards(tmp_path: Path):
+    # Case 1: Legacy combined_subtitles.txt with NO blank line between header and cue #1 must NOT swallow cue #1
+    legacy_sub = tmp_path / "legacy_combined.txt"
+    legacy_sub.write_text(
+        "# 视频 1: ep8.mp4\n"
+        "字幕文件: ep8.srt\n"
+        "1\n00:00:08,480 --> 00:00:10,200\n首条台词绝不能被吞并或泄漏。\n\n"
+        "2\n00:00:20,000 --> 00:00:23,000\n第二条台词。\n\n"
+        "3\n00:01:10,000 --> 00:01:14,000\n第三条台词。\n\n"
+        "4\n00:01:25,000 --> 00:01:29,000\n第四条台词。\n",
+        encoding="utf-8",
+    )
+    out2 = tmp_path / "split2"
+    code2, res2 = _run_cli(
+        "split-episode",
+        "--subtitles",
+        str(legacy_sub),
+        "--midpoint",
+        "00:01:00",
+        "--output-dir",
+        str(out2),
+        cwd=tmp_path,
+    )
+    assert code2 == 0
+    assert res2["shard_count"] == 2
+    assert res2["part1_subtitle_blocks"] == 2 and res2["part2_subtitle_blocks"] == 2
+    assert res2["total_subtitle_blocks"] == 4
+    p1_txt = Path(res2["subtitles_part1"]).read_text(encoding="utf-8")
+    p2_txt = Path(res2["subtitles_part2"]).read_text(encoding="utf-8")
+    assert "首条台词绝不能被吞并或泄漏" in p1_txt
+    assert "首条台词绝不能被吞并或泄漏" not in p2_txt
+    assert "00:00:08,480" not in p2_txt
+
+    # Case 2: Long episode (>3000 chars) auto-defaults to 4 shards + slices scene_cuts.txt
+    long_cues = []
+    for idx in range(1, 21):
+        s_sec = idx * 10
+        long_cues.append(f"{idx}\n00:{s_sec // 60:02d}:{s_sec % 60:02d},000 --> 00:{(s_sec + 4) // 60:02d}:{(s_sec + 4) % 60:02d},000\n台词{idx}。")
+    long_sub = tmp_path / "long_sub.txt"
+    long_sub.write_text("# 视频 1: ep8.mp4\n字幕文件: ep8.srt\n\n" + "\n\n".join(long_cues) + "\n", encoding="utf-8")
+    long_copy = tmp_path / "long_copy.txt"
+    para = "这是一段用于测试长集自动四分片机制的高密度剧情解说文案内容，每段恰好一百字左右以验证无损切分效果。" * 2
+    long_copy.write_text("\n".join(f"第{i:02d}段：{para}" for i in range(1, 35)) + "\n", encoding="utf-8")
+    cuts_file = tmp_path / "scene_cuts.txt"
+    cuts_file.write_text(
+        "# Scene cuts\n" + "\n".join(f"00:{(i * 10) // 60:02d}:{(i * 10) % 60:02d}.00 ({i * 10:.2f}s)" for i in range(1, 21)) + "\n",
+        encoding="utf-8",
+    )
+    out4 = tmp_path / "split4"
+    code4, res4 = _run_cli(
+        "split-episode",
+        "--subtitles",
+        str(long_sub),
+        "--copy",
+        str(long_copy),
+        "--scene-cuts",
+        str(cuts_file),
+        "--output-dir",
+        str(out4),
+        cwd=tmp_path,
+    )
+    assert code4 == 0
+    assert res4["shard_count"] == 4
+    assert len(res4["shards"]) == 4
+    assert sum(s["subtitle_blocks"] for s in res4["shards"]) == 20
+    orig_norm = "".join(long_copy.read_text(encoding="utf-8").split())
+    rejoined = "".join(
+        "".join(Path(s["copy_path"]).read_text(encoding="utf-8").split()) for s in res4["shards"]
+    )
+    assert rejoined == orig_norm
+    assert all(Path(s["scene_cuts_path"]).exists() for s in res4["shards"])
+
+
+def test_prepare_subtitles_supports_ass_and_ssa(tmp_path: Path):
+    ass_file = tmp_path / "ep8.ass"
+    ass_file.write_text(
+        "[Script Info]\n"
+        "ScriptType: v4.00+\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Comment: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,这是注释行不应输出\n"
+        "Dialogue: 0,0:00:12.50,0:00:15.25,Default,,0,0,0,,{\\an8\\fs22}别动，把手机交出来！\n"
+        "Dialogue: 0,0:00:08.48,0:00:10.10,Default,,0,0,0,,第一行\\N第二行，带逗号\n"
+        "Dialogue: 0,0:00:16.00,0:00:18.00,Default,,0,0,0,,{\\p1}m 0 0 l 100 100\n",
+        encoding="utf-8",
+    )
+    out_combined = tmp_path / "combined_ass.txt"
+    code, res = _run_cli(
+        "prepare-subtitles",
+        "--videos",
+        str(tmp_path / "ep8.mp4"),
+        "--subtitles",
+        str(ass_file),
+        "--output",
+        str(out_combined),
+        cwd=tmp_path,
+    )
+    assert code == 0 and res["status"] == "ok"
+    text = out_combined.read_text(encoding="utf-8")
+    assert "字幕文件: ep8.ass\n\n1\n" in text
+    assert "注释行" not in text
+    assert "{\\an8" not in text
+    assert "m 0 0 l 100 100" not in text
+    cues = subtitle_engine.build_subtitle_index(text, ["ep8.mp4"])
+    assert len(cues) == 2
+    # Sorted by start time
+    assert cues[0].timestamp == "00:00:08,480-00:00:10,100"
+    assert cues[0].text == "第一行 第二行，带逗号"
+    assert cues[1].timestamp == "00:00:12,500-00:00:15,250"
+    assert cues[1].text == "别动，把手机交出来！"
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not available")
+def test_validate_script_exclude_ranges_video_tail_and_warnings(tmp_path: Path):
+    src_video = tmp_path / "tail_test.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=320x180:d=20:r=25",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(src_video),
+        ],
+        capture_output=True,
+        check=True,
+    )
+    subs = tmp_path / "subs.txt"
+    subs.write_text(
+        "# 视频 1: tail_test.mp4\n\n"
+        "1\n00:00:02,500 --> 00:00:06,000\n正片对白结束得很早。\n",
+        encoding="utf-8",
+    )
+    # Clip 1 (>45 chars) triggers non-blocking warning; Clip 2 at 13s-17s (> last subtitle 6s + 5s) PASSES with real --videos
+    long_nar = "这段结尾无对白悬疑监控镜头长达四秒多，用来测试真实视频总时长放宽校验以及超过四十五字时的非阻断长度软告警机制。"
+    script_ok = tmp_path / "script_ok.json"
+    script_ok.write_text(
+        json.dumps(
+            [
+                {
+                    "_id": 1,
+                    "video_id": 1,
+                    "video_name": "tail_test.mp4",
+                    "timestamp": "00:00:02,500-00:00:12,500",
+                    "picture": "正片长镜头",
+                    "narration": long_nar,
+                    "OST": 0,
+                },
+                {
+                    "_id": 2,
+                    "video_id": 1,
+                    "video_name": "tail_test.mp4",
+                    "timestamp": "00:00:13,000-00:00:17,000",
+                    "picture": "片尾无对白悬疑监控",
+                    "narration": "片尾无对白悬疑镜头轻松通过。",
+                    "OST": 0,
+                },
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    code_ok, val_ok = _run_cli(
+        "validate-script",
+        "--script",
+        str(script_ok),
+        "--subtitles",
+        str(subs),
+        "--videos",
+        str(src_video),
+        "--exclude-ranges",
+        "00:00:00-00:00:02,00:00:17.5-00:00:20,2:00:00:10-00:00:18",
+        cwd=tmp_path,
+    )
+    assert code_ok == 0 and val_ok["valid"] is True
+    assert len(val_ok["warnings"]) == 1 and "_id=1" in val_ok["warnings"][0]
+
+    # Now test exclusion hit failure (both unscoped and video-scoped 1:)
+    code_ex, val_ex = _run_cli(
+        "validate-script",
+        "--script",
+        str(script_ok),
+        "--subtitles",
+        str(subs),
+        "--videos",
+        str(src_video),
+        "--exclude-ranges",
+        "00:00:00-00:00:02,00:00:16-00:00:20",
+        cwd=tmp_path,
+    )
+    assert code_ex == 0 and val_ex["valid"] is False
+    assert any("硬排除区间" in err for err in val_ex["errors"])
+
+    code_ex1, val_ex1 = _run_cli(
+        "validate-script",
+        "--script",
+        str(script_ok),
+        "--subtitles",
+        str(subs),
+        "--videos",
+        str(src_video),
+        "--exclude-ranges",
+        "1:00:00:16-00:00:20",
+        cwd=tmp_path,
+    )
+    assert code_ex1 == 0 and val_ex1["valid"] is False
+    assert any("硬排除区间" in err for err in val_ex1["errors"])
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not available")
+def test_plan_recheck_recheck_slice_assemble_report_and_compact(tmp_path: Path):
+    src_video = tmp_path / "ep_rc.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=navy:s=320x180:d=15:r=25",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(src_video),
+        ],
+        capture_output=True,
+        check=True,
+    )
+    subs = tmp_path / "subs.txt"
+    subs.write_text("# 视频 1: ep_rc.mp4\n\n1\n00:00:01,000 --> 00:00:14,000\n台词。\n", encoding="utf-8")
+    copy_f = tmp_path / "copy.txt"
+    copy_f.write_text("第一句。第二短句。第三句。\n", encoding="utf-8")
+    script = tmp_path / "script_validated.json"
+    script.write_text(
+        json.dumps(
+            [
+                {
+                    "_id": 1,
+                    "video_id": 1,
+                    "video_name": "ep_rc.mp4",
+                    "timestamp": "00:00:01,000-00:00:04,000",
+                    "picture": "一",
+                    "narration": "第一句。",
+                    "OST": 0,
+                },
+                {
+                    "_id": 2,
+                    "video_id": 1,
+                    "video_name": "ep_rc.mp4",
+                    "timestamp": "00:00:05,000-00:00:07,000",
+                    "picture": "二",
+                    "narration": "第二短句。",
+                    "OST": 0,
+                },
+                {
+                    "_id": 3,
+                    "video_id": 1,
+                    "video_name": "ep_rc.mp4",
+                    "timestamp": "00:00:10,000-00:00:13,000",
+                    "picture": "三",
+                    "narration": "第三句。",
+                    "OST": 0,
+                },
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # verify-frames --compact + slice-verify embedded sheet_paths
+    vf_dir = tmp_path / "verify_sheets"
+    c_vf, r_vf = _run_cli(
+        "verify-frames",
+        "--script",
+        str(script),
+        "--videos",
+        str(src_video),
+        "--output-dir",
+        str(vf_dir),
+        "--compact",
+        cwd=tmp_path,
+    )
+    assert c_vf == 0 and "sheets" not in r_vf and len(r_vf["sheet_paths"]) == 1
+    assert Path(r_vf["manifest_path"]).exists()
+
+    c_sl, r_sl = _run_cli(
+        "slice-verify",
+        "--script",
+        str(script),
+        "--sheets-dir",
+        str(vf_dir),
+        "--output-dir",
+        str(tmp_path),
+        cwd=tmp_path,
+    )
+    assert c_sl == 0
+    slice_data = json.loads(Path(r_sl["shards"][0]["slice_json"]).read_text(encoding="utf-8"))
+    assert "sheet_paths" in slice_data and len(slice_data["sheet_paths"]) == 1
+    assert len(slice_data["clips"]) == 3
+
+    # assemble-vf-report merges part reports
+    part1_md = tmp_path / "vf_part_1.md"
+    part1_md.write_text(
+        "- Hardcoded Subtitles: yes\n\n"
+        "| _id | OST | Status | Observed Scene | Issue & Suggested Action |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| 1 | 0 | PASS | 正确 | |\n"
+        "| 2 | 0 | MISMATCH | 切错镜头 | 需微调 |\n"
+        "| 3 | 0 | PASS | 正确 | |\n",
+        encoding="utf-8",
+    )
+    vf_report = tmp_path / "visual_verification.md"
+    c_asm, r_asm = _run_cli(
+        "assemble-vf-report",
+        "--parts",
+        str(part1_md),
+        "--script",
+        str(script),
+        "--output",
+        str(vf_report),
+        cwd=tmp_path,
+    )
+    assert c_asm == 0 and r_asm["passed_count"] == 2 and r_asm["mismatched_ids"] == [2]
+
+    # plan-recheck --vf-report --extract --compact
+    rc_dir = tmp_path / "recheck_sheets"
+    c_pr, r_pr = _run_cli(
+        "plan-recheck",
+        "--script",
+        str(script),
+        "--vf-report",
+        str(vf_report),
+        "--video",
+        str(src_video),
+        "--subtitles",
+        str(subs),
+        "--output-dir",
+        str(rc_dir),
+        "--pad",
+        "4",
+        "--extract",
+        "--compact",
+        cwd=tmp_path,
+    )
+    assert c_pr == 0 and r_pr["window_count"] == 1 and r_pr["shard_count"] == 1
+    shard1 = json.loads(Path(r_pr["shards"][0]["shard_json"]).read_text(encoding="utf-8"))
+    # Clip 2 duration is 2.0s (<2.5s) -> adaptive interval must be 0.5s
+    assert shard1["windows"][0]["interval"] == 0.5
+    neighbor_ids = [n["_id"] for n in shard1["windows"][0]["locked_neighbors"]]
+    assert 1 in neighbor_ids and 3 in neighbor_ids
+    assert len(shard1["windows"][0]["free_gaps"]) >= 1
+    assert len(shard1["sheet_paths"]) >= 1
+
+    # apply-patches --compact emits lightweight recheck_slice.json
+    patch_f = tmp_path / "patch_1.json"
+    patch_f.write_text(json.dumps({"patches": [{"_id": 2, "timestamp": "00:00:05,500-00:00:08,500"}]}), encoding="utf-8")
+    recheck_vf = tmp_path / "verify_sheets_recheck"
+    c_ap, r_ap = _run_cli(
+        "apply-patches",
+        "--script",
+        str(script),
+        "--patches",
+        str(patch_f),
+        "--output",
+        str(tmp_path / "script_raw.json"),
+        "--subtitles",
+        str(subs),
+        "--videos",
+        str(src_video),
+        "--narration-copy",
+        str(copy_f),
+        "--validated-output",
+        str(script),
+        "--verify-output-dir",
+        str(recheck_vf),
+        "--compact",
+        cwd=tmp_path,
+    )
+    assert c_ap == 0 and r_ap["validation"]["valid"] is True
+    rc_slice = json.loads(Path(r_ap["recheck_slice"]).read_text(encoding="utf-8"))
+    assert rc_slice["modified_clip_ids"] == [2]
+    assert len(rc_slice["clips"]) == 1 and len(rc_slice["sheet_paths"]) == 1
+
+    # assemble-vf-report with --recheck updates to 3/3 PASS
+    recheck_md = tmp_path / "vf_recheck_final.md"
+    recheck_md.write_text("| 2 | 0 | PASS | 修正后准确 | |\n", encoding="utf-8")
+    c_asm2, r_asm2 = _run_cli(
+        "assemble-vf-report",
+        "--parts",
+        str(part1_md),
+        "--recheck",
+        str(recheck_md),
+        "--script",
+        str(script),
+        "--output",
+        str(vf_report),
+        cwd=tmp_path,
+    )
+    assert c_asm2 == 0 and r_asm2["passed_count"] == 3 and r_asm2["mismatched_ids"] == []
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not available")
+def test_audit_copy_compress_images_and_stage1_prep(tmp_path: Path):
+    # 1. audit-copy
+    sub_f = tmp_path / "sub.txt"
+    sub_f.write_text("# 视频 1: ep.mp4\n\n1\n00:00:01,000 --> 00:00:03,000\n林妍柒去了桑普卡。\n", encoding="utf-8")
+    bad_copy = tmp_path / "bad_copy.txt"
+    bad_copy.write_text("# 标题\n直接听这段原声，镜头正对着林妍柒，十九年前在桑普卡。\n", encoding="utf-8")
+    c_bad, r_bad = _run_cli(
+        "audit-copy",
+        "--copy",
+        str(bad_copy),
+        "--subtitles",
+        str(sub_f),
+        "--target-chars",
+        "100",
+        "--forbid",
+        "十九年前",
+        "--require",
+        "十四年前",
+        "--terms",
+        "林妍柒,桑普卡",
+        cwd=tmp_path,
+    )
+    assert c_bad == 0 and r_bad["passed"] is False
+    assert "markdown_heading" in r_bad["markdown_hits"]
+    assert "直接听" in r_bad["ost_meta_hits"]
+    assert "镜头正对着" in r_bad["fourth_wall_hits"]
+    assert "十九年前" in r_bad["forbid_hits"]
+    assert "十四年前" in r_bad["missing_required"]
+    assert r_bad["term_counts"]["林妍柒"]["in_subtitles"] == 1
+
+    good_copy = tmp_path / "good_copy.txt"
+    good_copy.write_text("十四年前林妍柒在桑普卡留下了关键线索，如今真相终于浮出水面。\n", encoding="utf-8")
+    c_good, r_good = _run_cli(
+        "audit-copy",
+        "--copy",
+        str(good_copy),
+        "--subtitles",
+        str(sub_f),
+        "--target-chars",
+        "30",
+        "--tolerance",
+        "0.15",
+        "--forbid",
+        "十九年前",
+        "--require",
+        "十四年前,桑普卡",
+        cwd=tmp_path,
+    )
+    assert c_good == 0 and r_good["passed"] is True
+
+    # 2. compress-images + skip-existing cache reuse
+    raw_imgs = tmp_path / "raw_imgs"
+    raw_imgs.mkdir()
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=green:s=1600x900:d=0.1",
+            "-frames:v",
+            "1",
+            str(raw_imgs / "shot1.png"),
+        ],
+        capture_output=True,
+        check=True,
+    )
+    jpg_out = tmp_path / "jpg_out"
+    c_ci1, r_ci1 = _run_cli("compress-images", "--input-dir", str(raw_imgs), "--output-dir", str(jpg_out), cwd=tmp_path)
+    assert c_ci1 == 0 and r_ci1["count"] == 1 and r_ci1["reused_count"] == 0
+    assert Path(r_ci1["files"][0]).exists()
+    c_ci2, r_ci2 = _run_cli(
+        "compress-images", "--input-dir", str(raw_imgs), "--output-dir", str(jpg_out), "--skip-existing", "--compact", cwd=tmp_path
+    )
+    assert c_ci2 == 0 and r_ci2["reused_count"] == 1 and "files" not in r_ci2
+
+    # 3. stage1-prep
+    src_v = tmp_path / "prep_v.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=320x180:d=3:r=25",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=320x180:d=3:r=25",
+            "-filter_complex",
+            "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+            "-map",
+            "[v]",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(src_v),
+        ],
+        capture_output=True,
+        check=True,
+    )
+    prep_out = tmp_path / "s1_work"
+    shared_actors = tmp_path / "shared_actors"
+    c_s1, r_s1 = _run_cli(
+        "stage1-prep",
+        "--video",
+        str(src_v),
+        "--subtitles",
+        str(sub_f),
+        "--output-dir",
+        str(prep_out),
+        "--actors-dir",
+        str(raw_imgs),
+        "--shared-actors-cache",
+        str(shared_actors),
+        cwd=tmp_path,
+    )
+    assert c_s1 == 0 and Path(r_s1["scene_cuts_path"]).exists()
+    assert r_s1["boundaries"]["intro"]["sheet_count"] >= 1
+    assert r_s1["boundaries"]["outro"]["sheet_count"] >= 1
+    assert r_s1["actor_images"]["count"] == 1
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not available")
+def test_render_pipeline_overlap_single_pass_atempo_stage5_autodiscovery_and_profiles(tmp_path: Path):
+    src_video = tmp_path / "src_p2.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=navy:s=640x360:d=8:r=25",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=8",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(src_video),
+        ],
+        capture_output=True,
+        check=True,
+    )
+
+    # Raw 2.4s audio; with inline tts_atempo_rate=1.2 -> effective duration should be ~2.0s without pre-scaling MP3
+    def _raw_tts(_text: str, out_path: Path) -> Path:
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=520:duration=2.4",
+                "-c:a",
+                "libmp3lame",
+                str(out_path),
+            ],
+            capture_output=True,
+            check=True,
+        )
+        return out_path
+
+    # Use a render_<uuid8> directory (NOT render_build) to test stage5-qa auto-discovery
+    uuid_work = tmp_path / "render_deadbeef"
+    out_mp4 = tmp_path / "final_single_pass.mp4"
+    res = media_engine.render_narration_video(
+        script_items=[
+            {
+                "_id": 1,
+                "video_id": 1,
+                "video_name": "src_p2.mp4",
+                "timestamp": "00:00:00,000-00:00:03,500",
+                "picture": "开场画面",
+                "narration": "流式重叠与单次直烧测试。",
+                "OST": 0,
+            },
+            {
+                "_id": 2,
+                "video_id": 1,
+                "video_name": "src_p2.mp4",
+                "timestamp": "00:00:04,000-00:00:06,000",
+                "picture": "原声片段",
+                "narration": "播放原片+2",
+                "OST": 1,
+            },
+        ],
+        video_paths=[str(src_video)],
+        output_video_path=out_mp4,
+        work_dir=uuid_work,
+        tts_synthesizer=_raw_tts,
+        aspect="16:9",
+        quality="576p",
+        video_y=64,
+        font_size=0,
+        tts_workers=8,
+        clip_workers=4,
+        tts_atempo_rate=1.2,
+        single_pass=True,
+        render_options={"tts_engine": "mimo_tts", "voice_name": "白桦", "voice_rate": 1.2},
+    )
+    assert res["single_pass"] is True
+    assert not (uuid_work / "merged_raw.mp4").exists()
+    assert res["sync_audit"]["passed"] is True
+    # Inline 1.2x atempo turns 2.4s raw audio into ~2.0s effective TTS & clip duration
+    clip1 = res["clips"][0]
+    assert 1800 <= clip1["tts_dur_ms"] <= 2200
+    assert abs(clip1["duration_ms"] - clip1["tts_dur_ms"]) <= 200
+
+    # Manifest persists render_options & summary
+    mdata = json.loads(Path(res["manifest_path"]).read_text(encoding="utf-8"))
+    assert mdata["render_options"]["aspect"] == "16:9"
+    assert mdata["render_options"]["quality"] == "576p"
+    assert mdata["render_options"]["video_y"] == 64
+    assert mdata["render_options"]["tts_raw_unscaled"] is True
+    assert mdata["render_options"]["voice_name"] == "白桦"
+    assert mdata["summary"]["clip_count"] == 2
+
+    # stage5-qa auto-discovers render_deadbeef/render_manifest.json without --manifest
+    qa_dir = tmp_path / "qa_auto"
+    c_qa, r_qa = _run_cli("stage5-qa", "--video", str(out_mp4), "--output-dir", str(qa_dir), "--sample-count", "4", cwd=tmp_path)
+    assert c_qa == 0 and r_qa["sync_audit"]["passed"] is True
+    assert Path(r_qa["manifest_path"]).resolve() == Path(res["manifest_path"]).resolve()
+
+    # series-profile save --from-manifest + show
+    sp_path = tmp_path / "drama_series_profile.json"
+    c_sp, r_sp = _run_cli(
+        "series-profile",
+        "save",
+        "--path",
+        str(sp_path),
+        "--from-manifest",
+        res["manifest_path"],
+        "--set",
+        "drama_name=测试剧",
+        cwd=tmp_path,
+    )
+    assert c_sp == 0 and r_sp["profile"]["render_options"]["video_y"] == 64 and r_sp["profile"]["drama_name"] == "测试剧"
+    c_sp2, r_sp2 = _run_cli("series-profile", "show", "--path", str(sp_path), cwd=tmp_path)
+    assert c_sp2 == 0 and r_sp2["exists"] is True
+
+    # run-state save + show (Phase A -> Phase B handoff)
+    rs_path = tmp_path / "run_state.json"
+    c_rs, r_rs = _run_cli(
+        "run-state",
+        "save",
+        "--path",
+        str(rs_path),
+        "--phase",
+        "phase_a_complete",
+        "--work-dir",
+        str(tmp_path),
+        "--video",
+        str(src_video),
+        "--exclude-ranges",
+        "00:00:00-00:00:08",
+        cwd=tmp_path,
+    )
+    assert c_rs == 0 and r_rs["state"]["phase"] == "phase_a_complete"
+    c_rs2, r_rs2 = _run_cli("run-state", "show", "--path", str(rs_path), cwd=tmp_path)
+    assert c_rs2 == 0 and r_rs2["state"]["exclude_ranges"] == "00:00:00-00:00:08"

@@ -49,71 +49,96 @@ This skill **explicitly instructs** you to use the `swarm` tool to pin each reas
 ### Stage 0: Collect Parameters & Check Voice Profile
 Confirm with the user (using sensible defaults if they want to start right away):
 - **Video file(s)**: one or more local video paths (`mp4/mov/avi/flv/mkv/mpeg4`)
-- **Subtitle file(s)**: optional existing `.srt` file(s); if absent, transcribe in Stage 1
+- **Subtitle file(s)**: optional existing `.srt` / `.ass` / `.ssa` file(s); if absent, transcribe in Stage 1
 - **Film / TV Title (`drama_name`)** & **Genre (`drama_genre`)**: e.g. `剧情/情感`, `悬疑/犯罪`, `动作/冒险`, `喜剧/轻松`, `科幻/奇幻`, `历史/战争`, `恐怖/惊悚`, or custom
 - **Narration Language (`narration_language`)**: default `简体中文（中国）`
 - **Target Word Count (`narration_word_count`)**: `100`–`5000` (default `500`)
 - **Original Sound Ratio (`original_sound_ratio`)**: `0`–`90` in steps of 10 (default `30`%)
-- **Output Settings**: aspect ratio (`16:9` / `9:16` / `1:1`), quality (`480p` / `576p` / `720p` / `1080p` / `1440p` / `2160p`), optional `--video-y` vertical offset, `--font-size` (`0` = auto-scale by resolution height), subtitle mask (optional), local BGM file (optional), Jianying draft export (optional).
+- **Output Settings**: aspect ratio (`16:9` / `9:16` / `1:1`), quality (`480p` / `576p` / `720p` / `1080p` / `1440p` / `2160p`), optional `--video-y` vertical offset, `--font-size` (`0` = auto-scale by resolution height), subtitle mask (optional), local BGM file (optional), optional `--single-pass` (explicit opt-in; default keeps `merged_raw.mp4` for instant subtitle re-burn), Jianying draft export (optional).
   - *Ultrawide TV drama tip*: For `2.37:1` / `576P` sources (e.g. `864×364`), prefer `--aspect 16:9 --quality 576p --video-y 64` (avoid `--no-upscale` in `720p`/`1080p`, which creates 4-sided black bars) so the picture fills full `1024×432` width with a clean `80 px` bottom subtitle strip.
-- **First-Hand-Only Mode & Series Continuity**: If the user provides local synopsis/character/actor-collage dictionaries, annotated screenshots, or asks to reuse prior-episode settings without external contamination, record those constraints up front and skip `search_web` in Stage 2.
+- **Series Continuity (`series_profile.json`) & First-Hand-Only Mode**:
+  - For multi-episode series, check `<series_output_root>/<drama_name>_series_profile.json` via `film_narration_cli.py series-profile show --path ...` to inherit exact framing, voice, OST ratio, actor-dictionary, and `shared_actor_jpgs/` cache in 1 step (save/update after Stage 5 with `series-profile save --from-manifest ...`).
+  - If the user provides local synopsis/character/actor-collage dictionaries, annotated screenshots, or requests first-hand-only mode without external contamination, record those constraints up front and skip `search_web` in Stage 2.
 
 Run `voice-config show` to check the active TTS engine:
 - If `<PLUGIN_DIR>/config/mimo_tts.env` (or `~/.config/video-recap/config.env` or `MIMO_TTS_API_KEY`) is configured, `mimo_tts` (`mimo-v2.5-tts`) is selected automatically by default.
 - Otherwise, zero-config `edge_tts` (`zh-CN-YunxiNeural`) is used automatically so any user can run out-of-the-box.
 - Users can customize or switch engines anytime following [references/voice-config.md](./references/voice-config.md).
 
-### Stage 1: Probe Media, Prepare Subtitles & Optional Visual Spot-Check
-1. Run `probe --videos <v1> [v2 ...]` to inspect duration, resolution, and audio streams.
-2. **Subtitles**:
-   - If the user provided `.srt` files, run `prepare-subtitles --videos ... --subtitles ... --output <work_dir>/combined_subtitles.txt`.
+### Stage 1: Probe Media, Prepare Subtitles & One-Pass Visual Baseline
+1. **Subtitles** (native `.srt` / `.ass` / `.ssa`):
+   - If the user provided `.srt`/`.ass`/`.ssa` files, run `prepare-subtitles --videos ... --subtitles ... --output <work_dir>/combined_subtitles.txt` (natively parses ASS/SSA, strips markup tags, and separates headers cleanly).
    - Otherwise, run `transcribe --videos ... --backend <mimo|local|firered> --output-dir <work_dir>/subtitles` and then `prepare-subtitles`.
    - If subtitles have ASR typos or need translation to match `narration_language`, dispatch `srt-helper` (`Gemini 4 Hydrogen (Low)`) to clean/translate the SRT while preserving timestamps.
-3. **Optional Multimodal Spot-Check & Character Disambiguation**:
-   - When visual details (character appearance/multi-era youth vs. adult versions, key props, or ad/intro/outro boundaries) are ambiguous in subtitles, run `extract-sheets --video <v> --interval <sec> --subtitles <work_dir>/combined_subtitles.txt --output-dir <work_dir>/overview_sheets` (which defaults to compact `--format jpg`; or `extract-frames`) and dispatch `frame-checker` (`Gemini 4 Neon (Low)`, falling back to `Gemini 4 Hydrogen (Medium)` if needed) to inspect the images (plus any user-supplied actor-character photo collages) with `read_file`. Keep each visual worker at `≤ 6–8` compact images and omit full raw subtitle files; record exact intro/outro hard-exclusion timestamps and hardcoded-subtitle status in `<work_dir>/visual_notes.md`.
+2. **One-Shot `stage1-prep` (Probe + Scene Cuts + 1-Pass Boundary Sheets + Image Compression)**:
+   - Run `film_narration_cli.py stage1-prep --video <v> --subtitles <work_dir>/combined_subtitles.txt --output-dir <work_dir> [--overview-interval 25] [--annotate-dir <dir>] [--actors-dir <dir> --shared-actors-cache <series_root>/shared_actor_jpgs]` (or `probe` + `compress-images` + `extract-sheets --compact` individually).
+   - Dispatch parallel `Gemini 4 Neon (Low)` visual workers (`≤ 6–8` compact JPEGs each, **no** full raw subtitle dump, and **always attach the lightweight character/actor lookup CSV** to every visual worker including intro/outro checkers) to lock 1-second-accurate hard-exclusion ranges (`--exclude-ranges`), hardcoded-subtitle status, and visual baseline notes in `<work_dir>/visual_notes.md`. Harvest the batch once all sibling workers finish.
 
 ### Stage 2: Plot Analysis (`Gemini 4 Neon (High)`)
 1. If web background is enabled and `drama_name` is provided (and the user has **not** restricted to first-hand sources only), **do NOT use Tavily** (`tavily_search.py` / `tavily_api_key`). Always use **Antigravity's built-in `search_web` tool** to gather public synopsis, official character names, and background context, and save concise findings to `<work_dir>/web_context.txt`.
-2. Dispatch `plot-analyst` (`Gemini 4 Neon (High)`) with the `plot_analysis` rules from [references/prompt-templates.md](./references/prompt-templates.md), `<work_dir>/combined_subtitles.txt`, optional `<work_dir>/web_context.txt` / local first-hand docs, and optional `<work_dir>/visual_notes.md`. Have it write `<work_dir>/plot_analysis.md`.
-3. **Human Checkpoint 1**: Present `<work_dir>/plot_analysis.md` to the user for review/edits before continuing.
+2. Dispatch `plot-analyst` (`Gemini 4 Neon (High)`) with a compact brief pointing to `prompt-templates.md §1`, `<work_dir>/combined_subtitles.txt`, optional `<work_dir>/web_context.txt` / local first-hand docs, and optional `<work_dir>/visual_notes.md`. Have it write `<work_dir>/plot_analysis.md` (cross-checking manual notes against on-screen subtitle years/arithmetic and surfacing any first-hand vs. external-case tension cleanly).
+3. **Human Checkpoint 1**: Present `<work_dir>/plot_analysis.md` (and any first-hand vs. real-world case decision if applicable) to the user for review/edits before continuing.
 
 ### Stage 3: Narration Copywriting (`Gemini 4 Neon (High)`)
-1. Dispatch `copywriter` (`Gemini 4 Neon (High)`) with the `narration_copy` rules from [references/prompt-templates.md](./references/prompt-templates.md), `<work_dir>/plot_analysis.md`, `<work_dir>/combined_subtitles.txt` (or `<work_dir>/visual_notes.md` + `plot_analysis.md`), `drama_name`, `drama_genre`, `narration_language`, and `narration_word_count`. Have it write plain text narration copy to `<work_dir>/narration_copy.txt`.
-2. **Pre-Checkpoint QA & Annotated-Frame Enrichment (`v2`/`v3`)**:
-   - Before presenting copy, run a quick sanity check on non-whitespace char count, forbidden Markdown/cliché cues, timeline/year arithmetic consistency, no verbatim `OST=1` pre-duplication, and no fourth-wall camera wording.
-   - If the user provides annotated screenshots or scene notes (`第X集标注/`), inspect them across lightweight parallel visual shards (`≤ 6–8` compact JPEGs per worker, no full subtitle dump) into `<work_dir>/tradecraft_visual_details.md`, then dispatch `copywriter-v2` to weave those verified tradecraft/visual details into the user's edited base copy without overwriting their structure.
-3. **Human Checkpoint 2**: Present `<work_dir>/narration_copy.txt` (or enriched `v2`) to the user for review or wording tweaks.
+1. Dispatch `copywriter` (`Gemini 4 Neon (High)`) with a compact brief pointing to `prompt-templates.md §2`, `<work_dir>/plot_analysis.md`, `<work_dir>/combined_subtitles.txt` (plus any user-supplied local authoritative case compilations directly to `copywriter`—do not read 600+ line case files into Coordinator), `drama_name`, `drama_genre`, `narration_language`, and `narration_word_count` (`±7%` tolerance; max 1 localized `edit_file` pass—never repeated full-file `write_file` rewrites). Have it write plain text narration copy to `<work_dir>/narration_copy.txt`.
+2. **Pre-Checkpoint Deterministic Audit (`audit-copy`) & Annotated-Frame Enrichment (`v2`/`v3`)**:
+   - Run `film_narration_cli.py audit-copy --copy <work_dir>/narration_copy.txt --subtitles <work_dir>/combined_subtitles.txt --target-chars <N> [--forbid ...] [--require ...] [--terms ...]` to verify word count, zero Markdown/OST meta-clichés/fourth-wall wording, timeline arithmetic redlines, annotation keyword coverage, and proper-noun spelling.
+   - If the user provides annotated screenshots (`第X集标注/`), compress them via `compress-images` and inspect across lightweight parallel visual shards (`≤ 6–8` compact JPEGs per worker, no full subtitle dump) into `<work_dir>/tradecraft_visual_details.md`, then dispatch `copywriter-v2` to weave those verified details into the user's edited base copy.
+3. **Human Checkpoint 2 & Optional Phase A → Phase B Dual-Session Handoff**:
+   - Present `<work_dir>/narration_copy.txt` (or enriched `v2`) and `audit-copy` summary to the user for review.
+   - **Context Hygiene Gate (`> 120k` tokens)**: Once the copy is approved at Checkpoint 2, if the Coordinator conversation is approaching `120k` tokens, persist handoff state via:
+     ```bash
+     film_narration_cli.py run-state save \
+       --path <work_dir>/run_state.json \
+       --phase phase_a_complete \
+       --work-dir <work_dir> \
+       --video <v1> \
+       --subtitles <work_dir>/combined_subtitles.txt \
+       --plot-analysis <work_dir>/plot_analysis.md \
+       --narration-copy <work_dir>/narration_copy.txt \
+       --visual-notes <work_dir>/visual_notes.md \
+       --scene-cuts <work_dir>/scene_cuts.txt \
+       --exclude-ranges "<intro/outro ranges>" \
+       [--series-profile <series_profile.json>]
+     ```
+     and offer a clean **Phase B (Stage 4–5) fresh-session handoff** (`run-state show --path <work_dir>/run_state.json`) so Stage 4–5 runs at full speed (`8–15s`/turn, `< 80k` context).
 
 ### Stage 4: Script Matching, Deterministic Validation & Mandatory Visual Scene Verification (`Gemini 4 Neon (Medium)` + `Gemini 4 Hydrogen (Medium)` + `Gemini 4 Neon (Low)`)
 > **Stage 4 Speed & Context Hygiene Rules**:
-> - **Zero-Image Coordinator**: Never call `read_file` on any contact sheet (`.jpg`/`.png`) directly in the main Coordinator conversation. Delegate ALL image inspection (Round-1 verification, Stage 4C micro-window mismatch fixing, and final re-verification) to fresh, zero-history `Gemini 4 Neon (Low)` workers.
-> - **No Plan-Mode Flip-Flopping**: Once execution starts, do not toggle Plan Mode between checkpoints; keep the Coordinator model and prompt cache warm.
-> - **Use Bundled CLI Subcommands**: Use `detect-scenes`, `split-episode`, `merge-scripts`, `slice-verify`, `batch-recheck-sheets`, and `apply-patches` instead of ad-hoc `python -c` scripts.
+> - **Zero-Image & `< 120k` Coordinator**: Never call `read_file` on contact sheets, plugin source code, full `vf_part_*.md`, or full `patch_*.json` in the Coordinator. Pass `--compact` to verbose CLI commands and harvest parallel workers in batches (wait until all sibling workers leave `working` before killing/advancing).
+> - **No Plan-Mode Flip-Flopping**: Once execution starts, never toggle Plan Mode between checkpoints; keep the Coordinator model and prompt cache warm.
+> - **Worker Sandbox Delivery Protocol (Prevents `EOF` Deadlocks)**: When `<work_dir>` is outside the workspace, instruct `sm-part-*` workers to write and Python-validate `script_part{k}.json` inside a sandbox-writable path (e.g. `/tmp/narratoai_<run_id>/script_part{k}.json`) and report the absolute path on the board—**never** read back a `>300`-line JSON into LLM context to re-emit via `write_file`.
+> - **Use Bundled CLI Subcommands**: Always use `detect-scenes`, `split-episode`, `merge-scripts`, `slice-verify`, `plan-recheck`, `batch-recheck-sheets`, `apply-patches`, and `assemble-vf-report` instead of ad-hoc `python -c` scripts (never put Markdown backticks inside double-quoted `zsh` `python -c "..."`).
 
-1. **Stage 4A — Scene-Cut Anchors & Sharded Script Matching**:
-   - *(Recommended for dense cross-cut episodes)* Run `film_narration_cli.py detect-scenes --video <v> --output <work_dir>/scene_cuts.txt` (~5s) so `script-matcher` can align `OST=0` start timestamps right after real visual shot cuts (`+0.2s`), drastically reducing Round-1 mismatches.
-   - *Long-episode sharding (`> 2,500` chars or `> 80` expected clips)*: Run `film_narration_cli.py split-episode --subtitles <work_dir>/combined_subtitles.txt --copy <work_dir>/narration_copy.txt --midpoint <sec_or_HH:MM:SS> --output-dir <work_dir>` to produce clean non-overlapping halves (`subtitles_part1/2.txt`, `copy_part1/2.txt`). Dispatch `sm-part-1` and `sm-part-2` (`Gemini 4 Neon (Medium)`) in parallel with `script_matching` rules from [references/prompt-templates.md](./references/prompt-templates.md), `<work_dir>/plot_analysis.md`, `<work_dir>/visual_notes.md`, optional `<work_dir>/scene_cuts.txt`, and `original_sound_ratio`.
-   - Merge, renumber `_id` (`1..N`) + `"播放原片+<_id>"`, and validate 100% `OST=0` copy preservation in **one CLI call**:
+1. **Stage 4A — Scene-Cut Anchors & Sharded Script Matching (Default 4 Shards for Long Episodes)**:
+   - Ensure `<work_dir>/scene_cuts.txt` exists (from `stage1-prep` or `film_narration_cli.py detect-scenes --video <v> --output <work_dir>/scene_cuts.txt --compact`).
+   - *Sharded matching (`> 2,500` chars or `> 80` expected clips)*: Run `film_narration_cli.py split-episode --subtitles <work_dir>/combined_subtitles.txt --copy <work_dir>/narration_copy.txt --scene-cuts <work_dir>/scene_cuts.txt --output-dir <work_dir>`.
+     - **Default shard count**: automatically selects **4 shards (`sm-part-1..4`)** when copy `> 3,000` non-whitespace chars (`> 150` expected clips), or **2 shards (`sm-part-1..2`)** otherwise (override explicitly with `--shards 2|4`, `--midpoint`, or `--cut-points`).
+     - If Part 1 opening hooks preview later scenes, pre-allocate 2–3 mutually exclusive 4–5s hook windows in the worker briefs so shards never collide.
+     - Dispatch `sm-part-1..N` (`Gemini 4 Neon (Medium)`) in parallel with compact briefs pointing to `prompt-templates.md §3`, `<work_dir>/plot_analysis.md`, `<work_dir>/visual_notes.md`, their `subtitles_part{k}.txt`, `copy_part{k}.txt`, `scene_cuts_part{k}.txt`, and `original_sound_ratio`.
+   - Merge, renumber `_id` (`1..N`) + `"播放原片+<_id>"`, enforce hard-exclusion ranges, and validate 100% `OST=0` copy preservation in **one CLI call**:
      ```bash
      film_narration_cli.py merge-scripts \
-       --inputs <work_dir>/script_part1.json <work_dir>/script_part2.json \
+       --inputs <part1_path> <part2_path> [<part3_path> <part4_path>] \
        --output <work_dir>/script_raw.json \
        --subtitles <work_dir>/combined_subtitles.txt \
        --videos <v1> [v2 ...] \
        --narration-copy <work_dir>/narration_copy.txt \
+       --exclude-ranges "<intro/outro ranges>" \
        --validated-output <work_dir>/script_validated.json
      ```
-   - *(Short single-pass episodes)* Dispatch a single `script-matcher` (`Gemini 4 Neon (Medium)`) writing `<work_dir>/script_raw.json`, then run `film_narration_cli.py validate-script --script <work_dir>/script_raw.json --subtitles <work_dir>/combined_subtitles.txt --videos <v1> [v2 ...] --narration-copy <work_dir>/narration_copy.txt --output <work_dir>/script_validated.json`.
+   - *(Short single-pass episodes)* Dispatch a single `script-matcher` (`Gemini 4 Neon (Medium)`) writing `<work_dir>/script_raw.json`, then run `film_narration_cli.py validate-script --script <work_dir>/script_raw.json --subtitles <work_dir>/combined_subtitles.txt --videos <v1> [v2 ...] --narration-copy <work_dir>/narration_copy.txt --exclude-ranges "<ranges>" --output <work_dir>/script_validated.json`.
 2. **Deterministic Repair (only if `"valid": false`)**:
-   - Round 1: dispatch `script-repairer` (`Gemini 4 Hydrogen (Medium)`) with `script_repair` rules, the validation errors JSON, and the invalid script.
+   - Round 1: dispatch `script-repairer` (`Gemini 4 Hydrogen (Medium)`) with `prompt-templates.md §4`, validation errors JSON, and the invalid script.
    - Round 2–3 (if still invalid): escalate to `Gemini 4 Neon (High)`. Re-run `validate-script` until `"valid": true`.
-3. **Stage 4B — Mandatory Visual Scene Verification Gate (`verify-frames` + `slice-verify` + Parallel Checkers)**:
-   - Never skip directly from `validate-script` to `render`. Run parallelized `verify-frames` (defaults to `--format jpg --rows 6`) and auto-shard with `slice-verify`:
+3. **Stage 4B — Mandatory Visual Scene Verification Gate (`verify-frames` + `slice-verify` + Parallel Checkers + `assemble-vf-report`)**:
+   - Never skip directly from `validate-script` to `render`. Run parallelized `verify-frames --compact` and `slice-verify` (each `vf_slice_k.json` embeds exact absolute `sheet_paths`):
      ```bash
      film_narration_cli.py verify-frames \
        --script <work_dir>/script_validated.json \
        --videos <v1> [v2 ...] \
-       --output-dir <work_dir>/verify_sheets
+       --output-dir <work_dir>/verify_sheets \
+       --compact
 
      film_narration_cli.py slice-verify \
        --script <work_dir>/script_validated.json \
@@ -121,19 +146,31 @@ Run `voice-config show` to check the active TTS engine:
        --output-dir <work_dir> \
        --max-sheets-per-shard 6
      ```
-   - Dispatch parallel `vf-check-1..K` workers (`Gemini 4 Neon (Low)`, each reading only its `≤ 6` JPEGs + `vf_slice_k.json`, **no** full subtitle file) with Prompt Template §6 (`visual_verification`), then merge their concise reports.
-4. **Stage 4C — Zero-Image Parallel Mismatch Fix & Re-Verification Loop (only if any `MISMATCH` exists)**:
-   - **Never read `recheck_sheets` or `verify_sheets_recheck` images in the Coordinator**.
-   - Cluster all mismatched `_id`s by timestamp window into `<work_dir>/recheck_windows.json` (`[{"name": "win_01", "clip_ids": [...], "start": s1, "end": s2, "interval": 1.5}, ...]`) and extract ALL micro-window sheets in **one CLI call**:
+   - Dispatch parallel `vf-check-1..K` workers (`Gemini 4 Neon (Low)`, each reading only `vf_slice_k.json` and its embedded `sheet_paths`, **no** full subtitle file) with `prompt-templates.md §6`, writing `<work_dir>/vf_part_1..K.md`. Harvest the batch once all finish.
+   - Merge all part reports deterministically (without reading full tables into Coordinator):
      ```bash
-     film_narration_cli.py batch-recheck-sheets \
-       --video <v> \
-       --windows-json <work_dir>/recheck_windows.json \
-       --subtitles <work_dir>/combined_subtitles.txt \
-       --output-dir <work_dir>/recheck_sheets
+     film_narration_cli.py assemble-vf-report \
+       --parts <work_dir>/vf_part_*.md \
+       --script <work_dir>/script_validated.json \
+       --exclude-ranges "<ranges>" \
+       --output <work_dir>/visual_verification.md
      ```
-   - Dispatch 2–4 fresh, parallel `vf-fix-1..N` workers (`Gemini 4 Neon (Low)`, `≤ 6–8` JPEGs each) using Prompt Template §7 (`Visual Mismatch Micro-Window Patching`) to inspect the micro-window sheets and output structured JSON patch files (`<work_dir>/patch_1.json .. patch_N.json`).
-   - Apply all patches, renumber `_id`, re-validate 100% text preservation, AND extract recheck contact sheets for modified clips in **one CLI call**:
+4. **Stage 4C — One-Round Zero-Image Mismatch Fix & Re-Verification Loop (only if `mismatched_count > 0`)**:
+   - **Never read `recheck_sheets` or `verify_sheets_recheck` images in the Coordinator**.
+   - Auto-cluster all mismatches with adaptive **`0.5s`/`0.75s`/`1.5s`** intervals, locked neighbors, exact `free_gaps`, and balanced `recheck_shard_1..N.json`, AND extract all micro-window JPEGs in **one CLI call**:
+     ```bash
+     film_narration_cli.py plan-recheck \
+       --script <work_dir>/script_validated.json \
+       --vf-report <work_dir>/visual_verification.md \
+       --video <v> \
+       --scene-cuts <work_dir>/scene_cuts.txt \
+       --subtitles <work_dir>/combined_subtitles.txt \
+       --exclude-ranges "<ranges>" \
+       --output-dir <work_dir>/recheck_sheets \
+       --extract --compact
+     ```
+   - Dispatch parallel `vf-fix-1..N` workers (`Gemini 4 Neon (Low)`, reading only `recheck_shard_k.json` + its `≤ 6–8` JPEGs) with `prompt-templates.md §7` to output `<work_dir>/patch_1.json .. patch_N.json` (proactively splitting dual-beat short close-ups via `replace_with` on Round 1). Harvest the batch once all finish.
+   - Apply all patches, renumber `_id`, re-validate 100% text preservation + exclusions, extract recheck sheets, AND emit lightweight `<work_dir>/verify_sheets_recheck/recheck_slice.json` in **one CLI call**:
      ```bash
      film_narration_cli.py apply-patches \
        --script <work_dir>/script_validated.json \
@@ -142,18 +179,20 @@ Run `voice-config show` to check the active TTS engine:
        --subtitles <work_dir>/combined_subtitles.txt \
        --videos <v1> [v2 ...] \
        --narration-copy <work_dir>/narration_copy.txt \
+       --exclude-ranges "<ranges>" \
        --validated-output <work_dir>/script_validated.json \
-       --verify-output-dir <work_dir>/verify_sheets_recheck
+       --verify-output-dir <work_dir>/verify_sheets_recheck \
+       --compact
      ```
-   - Dispatch a fresh `vf-recheck-final` worker (`Gemini 4 Neon (Low)`) to inspect `<work_dir>/verify_sheets_recheck/verify_sheet_*.jpg` and write/finalize `<work_dir>/visual_verification.md` until **100% (`N/N`) pass**.
-5. **Human Checkpoint 3**: Show the validated clip count, visual verification pass status (e.g., `N/N clips visually verified`), estimated duration, OST ratio, clickable link to `<work_dir>/script_validated.json` and `<work_dir>/visual_verification.md`, and active voice configuration (`voice-config show`). Offer `test-tts` preview if desired.
+   - Dispatch a fresh `vf-recheck-final` worker (`Gemini 4 Neon (Low)`) reading **only** `<work_dir>/verify_sheets_recheck/recheck_slice.json` + its `sheet_paths` (~20s) to write `<work_dir>/vf_recheck_final.md`, then finalize with `assemble-vf-report --parts <work_dir>/vf_part_*.md --recheck <work_dir>/vf_recheck_final.md --script <work_dir>/script_validated.json --output <work_dir>/visual_verification.md` until **100% (`N/N`) pass**.
+5. **Human Checkpoint 3**: Show the validated clip count, visual verification pass status (`N/N` PASS), estimated duration, OST ratio, clickable links to `<work_dir>/script_validated.json` and `<work_dir>/visual_verification.md`, and active voice configuration (`voice-config show`). Offer `test-tts` preview if desired.
 
 ### Stage 5: Render Final Video & Zero-Image Post-Render Verification (`render-qa`)
 > **Stage 5 Speed & Context Hygiene Rules**:
 > - **No Plan-Mode Toggle at Checkpoint 3**: Start rendering immediately in the active execution mode so the Coordinator model and prompt cache stay warm.
 > - **Zero-Image Coordinator**: Never call `read_file` on `verify_render/sheet_*.jpg` directly in the main Coordinator conversation; always delegate final visual QA to a fresh, zero-history `render-qa` (`Gemini 4 Neon (Low)`) worker.
 
-1. Run `film_narration_cli.py render` with `--qa-output-dir <work_dir>/verify_render` so rendering, `sync_audit`, and representative 12-frame (`OST=0` + `OST=1`) QA sheet extraction finish in **one single CLI call**:
+1. Run `film_narration_cli.py render` with `--qa-output-dir <work_dir>/verify_render --compact` (runs 8-worker TTS overlapped with concurrent hardware clip encoding, inline `atempo`, `sync_audit`, and 12-frame QA extraction in **one single CLI call**):
    ```bash
    film_narration_cli.py render \
      --script <work_dir>/script_validated.json \
@@ -162,14 +201,18 @@ Run `voice-config show` to check the active TTS engine:
      --aspect <16:9|9:16|1:1> \
      --quality <480p|576p|720p|1080p|1440p|2160p> \
      [--video-y <px>] [--font-size 0] [--subtitle-mask] [--bgm-file <path>] \
+     [--single-pass] \
      [--reuse-tts-script <prev_script.json> --reuse-tts-dir <prev_work>/tts_audio] \
-     --qa-output-dir <work_dir>/verify_render
+     --qa-output-dir <work_dir>/verify_render \
+     --compact
    ```
+   - `--single-pass` is an **explicit opt-in** flag (when no BGM is used, burns per-clip subtitles directly in a single encode pass to save ~30s and avoid secondary compression; default omits `--single-pass` and preserves `merged_raw.mp4` for instant subtitle re-burn).
    - On iterative fixes (`v2`, `v3`, ...), **never overwrite** prior output files; use a new output filename and pass `--reuse-tts-script` + `--reuse-tts-dir` to reuse unchanged TTS audio with zero extra API calls.
-   - *(Standalone QA for already-rendered or subtitle-re-burned videos)* Run `film_narration_cli.py stage5-qa --video <work_dir>/final_narration.mp4 --output-dir <work_dir>/verify_render` (auto-detects `<work_dir>/render_build/render_manifest.json` and `narration.srt`).
+   - *(Standalone QA for already-rendered videos)* Run `film_narration_cli.py stage5-qa --video <work_dir>/final_narration.mp4 --output-dir <work_dir>/verify_render` (auto-discovers `render_build/render_manifest.json` or `render_*/render_manifest.json`).
 2. **Mandatory Post-Render Verification Gate (`sync_audit` + `render-qa` Worker)**:
    - Inspect `sync_audit` in the `render` (or `stage5-qa`) JSON output and confirm `passed: true` (`av_delta_seconds <= 0.25` and `ost0_tail_gap_over_500ms_count == 0`).
-   - Dispatch a fresh, zero-history `render-qa` worker (`Gemini 4 Neon (Low)`) with Prompt Template §8 (`Post-Render Visual QA`) and the `verify_render/sheet_*.jpg` paths (typically 2 compact JPEGs) to verify CJK subtitle glyph rendering (no tofu boxes), framing/black bars, hardcoded-subtitle clearance, and subtitle-to-scene sync. Kill `render-qa` once its concise 5-line verdict is received.
+   - Dispatch a fresh, zero-history `render-qa` worker (`Gemini 4 Neon (Low)`) with `prompt-templates.md §8` and the `verify_render/sheet_*.jpg` paths (typically 2 compact JPEGs) to verify CJK subtitle glyph rendering (no tofu boxes), framing/black bars, hardcoded-subtitle clearance, and subtitle-to-scene sync. Kill `render-qa` once its concise 5-line verdict is received.
+   - *(For multi-episode series)* Persist series defaults for the next episode via `film_narration_cli.py series-profile save --path <series_root>/<drama_name>_series_profile.json --from-manifest <render_manifest.json>`.
    - Report the rendered video path with a clickable `file://` link along with resolution, duration, `sync_audit`, and `render-qa` summary.
 
 ### Stage 6 (Optional): Export Jianying Draft

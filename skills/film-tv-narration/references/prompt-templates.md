@@ -10,6 +10,8 @@ Distilled directly from NarratoAI's `app/services/prompts/film_tv_narration/` mo
 
 **Rules**:
 - Original subtitles are the sole authoritative source of truth for what happens in the provided footage.
+- **Manual-Note Cross-Check & Timeline Arithmetic**: If user-supplied episode notes or screenshot annotations conflict with on-screen subtitles or title cards (e.g., elapsed years such as `19 years` vs. `14 years`), **subtitles and on-screen footage win**; flag the discrepancy explicitly in `## 六、联网信息校验` (or `## 六、信息校验与口径核对`) so copywriting never contradicts itself.
+- **First-Hand-Only vs. External Case Tension**: If local notes suggest referencing real-world cases while the user requested first-hand-only mode, keep Stage 2 strictly first-hand isolated and highlight the tension cleanly at Checkpoint 1 for user confirmation.
 - Web search context (`web_context.txt`) may only clarify official title, formal character names, era/setting, and public background. If web info conflicts with subtitles, subtitles win. Uncovered future plot events must go under `字幕未覆盖/需谨慎信息`.
 - Multi-video subtitles are delimited by `# 视频 N: <filename>`. All timestamps are local to each video, never concatenated cumulative timestamps.
 - No conversational filler. Output strictly these 6 Markdown sections:
@@ -49,7 +51,11 @@ Distilled directly from NarratoAI's `app/services/prompts/film_tv_narration/` mo
 - Maintain clear causal transitions every 2–3 sentences.
 - **No OST Meta-Cue Clichés, Verbatim Duplication, or Fourth-Wall Wording**: Never insert mechanical transition clichés like `"直接听"`, `"听听这段"`, `"这段原声张力很足"`, `"完整听"`, or `"安静地听完"`; let narrative tension lead naturally into original dialogue. Do not quote a full original dialogue line verbatim right before an `OST=1` clip that plays that exact line. Avoid breaking the fourth wall when describing physical actions or prop orientation (say `"位置正对着..."` instead of `"镜头正对着..."` unless explicitly describing a POV/monitoring feed).
 - **Timeline Arithmetic Consistency**: Cross-check flashback dates, contract/training durations, and elapsed years (e.g., `2006` training + `5-year` contract = `2011` fake death -> `2025` is `19 years` since `2006` and `14 years` since `2011`) against prior episodes and subtitles so numbers never contradict.
-- Target length: `narration_word_count` ± 10% (CJK counted by non-whitespace chars; other languages by words).
+- **Real-World Public-Case Compliance (Three Redlines, when user explicitly supplies local authoritative case compilations)**:
+  1. Clearly separate fictional drama codenames/organizations from real-world cases (never conflate them);
+  2. Cite only official public disclosures (approved pseudonyms and legal outcomes) with **zero actionable tradecraft or illicit operational details**;
+  3. Anchor educational takeaways to applicable public statutes/hotlines (e.g., statutory reporting duties and public safety hotlines).
+- **Target Length & Anti-Rewrite Rule**: `narration_word_count ± 7%` (CJK counted by non-whitespace chars; other languages by words). Run `film_narration_cli.py audit-copy` once on the draft; allow **at most 1 localized `edit_file` pass**—never perform repeated full-file `write_file` rewrites to chase exact single-digit char counts.
 - Output **only** the narration prose.
 
 ---
@@ -62,10 +68,11 @@ Distilled directly from NarratoAI's `app/services/prompts/film_tv_narration/` mo
 1. **100% Copy Preservation & Sentence Splitting**: Preserve 100% of the user-reviewed narration copy without dropping sentences. Split narration copy at sentence boundaries (`。！？…`), splitting at commas only when clearly separating two actions/scenes/subjects. Verify with `validate-script --narration-copy <approved_copy.txt>`.
 2. **Hard Exclusion**: Never select intros, outros, credits, copyright notices, platform watermarks, next-episode previews, bloopers, sponsor reads, product placements, or mid-roll ads. Skip any subtitle/visual region containing `广告`, `赞助`, `推广`, `片头`, `片尾`, `预告`, `下集`, `扫码`, `购买`, `会员`, `关注`.
 3. **Duration & Pacing Formula**: `required_seconds = narration_chars / 5` (prefer tolerance ±0.5s; keep `tts_dur / clip_dur <= 1.35` so slowdown never approaches the `1.6×` ceiling or triggers `tpad` freeze-frames). Keep each `OST=0` clip concise (ideally **15–32 Chinese chars / 1–2 short clauses**, ~3–7 seconds) so subtitle chunking aligns tightly with TTS audio. Split overly long narration sentences into multiple `OST=0` clips—especially when visual shots switch rapidly across cross-cut locations.
-4. **Opening-Frame Scene Alignment (`OST=0`) & Cross-Cut Isolation**: When TTS is shorter than a clip's `[start, end]` window, the renderer trims from the tail (`source_take = min(clip_dur, tts_dur)`). Always start `OST=0` timestamps when the target scene/character is **already on screen** rather than placing a leftover transition shot at the start. If `scene_cuts.txt` (from `film_narration_cli.py detect-scenes`) is provided, prefer snapping `OST=0` start timestamps to `+0.2s` after the relevant visual cut boundary. For cross-cut scenes (交叉剪辑) and flashbacks (闪回), strictly isolate each clip within the matching location's sub-window. For opening hook clips (`_id=1..N`) that preview later moments, allocate small dedicated sub-windows so later chronological scenes are not starved or shifted.
-5. **Local Timestamps, Subtitle Range & Non-Overlap**: `timestamp` must be local to `video_id` in format `HH:MM:SS,mmm-HH:MM:SS,mmm`. Clips within the same `video_id` must never overlap or cross. Every clip must stay within the subtitle range (`end_ms >= first_subtitle_start_ms - 5000` and `start_ms <= last_subtitle_end_ms + 5000`) to pass deterministic validation—pay special attention to the **final closing clip** after the climax `OST=1` so its `start_ms` stays within `last_subtitle_end_ms + 5000`.
-6. **First Clip Rule**: Item `_id=1` must always be `OST=0` (opening hook), never raw footage.
-7. **OST Ratio Rule (`original_sound_ratio%`)**:
+4. **Opening-Frame Scene Alignment (`OST=0`), Cross-Cut Isolation & Pre-Reserved Hook Windows**: When TTS is shorter than a clip's `[start, end]` window, the renderer trims from the tail (`source_take = min(clip_dur, tts_dur)`). Always start `OST=0` timestamps when the target scene/character is **already on screen** rather than placing a leftover transition shot at the start. If `scene_cuts.txt` (or `scene_cuts_part{k}.txt` from `split-episode --scene-cuts`) is provided, prefer snapping `OST=0` start timestamps to `+0.2s` after the relevant visual cut boundary. For cross-cut scenes (交叉剪辑) and flashbacks (闪回), strictly isolate each clip within the matching location's sub-window—and proactively split dual-beat sentences at punctuation when a featured close-up lasts only `1.5–2.5s`. When running sharded matching (`sm-part-1..4`), honor any **Pre-Reserved Hook Windows** (2–3 mutually exclusive 4–5s windows reserved by the Coordinator for opening hooks or closing callbacks) so shards never collide during `merge-scripts`.
+5. **Local Timestamps, Video/Subtitle Bounds, Exclusions & Non-Overlap**: `timestamp` must be local to `video_id` in format `HH:MM:SS,mmm-HH:MM:SS,mmm`. Clips within the same `video_id` must never overlap or cross, and must never touch any `--exclude-ranges` intro/outro/title-card interval. When `--videos` points to the real media file, `validate-script` validates against the true video duration (bounded by `--exclude-ranges`), allowing silent post-dialogue ending shots to be split cleanly into standard 20–35 char clips rather than forced into one oversized closing segment.
+6. **Sandbox Delivery Hygiene (No Read-Back Re-Emission)**: When generating a shard JSON via Python in a sandboxed environment where `<work_dir>` is outside the workspace, write and self-validate `script_part{k}.json` directly in the assigned sandbox-writable temp path (e.g., `/tmp/narratoai_<run_id>/script_part{k}.json`) and report that path to Coordinator—**never** `read_file` a `>300`-line JSON back into LLM context to re-emit via `write_file`.
+7. **First Clip Rule**: Item `_id=1` must always be `OST=0` (opening hook), never raw footage.
+8. **OST Ratio Rule (`original_sound_ratio%`)**:
    - `0%`: no `OST=1` clips.
    - `10%–30%`: keep only peak dialogue, twists, or iconic scenes as `OST=1`.
    - `40%–60%`: narration bridges causality; original footage carries key dialogue/scenes.
@@ -114,9 +121,9 @@ Distilled directly from NarratoAI's `app/services/prompts/film_tv_narration/` mo
 
 ---
 
-## 6. Visual Scene Verification (`frame-checker` — Gemini 4 Neon (Low))
+## 6. Visual Scene Verification (`frame-checker` / `vf-check-*` — Gemini 4 Neon (Low))
 
-**Goal**: Inspect every `verify_sheet_*.png` generated by `film_narration_cli.py verify-frames` via `read_file` and verify that each clip's actual video frames match its `narration` (for `OST=0`) or `picture` (for `OST=1`) before final rendering.
+**Goal**: Inspect every `verify_sheet_*.jpg` listed in your assigned `vf_slice_k.json` (`sheet_paths`) via `read_file` and verify that each clip's actual video frames match its `narration` (for `OST=0`) or `picture` (for `OST=1`) before final rendering.
 
 **Checklist per Clip (`_id`)**:
 1. **Scene & Subject Match**: Do the sampled frames actually show the scene, location, character, or action described in `narration` / `picture` (at least scene-level match)? Flag any wrong location, wrong character, or unrelated subplot cut.
@@ -134,14 +141,14 @@ Write a concise Markdown report to `<work_dir>/visual_verification.md` containin
 
 ## 7. Visual Mismatch Micro-Window Patching (`vf-fix-1..N` — Gemini 4 Neon (Low))
 
-**Goal**: Inspect micro-window contact sheets generated by `film_narration_cli.py batch-recheck-sheets` for a shard of Round-1 `MISMATCH` clips (`≤ 6–8` compact JPEGs per worker), locate the exact on-screen cut timestamps, and write a strict JSON patch file ready for `film_narration_cli.py apply-patches`.
+**Goal**: Inspect micro-window contact sheets and `recheck_shard_k.json` / `window_context.json` generated by `film_narration_cli.py plan-recheck --extract` (or `batch-recheck-sheets --script`) for a shard of Round-1 `MISMATCH` clips (`≤ 6–8` compact JPEGs per worker), locate the exact on-screen cut timestamps, and write a strict JSON patch file ready for `film_narration_cli.py apply-patches`.
 
 **Rules**:
-1. Inspect every assigned micro-window sheet via `read_file` and check the exact burned-in timestamps (`HH:MM:SS.ss`).
+1. Read your assigned `recheck_shard_k.json` (which already contains exact `sheet_paths`, `locked_neighbors`, `free_gaps`, `scene_cuts`, and each target clip's `min_duration_sec`) and inspect every assigned micro-window JPEG via `read_file`, checking the exact burned-in timestamps (`HH:MM:SS.ss`).
 2. For each assigned mismatched `_id`:
-   - Choose a clean `[start, end]` window where **both** `20%` (`[1/2]`) and `75%` (`[2/2]`) clearly show the target scene/character/prop with zero intro/title-card/black-frame leakage.
-   - Respect neighbor clip boundaries (no overlap within the same `video_id`) and character density (`narration_chars / clip_duration_seconds <= 6.5` for Chinese so `validate-script` passes on the first try).
-   - **Preserve 100% of `narration` text**: never delete, paraphrase, or add words. If a multi-beat sentence spans two distinct shots, split it cleanly at punctuation boundaries using `replace_with` so the concatenation of `narration` across sub-clips is character-for-character identical to the original.
+   - Choose a clean `[start, end]` window strictly inside one of the listed **`free_gaps`** (zero overlap with `locked_neighbors` and zero intrusion into hard-exclusion ranges) where **both** `20%` (`[1/2]`) and `75%` (`[2/2]`) clearly show the target scene/character/prop with zero intro/title-card/black-frame leakage.
+   - Respect the validator's exact character density ceiling (`max_chars = int((clip_duration_seconds + 0.5) * 5.0) + 10`, i.e., `clip_duration_seconds >= min_duration_sec`; for smooth 1.2× TTS pacing aim for `narration_chars / clip_duration_seconds <= 5.5`).
+   - **Preserve 100% of `narration` text & Round-1 Proactive Splitting**: Never delete, paraphrase, or add words. If a sentence spans two distinct visual subjects/shots and one of them only appears on screen for `1.5–2.5s`, **split it cleanly at punctuation boundaries on Round 1** using `replace_with` so the concatenation of `narration` across sub-clips is character-for-character identical to the original and passes in a single pass.
 3. Output **strict JSON only** to the assigned patch file (`<work_dir>/patch_<k>.json`), matching `apply-patches` schema:
 ```json
 {
