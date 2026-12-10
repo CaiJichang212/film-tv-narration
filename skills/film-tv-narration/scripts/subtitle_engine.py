@@ -238,11 +238,31 @@ def parse_script_timestamp_range(timestamp_range: str) -> Tuple[int, int, str]:
     return start, end, f"{ms_to_timestamp(start)}-{ms_to_timestamp(end)}"
 
 
+def shift_srt_timestamps(content: str, offset_seconds: float) -> str:
+    """Shift all SRT timestamp ranges in text by offset_seconds (clamped to >= 00:00:00,000)."""
+    offset_ms = int(round(float(offset_seconds or 0.0) * 1000))
+    if offset_ms == 0:
+        return content
+
+    def _replace(match: re.Match[str]) -> str:
+        s_ms = timestamp_to_ms(match.group("start"))
+        e_ms = timestamp_to_ms(match.group("end"))
+        dur_ms = max(100, e_ms - s_ms)
+        new_s = max(0, s_ms + offset_ms)
+        new_e = max(new_s + min(dur_ms, 100), e_ms + offset_ms)
+        if new_e <= new_s:
+            new_e = new_s + 100
+        return f"{ms_to_timestamp(new_s)} --> {ms_to_timestamp(new_e)}"
+
+    return SRT_RANGE_RE.sub(_replace, str(content or ""))
+
+
 def combine_subtitles(
     subtitle_paths: Sequence[str],
     video_paths: Optional[Sequence[str]] = None,
     *,
     strip_tags: bool = True,
+    offset_seconds: float = 0.0,
 ) -> str:
     """Combine one or more SRT/ASS/SSA files into multi-video '# 视频 N: filename' sections."""
     vpaths = [str(p).strip() for p in (video_paths or []) if str(p).strip()]
@@ -255,6 +275,8 @@ def combine_subtitles(
             content = ass_to_srt_text(raw_content, strip_tags=strip_tags).strip()
         else:
             content = strip_subtitle_markup(raw_content).strip() if strip_tags else raw_content
+        if abs(float(offset_seconds or 0.0)) > 1e-6:
+            content = shift_srt_timestamps(content, float(offset_seconds))
         video_path = vpaths[index - 1] if index <= len(vpaths) else ""
         if video_path:
             header = f"# 视频 {index}: {os.path.basename(video_path)}\n字幕文件: {os.path.basename(sub_path)}"

@@ -1981,3 +1981,217 @@ def test_v140_stage1_prep_raw_subtitles_parallel_and_worker_tools(tmp_path: Path
     )
     qc_res = json.loads(proc_qc.stdout)
     assert qc_res["status"] == "ok" and qc_res["count"] >= 1
+
+
+def test_prepare_subtitles_offset_shift(tmp_path: Path) -> None:
+    raw_srt = tmp_path / "lagged.srt"
+    raw_srt.write_text(
+        "1\n00:00:03,000 --> 00:00:05,000\n第一句被钳位。\n\n"
+        "2\n00:00:15,300 --> 00:00:18,300\n第二句精确平移。\n",
+        encoding="utf-8",
+    )
+    out_txt = tmp_path / "combined_shifted.txt"
+    code, res = _run_cli(
+        "prepare-subtitles",
+        "--subtitles", str(raw_srt),
+        "--offset-seconds", "-5.3",
+        "--output", str(out_txt),
+        cwd=tmp_path,
+    )
+    assert code == 0
+    assert res["offset_seconds"] == -5.3
+    text = out_txt.read_text(encoding="utf-8")
+    assert "00:00:00,000 --> 00:00:00,100" in text
+    assert "00:00:10,000 --> 00:00:13,000" in text
+
+
+def test_detect_srt_audio_offset_synthetic(tmp_path: Path) -> None:
+    # Build a 24s synthetic video with distinct alternating 2s speech-tone / 2s silence bursts
+    # Tone bursts at: [2..4], [6..8], [10..12], [14..16], [18..20]
+    src_v = tmp_path / "offset_test.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y",
+            "-f", "lavfi", "-i", "color=c=black:s=320x180:d=24:r=10",
+            "-f", "lavfi", "-i", "aevalsrc='if(between(t,2,4)+between(t,6,8)+between(t,10,12)+between(t,14,16)+between(t,18,20),0.5*sin(2*PI*440*t),0)':s=16000:d=24",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            str(src_v),
+        ],
+        capture_output=True, check=True,
+    )
+    # Create an SRT lagged by +3.0s (cues at [5..7], [9..11], [13..15], [17..19], [21..23])
+    lagged_srt = tmp_path / "lagged_3s.srt"
+    cues = []
+    for idx, t0 in enumerate([5, 9, 13, 17, 21], start=1):
+        cues.append(f"{idx}\n00:00:{t0:02d},000 --> 00:00:{t0 + 2:02d},000\n第{idx}句测试对白。")
+    lagged_srt.write_text("\n\n".join(cues) + "\n", encoding="utf-8")
+
+    code, res = _run_cli(
+        "detect-srt-offset",
+        "--video", str(src_v),
+        "--subtitles", str(lagged_srt),
+        "--scan-seconds", "24",
+        "--max-offset", "6",
+        cwd=tmp_path,
+    )
+    assert code == 0
+    assert res["status"] == "ok"
+    assert abs(res["recommended_offset_seconds"] - (-3.0)) <= 0.5
+    assert res["needs_calibration"] is True
+
+    # Also verify stage1-prep --auto-align-srt records srt_offset_estimate and shifts combined_subtitles.txt
+    work = tmp_path / "work_align"
+    c_s1, r_s1 = _run_cli(
+        "stage1-prep",
+        "--video", str(src_v),
+        "--raw-subtitles", str(lagged_srt),
+        "--auto-align-srt",
+        "--output-dir", str(work),
+        cwd=tmp_path,
+    )
+    assert c_s1 == 0
+    assert "srt_offset_estimate" in r_s1
+    assert r_s1["srt_offset_estimate"].get("auto_applied") is True
+    assert abs(r_s1.get("applied_srt_offset_seconds", 0.0) - (-3.0)) <= 0.5
+
+
+def test_split_episode_semantic_anchor_alignment(tmp_path: Path) -> None:
+    # Build 40 subtitle cues across 0..800s with 4 distinct thematic zones (unequal durations!):
+    # Zone 1 (0..120s): 疗养医院 / 蓝色代码 / 李材韩苏醒
+    # Zone 2 (120..300s): 临海悬崖 / 卡车夹击 / 沙滩对讲机
+    # Zone 3 (300..520s): 1989年 / 裴金柱 / 诈骗前科 / 钟表店
+    # Zone 4 (520..800s): 富贤公寓 / 零级警报 / 车秀贤检察官记者会
+    zone_specs = [
+        (0, 120, 10, "疗养医院 蓝色代码 李材韩苏醒 球囊面罩"),
+        (120, 300, 10, "临海悬崖 卡车夹击 沙滩残骸 对讲机求死"),
+        (300, 520, 10, "1989年 裴金柱 诈骗前科 钟表修理店"),
+        (520, 800, 10, "富贤公寓 零级警报 车秀贤检察官 记者会"),
+    ]
+    blocks = []
+    idx = 1
+    for s0, s1, count, text in zone_specs:
+        step = (s1 - s0) / float(count)
+        for j in range(count):
+            t_a = int(round((s0 + j * step) * 1000))
+            t_b = t_a + 3000
+            h1, r1 = divmod(t_a, 3_600_000)
+            m1, r1 = divmod(r1, 60_000)
+            sec1, ms1 = divmod(r1, 1000)
+            h2, r2 = divmod(t_b, 3_600_000)
+            m2, r2 = divmod(r2, 60_000)
+            sec2, ms2 = divmod(r2, 1000)
+            blocks.append(f"{idx}\n{h1:02d}:{m1:02d}:{sec1:02d},{ms1:03d} --> {h2:02d}:{m2:02d}:{sec2:02d},{ms2:03d}\n{text}")
+            idx += 1
+
+    sub_file = tmp_path / "combined_subtitles.txt"
+    sub_file.write_text("# 视频 1: ep1.mp4\n\n" + "\n\n".join(blocks) + "\n", encoding="utf-8")
+
+    # Copy with flash-forward hook in P1 + 4 narrative paragraphs matching the 4 unequal zones
+    copy_file = tmp_path / "narration_copy.txt"
+    copy_file.write_text(
+        "开场悬念：记者会现场车秀贤检察官神情冷峻，富贤公寓零级警报震动全城。\n\n"
+        "正片回到疗养医院，医院广播响起蓝色代码，李材韩苏醒后戴着球囊面罩抢救。\n\n"
+        "三人逃往临海悬崖窄路遭遇卡车夹击，坠落沙滩残骸后李材韩握着对讲机求死。\n\n"
+        "时空切回1989年，背负诈骗前科的裴金柱闯入钟表修理店触发蝴蝶效应。\n\n"
+        "现代线富贤公寓拉响零级警报，车秀贤检察官站在记者会话筒前彻底翻脸。\n",
+        encoding="utf-8",
+    )
+    plot_file = tmp_path / "plot_analysis.md"
+    plot_file.write_text(
+        "## 四、分段剧情解析\n"
+        "| 1 | 00:00:00-00:02:00 | 医院 | 疗养医院蓝色代码李材韩苏醒 | 开局 |\n"
+        "| 1 | 00:02:00-00:05:00 | 悬崖 | 临海悬崖卡车夹击沙滩残骸 | 冲突 |\n"
+        "| 1 | 00:05:00-00:08:40 | 1989 | 1989年裴金柱诈骗前科钟表修理店 | 重置 |\n"
+        "| 1 | 00:08:40-00:13:20 | 现代 | 富贤公寓零级警报车秀贤检察官记者会 | 高潮 |\n",
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "shards"
+    code, res = _run_cli(
+        "split-episode",
+        "--subtitles", str(sub_file),
+        "--copy", str(copy_file),
+        "--plot-analysis", str(plot_file),
+        "--shards", "4",
+        "--read-buffer", "15",
+        "--output-dir", str(out_dir),
+        cwd=tmp_path,
+    )
+    assert code == 0
+    assert res["alignment_mode"] == "semantic_anchor"
+    assert res["opening_hook_hint"] is True
+    assert res["read_buffer_seconds"] == 15.0
+    cuts = res["cut_points_seconds"]
+    assert len(cuts) == 3
+    # Cuts should track the true zone boundaries (~120, ~300, ~520) within tolerance
+    assert 60 <= cuts[0] <= 200
+    assert 220 <= cuts[1] <= 380
+    assert 440 <= cuts[2] <= 620
+    # Verify write_range and read buffer header emitted
+    assert "write_range" in res["shards"][0]
+    p2_sub = Path(res["shards"][1]["subtitles_path"]).read_text(encoding="utf-8")
+    assert "Write range:" in p2_sub
+
+
+def test_plan_recheck_ffd_packing_and_adjustable_neighbors(tmp_path: Path) -> None:
+    # Build a script with 10 separated mismatches + adjacent OST=0 surplus neighbor + OST=1 neighbor
+    items = []
+    cid = 1
+    mismatch_ids = []
+    for k in range(10):
+        base = 40 + k * 90  # well separated (>20s merge_gap) so 10 distinct windows
+        # Target mismatched short clip (2.0s -> triggers 0.5s interval + tight 8s pad!)
+        items.append({
+            "_id": cid, "video_id": 1, "video_name": "ep.mp4",
+            "timestamp": f"00:{base // 60:02d}:{base % 60:02d},000-00:{(base + 2) // 60:02d}:{(base + 2) % 60:02d},000",
+            "picture": f"错位镜头{k}", "narration": "短短十个字测试画面。", "OST": 0,
+        })
+        mismatch_ids.append(cid)
+        cid += 1
+        # Immediate adjacent OST=0 neighbor with huge surplus slack (5.0s for 12 chars) -> adjustable_neighbors!
+        nb_s = base + 2
+        nb_e = base + 7
+        items.append({
+            "_id": cid, "video_id": 1, "video_name": "ep.mp4",
+            "timestamp": f"00:{nb_s // 60:02d}:{nb_s % 60:02d},000-00:{nb_e // 60:02d}:{nb_e % 60:02d},000",
+            "picture": f"富余邻居{k}", "narration": "相邻解说只有十二个字。", "OST": 0,
+        })
+        cid += 1
+        # Nearby OST=1 neighbor inside tightened [32, 50] window -> must remain locked only (never adjustable)!
+        ost_s = base + 7
+        ost_e = base + 10
+        items.append({
+            "_id": cid, "video_id": 1, "video_name": "ep.mp4",
+            "timestamp": f"00:{ost_s // 60:02d}:{ost_s % 60:02d},000-00:{ost_e // 60:02d}:{ost_e % 60:02d},000",
+            "picture": f"原声对白{k}", "narration": f"播放原片+{cid}", "OST": 1,
+        })
+        cid += 1
+
+    script_p = tmp_path / "script.json"
+    script_p.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
+    out_dir = tmp_path / "recheck_out"
+    code, res = _run_cli(
+        "plan-recheck",
+        "--script", str(script_p),
+        "--video", str(tmp_path / "nonexistent_ok_for_plan.mp4"),
+        "--clip-ids", ",".join(str(i) for i in mismatch_ids),
+        "--max-sheets-per-shard", "8",
+        "--max-workers", "4",
+        "--output-dir", str(out_dir),
+        cwd=tmp_path,
+    )
+    assert code == 0
+    assert res["window_count"] == 10
+    # FFD + --max-workers 4 caps shards at <= 4 instead of 10!
+    assert res["shard_count"] <= 4
+    # Verify high-density 0.5s window auto-tightened pad to 8.0s (40-8=32 .. 42+8=50)
+    w0 = res["windows"][0]
+    assert w0["interval"] == 0.5
+    assert w0["start"] == 32.0 and w0["end"] == 50.0
+    # Verify adjustable_neighbors vs locked_neighbors classification in window_context.json
+    w0_ctx = json.loads(Path(w0["window_context"]).read_text(encoding="utf-8"))
+    adj_ids = [n["_id"] for n in w0_ctx["adjustable_neighbors"]]
+    lock_ids = [n["_id"] for n in w0_ctx["locked_neighbors"]]
+    assert 2 in adj_ids
+    assert 3 in lock_ids and 3 not in adj_ids
+

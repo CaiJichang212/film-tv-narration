@@ -656,7 +656,7 @@ wheels = [
 
 [[package]]
 name = "narratoai-film-narration-plugin"
-version = "1.4.0"
+version = "1.5.0"
 source = { virtual = "." }
 dependencies = [
     { name = "edge-tts" },

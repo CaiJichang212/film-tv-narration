@@ -722,6 +722,183 @@ def detect_scene_cuts(
     }
 
 
+_SILENCE_START_RE = re.compile(r"silence_start:\s*([0-9]+(?:\.[0-9]+)?)")
+_SILENCE_END_RE = re.compile(r"silence_end:\s*([0-9]+(?:\.[0-9]+)?)")
+
+
+def detect_srt_audio_offset(
+    video_path: str,
+    subtitles_path: str,
+    *,
+    scan_seconds: float = 600.0,
+    max_offset_seconds: float = 12.0,
+    step_seconds: float = 0.1,
+    noise_db: float = -30.0,
+    min_silence_sec: float = 0.35,
+) -> Dict[str, Any]:
+    """Estimate systematic SRT-vs-audio time offset via FFmpeg silencedetect + 100ms cross-correlation.
+
+    Sign convention:
+      recommended_offset_seconds is the shift to APPLY to SRT timestamps to align with video audio.
+      Example: if SRT lags video audio by 5.3s (SRT shows 00:00:45.3 when speech occurs at 00:00:40.0),
+      recommended_offset_seconds is -5.3 (matching `prepare-subtitles --offset-seconds -5.3`).
+    """
+    src = Path(video_path).expanduser().resolve()
+    sub = Path(subtitles_path).expanduser().resolve()
+    if not src.exists():
+        raise FileNotFoundError(f"Video not found: {video_path}")
+    if not sub.exists():
+        raise FileNotFoundError(f"Subtitles not found: {subtitles_path}")
+
+    meta = probe_video(str(src))
+    if not meta.get("has_audio", True):
+        return {
+            "status": "skipped",
+            "reason": "video has no audio stream",
+            "recommended_offset_seconds": 0.0,
+            "confidence": 0.0,
+            "needs_calibration": False,
+        }
+
+    vid_dur = float(meta.get("duration_seconds") or 0.0)
+    effective_scan = min(vid_dur, float(scan_seconds)) if vid_dur > 0 else float(scan_seconds)
+    effective_scan = max(10.0, effective_scan)
+
+    cues = build_subtitle_index(read_subtitle_text(sub), [str(src)])
+    in_window_cues = [
+        c for c in cues if (c.start_ms / 1000.0) < effective_scan and (c.end_ms / 1000.0) > 0.0
+    ]
+    if len(in_window_cues) < 5:
+        return {
+            "status": "skipped",
+            "reason": f"too few subtitle cues in scan window ({len(in_window_cues)} < 5)",
+            "recommended_offset_seconds": 0.0,
+            "confidence": 0.0,
+            "needs_calibration": False,
+            "scanned_seconds": round(effective_scan, 1),
+        }
+
+    proc = subprocess.run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-v",
+            "info",
+            "-t",
+            f"{effective_scan:.2f}",
+            "-i",
+            str(src),
+            "-vn",
+            "-af",
+            f"silencedetect=noise={float(noise_db):.1f}dB:d={float(min_silence_sec):.2f}",
+            "-f",
+            "null",
+            "-",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    stderr_text = proc.stderr or ""
+
+    silences: List[Tuple[float, float]] = []
+    cur_start: Optional[float] = None
+    for line in stderr_text.splitlines():
+        m_s = _SILENCE_START_RE.search(line)
+        if m_s:
+            cur_start = float(m_s.group(1))
+            continue
+        m_e = _SILENCE_END_RE.search(line)
+        if m_e:
+            end_v = float(m_e.group(1))
+            s_v = cur_start if cur_start is not None else 0.0
+            silences.append((max(0.0, s_v), min(effective_scan, end_v)))
+            cur_start = None
+    if cur_start is not None:
+        silences.append((max(0.0, cur_start), effective_scan))
+
+    step = max(0.05, float(step_seconds))
+    n_bins = max(10, int(round(effective_scan / step)))
+    audio_active = bytearray([1] * n_bins)
+    for s_sec, e_sec in silences:
+        i0 = max(0, min(n_bins, int(round(s_sec / step))))
+        i1 = max(i0, min(n_bins, int(round(e_sec / step))))
+        for idx in range(i0, i1):
+            audio_active[idx] = 0
+
+    sub_active = bytearray(n_bins)
+    for c in in_window_cues:
+        i0 = max(0, min(n_bins, int(round((c.start_ms / 1000.0) / step))))
+        i1 = max(i0, min(n_bins, int(round((c.end_ms / 1000.0) / step))))
+        for idx in range(i0, i1):
+            sub_active[idx] = 1
+
+    audio_sum = sum(audio_active)
+    sub_sum = sum(sub_active)
+    if audio_sum == 0 or audio_sum == n_bins or sub_sum == 0 or sub_sum == n_bins:
+        return {
+            "status": "skipped",
+            "reason": "degenerate audio or subtitle activity mask (no silence/speech contrast)",
+            "recommended_offset_seconds": 0.0,
+            "confidence": 0.0,
+            "needs_calibration": False,
+            "scanned_seconds": round(effective_scan, 1),
+            "cues_analyzed": len(in_window_cues),
+        }
+
+    # Mean-centered normalized cross-correlation:
+    # Applying shift `offset_bins` to SRT maps sub_active[j] -> j + offset_bins,
+    # so we correlate sub_active[j] with audio_active[j + offset_bins].
+    a_mean = audio_sum / float(n_bins)
+    s_mean = sub_sum / float(n_bins)
+    a_vals = [1.0 - a_mean if v else -a_mean for v in audio_active]
+    s_vals = [1.0 - s_mean if v else -s_mean for v in sub_active]
+    a_norm = sum(v * v for v in a_vals) ** 0.5
+    s_norm = sum(v * v for v in s_vals) ** 0.5
+    denom = max(1e-9, a_norm * s_norm)
+
+    max_shift_bins = max(1, int(round(float(max_offset_seconds) / step)))
+    scores: List[Tuple[int, float]] = []
+    zero_score = 0.0
+    for shift_bins in range(-max_shift_bins, max_shift_bins + 1):
+        if shift_bins >= 0:
+            dot = sum(s_vals[j] * a_vals[j + shift_bins] for j in range(n_bins - shift_bins))
+            overlap = max(1, n_bins - shift_bins)
+        else:
+            k = -shift_bins
+            dot = sum(s_vals[j + k] * a_vals[j] for j in range(n_bins - k))
+            overlap = max(1, n_bins - k)
+        # Scale by n_bins/overlap to avoid edge bias
+        corr = (dot / denom) * (n_bins / float(overlap))
+        scores.append((shift_bins, corr))
+        if shift_bins == 0:
+            zero_score = corr
+
+    best_shift_bins, best_score = max(scores, key=lambda x: x[1])
+    sorted_corrs = sorted(c for _, c in scores)
+    median_corr = sorted_corrs[len(sorted_corrs) // 2]
+    recommended_offset = round(best_shift_bins * step, 2)
+    confidence = round(max(0.0, best_score - median_corr), 4)
+    improvement = round(best_score - zero_score, 4)
+    needs_calibration = bool(
+        abs(recommended_offset) >= 0.8 and confidence >= 0.08 and best_score >= 0.15 and improvement >= 0.04
+    )
+
+    return {
+        "status": "ok",
+        "video": str(src),
+        "subtitles": str(sub),
+        "scanned_seconds": round(effective_scan, 1),
+        "cues_analyzed": len(in_window_cues),
+        "recommended_offset_seconds": recommended_offset,
+        "zero_lag_score": round(zero_score, 4),
+        "peak_score": round(best_score, 4),
+        "confidence": confidence,
+        "improvement_over_zero": improvement,
+        "needs_calibration": needs_calibration,
+    }
+
+
 def batch_extract_recheck_sheets(
     video_path: str,
     windows: Sequence[Dict[str, Any]],
@@ -1951,15 +2128,35 @@ def render_narration_video(
     ost0_clips_m = [c for c in clip_manifest if int(c.get("ost", 0)) == 0]
     ost0_slowdown_count = sum(1 for c in ost0_clips_m if float(c.get("slowdown_factor", 1.0)) > 1.05)
     ost0_freeze_pad_count = sum(1 for c in ost0_clips_m if int(c.get("freeze_pad_ms", 0)) > 50)
-    ost0_ratios = [
-        round(int(c.get("tts_dur_ms", 0)) / max(1, int(c.get("source_dur_ms", 1))), 2)
+    ost0_ratio_entries = [
+        (
+            round(int(c.get("tts_dur_ms", 0)) / max(1, int(c.get("source_dur_ms", 1))), 2),
+            int(c.get("_id", 0)),
+            round(int(c.get("source_dur_ms", 0)) / 1000.0, 2),
+            round(int(c.get("tts_dur_ms", 0)) / 1000.0, 2),
+            int(c.get("freeze_pad_ms", 0)),
+        )
         for c in ost0_clips_m
         if int(c.get("tts_dur_ms", 0)) > 0
+    ]
+    ost0_ratios = [e[0] for e in ost0_ratio_entries]
+    heavy_trim_count = sum(1 for r in ost0_ratios if r < 0.70)
+    worst_clips = [
+        {
+            "_id": e[1],
+            "tts_src_ratio": e[0],
+            "source_sec": e[2],
+            "tts_sec": e[3],
+            "freeze_pad_ms": e[4],
+        }
+        for e in sorted(ost0_ratio_entries, key=lambda x: x[0], reverse=True)[:5]
     ]
     pacing_audit = {
         "ost0_slowdown_count": ost0_slowdown_count,
         "ost0_freeze_pad_count": ost0_freeze_pad_count,
+        "heavy_trim_count": heavy_trim_count,
         "max_tts_src_ratio": max(ost0_ratios) if ost0_ratios else 0.0,
+        "worst_clips": worst_clips,
     }
     timings_sec = {
         "tts_and_clip_pool": t_pool_sec,

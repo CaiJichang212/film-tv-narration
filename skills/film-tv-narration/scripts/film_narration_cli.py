@@ -27,6 +27,7 @@ from media_engine import (  # noqa: E402
     build_stage5_render_qa,
     compress_images_dir,
     detect_scene_cuts,
+    detect_srt_audio_offset,
     extract_boundary_prep_sheets,
     extract_contact_sheets,
     extract_frames,
@@ -45,6 +46,7 @@ from subtitle_engine import (  # noqa: E402
     ms_to_timestamp,
     parse_exclude_ranges,
     parse_script_timestamp_range,
+    shift_srt_timestamps,
     transcribe_video,
     validate_narration_script_items,
 )
@@ -183,10 +185,12 @@ def cmd_verify_frames(args: argparse.Namespace) -> None:
 def cmd_prepare_subtitles(args: argparse.Namespace) -> None:
     video_paths = [str(Path(v).expanduser().resolve()) for v in (args.videos or [])]
     subtitle_paths = [str(Path(s).expanduser().resolve()) for s in args.subtitles]
+    offset_sec = float(getattr(args, "offset_seconds", 0.0) or 0.0)
     combined = combine_subtitles(
         subtitle_paths,
         video_paths,
         strip_tags=not bool(getattr(args, "keep_tags", False)),
+        offset_seconds=offset_sec,
     )
     out_path = Path(args.output).expanduser().resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -197,8 +201,19 @@ def cmd_prepare_subtitles(args: argparse.Namespace) -> None:
             "output": str(out_path),
             "subtitle_count": len(subtitle_paths),
             "char_count": len(combined),
+            "offset_seconds": round(offset_sec, 3),
         }
     )
+
+
+def cmd_detect_srt_offset(args: argparse.Namespace) -> None:
+    res = detect_srt_audio_offset(
+        args.video,
+        args.subtitles,
+        scan_seconds=float(args.scan_seconds),
+        max_offset_seconds=float(args.max_offset),
+    )
+    _emit(res)
 
 
 def cmd_transcribe(args: argparse.Namespace) -> None:
@@ -619,6 +634,216 @@ def _partition_copy_text(
     return ["".join(p).strip() for p in parts_acc], []
 
 
+_ANCHOR_STOPWORDS = frozenset({
+    "这个", "那个", "我们", "他们", "她们", "你们", "一个", "已经", "没有", "因为", "所以", "但是",
+    "如果", "就是", "不是", "还是", "可以", "自己", "什么", "怎么", "时候", "突然", "立刻", "直接",
+    "随后", "然后", "此时", "原来", "其实", "竟然", "居然", "开始", "终于", "继续", "发现", "知道",
+    "看到", "听到", "告诉", "这里", "那里", "现在", "以前", "之后", "之前", "一直", "一样", "这样",
+})
+_PLOT_TS_RANGE_RE = re.compile(
+    r"(\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)\s*[-–—~至到]\s*(\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)"
+)
+
+
+def _extract_anchor_tokens(text: str) -> List[str]:
+    """Extract distinctive CJK 2-3 char n-grams and alphanumeric/year anchors for semantic alignment."""
+    tokens: List[str] = []
+    cleaned = str(text or "")
+    for m in re.findall(r"[A-Za-z0-9]{2,}", cleaned):
+        tokens.append(m.lower())
+    for seg in re.findall(r"[\u4e00-\u9fff]{2,}", cleaned):
+        n = len(seg)
+        for i in range(n - 1):
+            bg = seg[i : i + 2]
+            if bg not in _ANCHOR_STOPWORDS:
+                tokens.append(bg)
+        for i in range(n - 2):
+            tg = seg[i : i + 3]
+            tokens.append(tg)
+    return tokens
+
+
+def _parse_plot_analysis_anchors(plot_text: str) -> List[Tuple[float, float, List[str]]]:
+    """Extract (start_sec, end_sec, tokens) rows from plot_analysis.md timeline tables."""
+    entries: List[Tuple[float, float, List[str]]] = []
+    for line in str(plot_text or "").splitlines():
+        if "|" not in line:
+            continue
+        m = _PLOT_TS_RANGE_RE.search(line)
+        if not m:
+            continue
+        try:
+            s_sec = _parse_time_arg_to_seconds(m.group(1))
+            e_sec = _parse_time_arg_to_seconds(m.group(2))
+        except Exception:
+            continue
+        if e_sec <= s_sec:
+            continue
+        toks = _extract_anchor_tokens(line)
+        if toks:
+            entries.append((s_sec, e_sec, toks))
+    return entries
+
+
+def _align_copy_shards_to_subtitles(
+    copy_parts: Sequence[str],
+    parsed_blocks: Sequence[Tuple[int, str]],
+    *,
+    plot_analysis_text: str = "",
+) -> Tuple[Optional[List[float]], bool]:
+    """Align narration copy shards to subtitle timeline via IDF-weighted anchor overlap + monotonic DP.
+
+    Returns (cut_points_sec_or_None, opening_hook_hint).
+    """
+    import math
+
+    shard_count = len(copy_parts)
+    if shard_count < 2 or len(parsed_blocks) < shard_count * 4:
+        return None, False
+
+    min_sec = parsed_blocks[0][0] / 1000.0
+    max_sec = max(min_sec + 1.0, parsed_blocks[-1][0] / 1000.0)
+    span_sec = max_sec - min_sec
+
+    # Build ~24-60 evenly spaced timeline bins (approx 30-60s each)
+    n_bins = max(shard_count * 4, min(60, int(round(span_sec / 35.0)) or shard_count * 4))
+    bin_dur = span_sec / float(n_bins)
+    bin_tokens: List[Dict[str, float]] = [{} for _ in range(n_bins)]
+
+    for start_ms, block_text in parsed_blocks:
+        b = min(n_bins - 1, max(0, int((start_ms / 1000.0 - min_sec) / bin_dur)))
+        # Strip numeric index and timestamp line from block_text before tokenizing
+        text_lines = [ln for ln in block_text.splitlines() if "-->" not in ln and not ln.strip().isdigit()]
+        for tok in _extract_anchor_tokens(" ".join(text_lines)):
+            bin_tokens[b][tok] = bin_tokens[b].get(tok, 0.0) + 1.0
+
+    # Boost bin tokens with plot_analysis.md timeline rows (weight 2.0)
+    if plot_analysis_text:
+        for s_sec, e_sec, toks in _parse_plot_analysis_anchors(plot_analysis_text):
+            b0 = min(n_bins - 1, max(0, int((s_sec - min_sec) / bin_dur)))
+            b1 = min(n_bins - 1, max(b0, int((e_sec - min_sec) / bin_dur)))
+            for b in range(b0, b1 + 1):
+                for tok in toks:
+                    bin_tokens[b][tok] = bin_tokens[b].get(tok, 0.0) + 2.0
+
+    # Compute IDF weights across bins
+    df: Dict[str, int] = {}
+    for bt in bin_tokens:
+        for tok in bt:
+            df[tok] = df.get(tok, 0) + 1
+    if not df:
+        return None, False
+
+    idf = {tok: math.log((n_bins + 1.0) / (cnt + 1.0)) + 1.0 for tok, cnt in df.items()}
+
+    # Build per-shard token sets & detect opening flash-forward hook in copy_parts[0]
+    shard_toks: List[Dict[str, float]] = []
+    for idx, cp in enumerate(copy_parts):
+        # For shard 0, exclude first paragraph if it looks like a cross-episode hook
+        text_for_align = cp
+        if idx == 0:
+            paras = [p.strip() for p in re.split(r"\n\s*\n", cp.strip()) if p.strip()]
+            if len(paras) >= 3:
+                text_for_align = "\n\n".join(paras[1:])
+        counts: Dict[str, float] = {}
+        for tok in _extract_anchor_tokens(text_for_align):
+            if tok in idf:
+                counts[tok] = counts.get(tok, 0.0) + 1.0
+        shard_toks.append(counts)
+
+    # Opening hook heuristic: does paragraph 1 of copy_part1 strongly match the second half of the episode?
+    opening_hook_hint = False
+    first_paras = [p.strip() for p in re.split(r"\n\s*\n", copy_parts[0].strip()) if p.strip()]
+    if len(first_paras) >= 2:
+        p1_toks = set(_extract_anchor_tokens(first_paras[0])) & set(idf.keys())
+        if p1_toks:
+            early_bins = range(0, max(1, n_bins // 4))
+            late_bins = range(max(1, n_bins // 2), n_bins)
+            early_hit = sum(idf[t] for t in p1_toks if any(t in bin_tokens[b] for b in early_bins))
+            late_hit = sum(idf[t] for t in p1_toks if any(t in bin_tokens[b] for b in late_bins))
+            if late_hit >= max(6.0, early_hit * 0.75):
+                opening_hook_hint = True
+
+    # Score matrix: score[k][b] = IDF-weighted overlap between shard k and bin b
+    score: List[List[float]] = []
+    total_signal = 0.0
+    for k in range(shard_count):
+        row = []
+        st = shard_toks[k]
+        for b in range(n_bins):
+            bt = bin_tokens[b]
+            val = 0.0
+            for tok, cnt in st.items():
+                if tok in bt:
+                    val += min(cnt, bt[tok]) * idf[tok]
+            row.append(val)
+            total_signal += val
+        score.append(row)
+
+    if total_signal < 5.0:
+        return None, opening_hook_hint
+
+    # Prefix sums for O(1) segment score lookup
+    pref = [[0.0] * (n_bins + 1) for _ in range(shard_count)]
+    for k in range(shard_count):
+        acc = 0.0
+        for b in range(n_bins):
+            acc += score[k][b]
+            pref[k][b + 1] = acc
+
+    # Monotonic DP: assign contiguous non-empty bin ranges [b_start, b_end) to shards 0..shard_count-1
+    min_bins_per_shard = max(2, n_bins // (shard_count * 3))
+    ideal_bins = n_bins / float(shard_count)
+    # Mild balance penalty scaled to average signal per bin
+    avg_bin_sig = total_signal / max(1.0, float(n_bins * shard_count))
+    bal_weight = avg_bin_sig * 0.15
+
+    neg_inf = -1e18
+    dp = [[neg_inf] * (n_bins + 1) for _ in range(shard_count + 1)]
+    parent = [[-1] * (n_bins + 1) for _ in range(shard_count + 1)]
+    dp[0][0] = 0.0
+
+    for k in range(1, shard_count + 1):
+        lo_end = k * min_bins_per_shard
+        hi_end = n_bins - (shard_count - k) * min_bins_per_shard
+        for end_b in range(lo_end, hi_end + 1):
+            start_lo = (k - 1) * min_bins_per_shard
+            start_hi = end_b - min_bins_per_shard
+            best_v = neg_inf
+            best_p = -1
+            for start_b in range(start_lo, start_hi + 1):
+                if dp[k - 1][start_b] <= neg_inf / 2:
+                    continue
+                seg_sig = pref[k - 1][end_b] - pref[k - 1][start_b]
+                seg_len = end_b - start_b
+                penalty = bal_weight * abs(seg_len - ideal_bins)
+                cand = dp[k - 1][start_b] + seg_sig - penalty
+                if cand > best_v:
+                    best_v = cand
+                    best_p = start_b
+            dp[k][end_b] = best_v
+            parent[k][end_b] = best_p
+
+    if dp[shard_count][n_bins] <= neg_inf / 2:
+        return None, opening_hook_hint
+
+    # Backtrack cut bin indices
+    cut_bins: List[int] = []
+    cur = n_bins
+    for k in range(shard_count, 1, -1):
+        prev = parent[k][cur]
+        cut_bins.append(prev)
+        cur = prev
+    cut_bins.reverse()
+
+    cut_points_sec = [round(min_sec + cb * bin_dur, 2) for cb in cut_bins]
+    # Ensure strictly increasing
+    for i in range(1, len(cut_points_sec)):
+        if cut_points_sec[i] <= cut_points_sec[i - 1]:
+            return None, opening_hook_hint
+    return cut_points_sec, opening_hook_hint
+
+
 def cmd_split_episode(args: argparse.Namespace) -> None:
     sub_path = Path(args.subtitles).expanduser().resolve()
     if not sub_path.exists():
@@ -638,51 +863,31 @@ def cmd_split_episode(args: argparse.Namespace) -> None:
         raw_copy = copy_path.read_text(encoding="utf-8")
         total_copy_chars = len(re.sub(r"\s+", "", raw_copy))
 
-    # Resolve shard count & cut points:
-    # - Explicit --cut-points -> len(cut_points) + 1 shards
-    # - Explicit --midpoint (with --shards 0 or 2) -> 2 shards at midpoint
-    # - Explicit --shards N -> N shards
-    # - Auto (--shards 0, no midpoint/cut-points): >3000 copy chars -> 4 shards, else 2 shards
+    plot_analysis_text = ""
+    plot_arg = getattr(args, "plot_analysis", "") or ""
+    if plot_arg:
+        pp = Path(plot_arg).expanduser().resolve()
+        if pp.exists():
+            plot_analysis_text = pp.read_text(encoding="utf-8")
+
+    # Resolve shard count first so copy_parts can drive semantic alignment when cut points are not explicit
     cut_points_arg = getattr(args, "cut_points", "") or ""
     midpoint_arg = getattr(args, "midpoint", "") or ""
     req_shards = int(getattr(args, "shards", 0) or 0)
+    read_buffer_sec = max(0.0, float(getattr(args, "read_buffer", 15.0) or 0.0))
 
-    cut_points_sec: List[float] = []
+    explicit_cuts: Optional[List[float]] = None
     if cut_points_arg.strip():
-        cut_points_sec = sorted(_parse_time_arg_to_seconds(t) for t in cut_points_arg.split(",") if t.strip())
-        shard_count = len(cut_points_sec) + 1
+        explicit_cuts = sorted(_parse_time_arg_to_seconds(t) for t in cut_points_arg.split(",") if t.strip())
+        shard_count = len(explicit_cuts) + 1
     elif midpoint_arg.strip() and req_shards in (0, 2):
-        cut_points_sec = [_parse_time_arg_to_seconds(midpoint_arg)]
+        explicit_cuts = [_parse_time_arg_to_seconds(midpoint_arg)]
         shard_count = 2
     else:
         if req_shards > 0:
             shard_count = max(2, req_shards)
         else:
             shard_count = 4 if total_copy_chars > 3000 else 2
-        if parsed_blocks and len(parsed_blocks) >= shard_count:
-            for k in range(1, shard_count):
-                b_idx = int(round(len(parsed_blocks) * k / shard_count))
-                b_idx = max(1, min(len(parsed_blocks) - 1, b_idx))
-                cut_points_sec.append(round(parsed_blocks[b_idx][0] / 1000.0, 2))
-        else:
-            max_sec = (parsed_blocks[-1][0] / 1000.0) if parsed_blocks else float(shard_count * 60)
-            cut_points_sec = [round(max_sec * k / shard_count, 2) for k in range(1, shard_count)]
-
-    cut_points_ms = [int(round(sec * 1000)) for sec in cut_points_sec]
-    sub_buckets: List[List[str]] = [[] for _ in range(shard_count)]
-    for start_ms, block_text in parsed_blocks:
-        bucket_idx = 0
-        while bucket_idx < len(cut_points_ms) and start_ms >= cut_points_ms[bucket_idx]:
-            bucket_idx += 1
-        sub_buckets[bucket_idx].append(block_text)
-
-    prefix = ("\n".join(header_lines) + "\n\n") if header_lines else ""
-    sub_paths: List[Path] = []
-    for k in range(shard_count):
-        sp = out_dir / f"subtitles_part{k + 1}.txt"
-        body = "\n\n".join(sub_buckets[k])
-        sp.write_text(prefix + body + ("\n" if body else ""), encoding="utf-8")
-        sub_paths.append(sp)
 
     copy_parts: List[str] = []
     copy_paths: List[Path] = []
@@ -701,6 +906,61 @@ def cmd_split_episode(args: argparse.Namespace) -> None:
             cp.write_text(c_text + ("\n" if c_text else ""), encoding="utf-8")
             copy_paths.append(cp)
 
+    alignment_mode = "explicit"
+    opening_hook_hint = False
+    cut_points_sec: List[float] = []
+    if explicit_cuts is not None:
+        cut_points_sec = explicit_cuts
+    else:
+        aligned_cuts: Optional[List[float]] = None
+        if copy_parts and parsed_blocks:
+            aligned_cuts, opening_hook_hint = _align_copy_shards_to_subtitles(
+                copy_parts,
+                parsed_blocks,
+                plot_analysis_text=plot_analysis_text,
+            )
+        if aligned_cuts is not None:
+            cut_points_sec = aligned_cuts
+            alignment_mode = "semantic_anchor"
+        else:
+            alignment_mode = "uniform"
+            if parsed_blocks and len(parsed_blocks) >= shard_count:
+                for k in range(1, shard_count):
+                    b_idx = int(round(len(parsed_blocks) * k / shard_count))
+                    b_idx = max(1, min(len(parsed_blocks) - 1, b_idx))
+                    cut_points_sec.append(round(parsed_blocks[b_idx][0] / 1000.0, 2))
+            else:
+                max_sec = (parsed_blocks[-1][0] / 1000.0) if parsed_blocks else float(shard_count * 60)
+                cut_points_sec = [round(max_sec * k / shard_count, 2) for k in range(1, shard_count)]
+
+    cut_points_ms = [int(round(sec * 1000)) for sec in cut_points_sec]
+    buf_ms = int(round(read_buffer_sec * 1000))
+    sub_buckets: List[List[str]] = [[] for _ in range(shard_count)]
+    core_block_counts: List[int] = [0] * shard_count
+    for start_ms, block_text in parsed_blocks:
+        # Count strict ownership bucket
+        owner = 0
+        while owner < len(cut_points_ms) and start_ms >= cut_points_ms[owner]:
+            owner += 1
+        core_block_counts[owner] += 1
+        # Include block in any shard whose [write_start - buf, write_end + buf] covers start_ms
+        for k in range(shard_count):
+            w_lo = (cut_points_ms[k - 1] - buf_ms) if k > 0 else 0
+            w_hi = (cut_points_ms[k] + buf_ms) if k < len(cut_points_ms) else 10**12
+            if w_lo <= start_ms < w_hi:
+                sub_buckets[k].append(block_text)
+
+    prefix = ("\n".join(header_lines) + "\n\n") if header_lines else ""
+    sub_paths: List[Path] = []
+    for k in range(shard_count):
+        sp = out_dir / f"subtitles_part{k + 1}.txt"
+        w_start_str = ms_to_timestamp(cut_points_ms[k - 1]) if k > 0 else "00:00:00,000"
+        w_end_str = ms_to_timestamp(cut_points_ms[k]) if k < len(cut_points_ms) else "END"
+        note = f"# Write range: {w_start_str}-{w_end_str} (includes +/-{read_buffer_sec:.0f}s read-only context buffer)\n" if buf_ms > 0 else ""
+        body = "\n\n".join(sub_buckets[k])
+        sp.write_text(prefix + note + ("\n" if note and body else "") + body + ("\n" if body else ""), encoding="utf-8")
+        sub_paths.append(sp)
+
     scene_cut_paths: List[str] = []
     scene_cuts_arg = getattr(args, "scene_cuts", "") or ""
     if scene_cuts_arg:
@@ -709,8 +969,8 @@ def cmd_split_episode(args: argparse.Namespace) -> None:
             _emit({"status": "error", "message": f"Scene cuts file not found: {scene_cuts_arg}"}, exit_code=1)
         all_cuts = _load_scene_cut_entries(sc_path)
         for k in range(shard_count):
-            lo = (cut_points_sec[k - 1] - 2.0) if k > 0 else 0.0
-            hi = (cut_points_sec[k] + 2.0) if k < len(cut_points_sec) else float("inf")
+            lo = (cut_points_sec[k - 1] - max(2.0, read_buffer_sec)) if k > 0 else 0.0
+            hi = (cut_points_sec[k] + max(2.0, read_buffer_sec)) if k < len(cut_points_sec) else float("inf")
             shard_cuts = [line for sec, line in all_cuts if lo <= sec <= hi]
             out_sc = out_dir / f"scene_cuts_part{k + 1}.txt"
             header_sc = f"# Scene cuts part {k + 1}/{shard_count} ({lo:.1f}s - {hi:.1f}s, total={len(shard_cuts)})" if hi != float("inf") else f"# Scene cuts part {k + 1}/{shard_count} ({lo:.1f}s - end, total={len(shard_cuts)})"
@@ -719,12 +979,19 @@ def cmd_split_episode(args: argparse.Namespace) -> None:
 
     shards_meta: List[Dict[str, Any]] = []
     for k in range(shard_count):
+        w_start_s = round(cut_points_sec[k - 1], 2) if k > 0 else 0.0
+        w_end_s = round(cut_points_sec[k], 2) if k < len(cut_points_sec) else None
+        w_start_ts = ms_to_timestamp(cut_points_ms[k - 1]) if k > 0 else "00:00:00,000"
+        w_end_ts = ms_to_timestamp(cut_points_ms[k]) if k < len(cut_points_ms) else "END"
         entry: Dict[str, Any] = {
             "shard_id": k + 1,
-            "start_seconds": round(cut_points_sec[k - 1], 2) if k > 0 else 0.0,
-            "end_seconds": round(cut_points_sec[k], 2) if k < len(cut_points_sec) else None,
+            "start_seconds": w_start_s,
+            "end_seconds": w_end_s,
+            "write_range": f"{w_start_ts}-{w_end_ts}",
+            "read_buffer_seconds": read_buffer_sec,
             "subtitles_path": str(sub_paths[k]),
-            "subtitle_blocks": len(sub_buckets[k]),
+            "subtitle_blocks": core_block_counts[k],
+            "buffered_subtitle_blocks": len(sub_buckets[k]),
         }
         if copy_paths:
             entry["copy_path"] = str(copy_paths[k])
@@ -736,6 +1003,9 @@ def cmd_split_episode(args: argparse.Namespace) -> None:
     payload: Dict[str, Any] = {
         "status": "ok",
         "shard_count": shard_count,
+        "alignment_mode": alignment_mode,
+        "opening_hook_hint": opening_hook_hint,
+        "read_buffer_seconds": read_buffer_sec,
         "cut_points_seconds": [round(s, 2) for s in cut_points_sec],
         "total_subtitle_blocks": len(parsed_blocks),
         "shards": shards_meta,
@@ -746,8 +1016,8 @@ def cmd_split_episode(args: argparse.Namespace) -> None:
                 "midpoint_seconds": round(cut_points_sec[0], 2),
                 "subtitles_part1": str(sub_paths[0]),
                 "subtitles_part2": str(sub_paths[1]),
-                "part1_subtitle_blocks": len(sub_buckets[0]),
-                "part2_subtitle_blocks": len(sub_buckets[1]),
+                "part1_subtitle_blocks": core_block_counts[0],
+                "part2_subtitle_blocks": core_block_counts[1],
             }
         )
         if copy_paths:
@@ -1020,13 +1290,16 @@ def _build_window_context(
     scene_cuts: Optional[List[tuple[float, str]]] = None,
     exclude_ranges: Optional[List[tuple[Optional[int], int, int]]] = None,
     video_id: int = 1,
+    voice_rate: float = DEFAULT_VALIDATION_VOICE_RATE,
 ) -> Dict[str, Any]:
     win_start_ms = max(0, int(round(start_sec * 1000)))
     win_end_ms = max(win_start_ms + 100, int(round(end_sec * 1000)))
     target_set = set(int(c) for c in target_clip_ids)
+    cps = effective_narration_cps(voice_rate)
 
     targets: List[Dict[str, Any]] = []
-    locked_neighbors: List[Dict[str, Any]] = []
+    target_intervals: List[Tuple[int, int]] = []
+    raw_neighbors: List[Tuple[int, int, int, str, Dict[str, Any]]] = []
     blocked_intervals: List[tuple[int, int]] = []
 
     for item in script_items:
@@ -1042,6 +1315,7 @@ def _build_window_context(
             ost = int(item.get("OST", 0))
             nar = str(item.get("narration") or "").strip()
             chars = len(re.sub(r"\s+", "", nar)) if ost == 0 else 0
+            target_intervals.append((s_ms, e_ms))
             targets.append(
                 {
                     "_id": cid,
@@ -1051,21 +1325,65 @@ def _build_window_context(
                     "narration": nar,
                     "picture": str(item.get("picture") or "").strip(),
                     "chars": chars,
-                    "min_duration_sec": _min_validator_duration_sec(chars) if ost == 0 else 0.5,
-                    "recommended_duration_sec": round(max(1.5, chars / 5.5), 2) if ost == 0 else round((e_ms - s_ms) / 1000.0, 2),
+                    "min_duration_sec": _min_validator_duration_sec(chars, voice_rate) if ost == 0 else 0.5,
+                    "recommended_duration_sec": round(max(1.5, chars / cps), 2) if ost == 0 else round((e_ms - s_ms) / 1000.0, 2),
                 }
             )
         elif s_ms < win_end_ms and e_ms > win_start_ms:
-            locked_neighbors.append(
-                {
-                    "_id": cid,
-                    "OST": int(item.get("OST", 0)),
-                    "timestamp": canon,
-                    "start_sec": round(s_ms / 1000.0, 3),
-                    "end_sec": round(e_ms / 1000.0, 3),
-                }
-            )
+            raw_neighbors.append((cid, s_ms, e_ms, canon, item))
             blocked_intervals.append((max(win_start_ms, s_ms), min(win_end_ms, e_ms)))
+
+    locked_neighbors: List[Dict[str, Any]] = []
+    adjustable_neighbors: List[Dict[str, Any]] = []
+    for cid, s_ms, e_ms, canon, item in raw_neighbors:
+        ost = int(item.get("OST", 0))
+        dur_sec = round((e_ms - s_ms) / 1000.0, 2)
+        min_dist_sec = 999.0
+        for ts_ms, te_ms in target_intervals:
+            if e_ms <= ts_ms:
+                d = (ts_ms - e_ms) / 1000.0
+            elif s_ms >= te_ms:
+                d = (s_ms - te_ms) / 1000.0
+            else:
+                d = 0.0
+            if d < min_dist_sec:
+                min_dist_sec = d
+
+        if ost == 0:
+            nar = str(item.get("narration") or "").strip()
+            chars = len(re.sub(r"\s+", "", nar))
+            est_tts = round(chars / max(0.1, cps), 2)
+            min_dur = _min_validator_duration_sec(chars, voice_rate)
+            slack_sec = round(max(0.0, dur_sec - est_tts), 2)
+            has_surplus = (slack_sec >= 0.8) or (dur_sec > est_tts * 1.2)
+            is_immediate = min_dist_sec <= 1.5
+            if has_surplus or is_immediate:
+                reason = "surplus_window_slack" if has_surplus else "adjacent_to_mismatched_target"
+                adjustable_neighbors.append(
+                    {
+                        "_id": cid,
+                        "OST": 0,
+                        "timestamp": canon,
+                        "start_sec": round(s_ms / 1000.0, 3),
+                        "end_sec": round(e_ms / 1000.0, 3),
+                        "duration_sec": dur_sec,
+                        "narration": nar,
+                        "min_duration_sec": min_dur,
+                        "est_tts_sec": est_tts,
+                        "slack_sec": slack_sec,
+                        "reason": reason,
+                    }
+                )
+
+        locked_neighbors.append(
+            {
+                "_id": cid,
+                "OST": ost,
+                "timestamp": canon,
+                "start_sec": round(s_ms / 1000.0, 3),
+                "end_sec": round(e_ms / 1000.0, 3),
+            }
+        )
 
     for ex_vid, ex_s, ex_e in (exclude_ranges or []):
         if (ex_vid is None or ex_vid == video_id) and ex_s < win_end_ms and ex_e > win_start_ms:
@@ -1104,6 +1422,7 @@ def _build_window_context(
         )
 
     locked_neighbors.sort(key=lambda x: x["start_sec"])
+    adjustable_neighbors.sort(key=lambda x: x["start_sec"])
     win_cuts = [line for sec, line in (scene_cuts or []) if start_sec <= sec <= end_sec]
     return {
         "name": win_name,
@@ -1112,6 +1431,7 @@ def _build_window_context(
         "end_sec": round(end_sec, 2),
         "target_clips": targets,
         "locked_neighbors": locked_neighbors,
+        "adjustable_neighbors": adjustable_neighbors,
         "free_gaps": free_gaps,
         "scene_cuts": win_cuts,
     }
@@ -1259,6 +1579,8 @@ def cmd_plan_recheck(args: argparse.Namespace) -> None:
     windows_spec: List[Dict[str, Any]] = []
     window_contexts: Dict[str, Dict[str, Any]] = {}
 
+    eff_voice_rate = _resolve_validation_voice_rate(float(getattr(args, "voice_rate", 0.0) or 0.0))
+
     for idx, cluster in enumerate(clusters, start=1):
         c_ids = [r[2] for r in cluster]
         win_start = max(0.0, round(cluster[0][0] - pad_sec, 2))
@@ -1277,6 +1599,15 @@ def cmd_plan_recheck(args: argparse.Namespace) -> None:
             interval = 0.75
         else:
             interval = 1.5
+
+        # Dynamically tighten pad to <=8s on 0.5s high-density windows to avoid 6-sheet single-clip explosions
+        if interval <= 0.5 and pad_sec > 8.0:
+            tight_pad = 8.0
+            win_start = max(0.0, round(cluster[0][0] - tight_pad, 2))
+            win_end = round(cluster[-1][1] + tight_pad, 2)
+            if vid_duration > 0:
+                win_end = min(vid_duration, win_end)
+            win_span = max(1.0, win_end - win_start)
 
         win_name = f"win_{idx:02d}_ids_{c_ids[0]}" if len(c_ids) == 1 else f"win_{idx:02d}_ids_{c_ids[0]}_{c_ids[-1]}"
         est_frames = int(win_span / interval) + 1
@@ -1299,6 +1630,7 @@ def cmd_plan_recheck(args: argparse.Namespace) -> None:
             script_items=script_items,
             scene_cuts=scene_cuts,
             exclude_ranges=ex_ranges,
+            voice_rate=eff_voice_rate,
         )
         ctx["interval"] = interval
         window_contexts[win_name] = ctx
@@ -1335,22 +1667,39 @@ def cmd_plan_recheck(args: argparse.Namespace) -> None:
         ctx_path.write_text(json.dumps(ctx, ensure_ascii=False, indent=2), encoding="utf-8")
         wspec["window_context"] = str(ctx_path)
 
-    # Shard windows into balanced worker bundles (<= max_sheets_per_shard each)
+    # Shard windows into balanced worker bundles using First-Fit Decreasing (FFD) bin-packing
     max_sheets = max(1, int(args.max_sheets_per_shard))
-    shard_groups: List[List[Dict[str, Any]]] = []
-    cur_group: List[Dict[str, Any]] = []
-    cur_sheets = 0
-    for wspec in windows_spec:
+    max_workers_cap = max(0, int(getattr(args, "max_workers", 6) or 0))
+    bins: List[Tuple[int, List[Dict[str, Any]]]] = []
+    indexed_windows = sorted(
+        windows_spec,
+        key=lambda w: (-int(w.get("sheet_count", w.get("estimated_sheets", 1))), float(w.get("start", 0.0))),
+    )
+    for wspec in indexed_windows:
         w_sheets = int(wspec.get("sheet_count", wspec.get("estimated_sheets", 1)))
-        if cur_group and (cur_sheets + w_sheets > max_sheets):
-            shard_groups.append(cur_group)
-            cur_group = [wspec]
-            cur_sheets = w_sheets
-        else:
-            cur_group.append(wspec)
-            cur_sheets += w_sheets
-    if cur_group:
-        shard_groups.append(cur_group)
+        placed = False
+        for b_idx, (b_sheets, b_list) in enumerate(bins):
+            if b_sheets + w_sheets <= max_sheets:
+                b_list.append(wspec)
+                bins[b_idx] = (b_sheets + w_sheets, b_list)
+                placed = True
+                break
+        if not placed:
+            bins.append((w_sheets, [wspec]))
+
+    # Enforce --max-workers cap by merging the two smallest bins iteratively
+    while max_workers_cap > 0 and len(bins) > max_workers_cap:
+        bins.sort(key=lambda b: b[0])
+        s0, l0 = bins.pop(0)
+        s1, l1 = bins.pop(0)
+        bins.append((s0 + s1, l0 + l1))
+
+    # Restore chronological order within each bin and across bins
+    shard_groups: List[List[Dict[str, Any]]] = []
+    for _bs, blist in bins:
+        blist.sort(key=lambda w: float(w.get("start", 0.0)))
+        shard_groups.append(blist)
+    shard_groups.sort(key=lambda g: float(g[0].get("start", 0.0)) if g else 0.0)
 
     shards_out: List[Dict[str, Any]] = []
     for s_idx, grp in enumerate(shard_groups, start=1):
@@ -1903,14 +2252,48 @@ def cmd_stage1_prep(args: argparse.Namespace) -> None:
     # Optional: prepare raw subtitles in the same CLI call to save a BypassSandbox round-trip
     subtitles_path = args.subtitles or ""
     raw_subs = getattr(args, "raw_subtitles", None) or []
+    explicit_offset = float(getattr(args, "offset_seconds", 0.0) or 0.0)
     if raw_subs and not subtitles_path:
         t0 = time.monotonic()
         sub_paths = [str(Path(s).expanduser().resolve()) for s in raw_subs]
-        combined = combine_subtitles(sub_paths, [video_path], strip_tags=True)
+        combined = combine_subtitles(
+            sub_paths,
+            [video_path],
+            strip_tags=True,
+            offset_seconds=explicit_offset,
+        )
         comb_path = out_dir / "combined_subtitles.txt"
         comb_path.write_text(combined, encoding="utf-8")
         subtitles_path = str(comb_path)
         timings["prepare_subtitles"] = round(time.monotonic() - t0, 2)
+    elif subtitles_path and abs(explicit_offset) > 1e-6:
+        t0 = time.monotonic()
+        sp = Path(subtitles_path).expanduser().resolve()
+        if sp.exists():
+            shifted = shift_srt_timestamps(sp.read_text(encoding="utf-8"), explicit_offset)
+            sp.write_text(shifted, encoding="utf-8")
+        timings["shift_subtitles"] = round(time.monotonic() - t0, 2)
+
+    srt_offset_estimate: Optional[Dict[str, Any]] = None
+    auto_aligned_offset = 0.0
+    if subtitles_path and Path(subtitles_path).expanduser().exists():
+        t0 = time.monotonic()
+        try:
+            srt_offset_estimate = detect_srt_audio_offset(video_path, subtitles_path)
+            if (
+                bool(getattr(args, "auto_align_srt", False))
+                and abs(explicit_offset) <= 1e-6
+                and srt_offset_estimate.get("needs_calibration")
+            ):
+                rec_off = float(srt_offset_estimate.get("recommended_offset_seconds") or 0.0)
+                if abs(rec_off) >= 0.8:
+                    sp = Path(subtitles_path).expanduser().resolve()
+                    sp.write_text(shift_srt_timestamps(sp.read_text(encoding="utf-8"), rec_off), encoding="utf-8")
+                    auto_aligned_offset = rec_off
+                    srt_offset_estimate["auto_applied"] = True
+        except Exception as exc:
+            srt_offset_estimate = {"status": "error", "message": str(exc), "needs_calibration": False}
+        timings["detect_srt_offset"] = round(time.monotonic() - t0, 2)
 
     worker_tools_path = _emit_worker_tools(out_dir)
 
@@ -2024,6 +2407,10 @@ def cmd_stage1_prep(args: argparse.Namespace) -> None:
     }
     if subtitles_path:
         payload["subtitles_path"] = subtitles_path
+    if srt_offset_estimate is not None:
+        payload["srt_offset_estimate"] = srt_offset_estimate
+    if abs(explicit_offset) > 1e-6 or abs(auto_aligned_offset) > 1e-6:
+        payload["applied_srt_offset_seconds"] = round(explicit_offset or auto_aligned_offset, 3)
     if overview_res is not None:
         payload["overview"] = overview_res
     if annotate_res is not None:
@@ -2497,7 +2884,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_prep.add_argument("--subtitles", nargs="+", required=True)
     p_prep.add_argument("--output", required=True)
     p_prep.add_argument("--keep-tags", action="store_true", help="Keep raw HTML/ASS tags instead of stripping them")
+    p_prep.add_argument("--offset-seconds", type=float, default=0.0, help="Shift all SRT timestamps by offset seconds (e.g. -5.3)")
     p_prep.set_defaults(func=cmd_prepare_subtitles)
+
+    p_srt_off = sub.add_parser("detect-srt-offset", help="Estimate systematic SRT-vs-audio time offset via FFmpeg silencedetect cross-correlation")
+    p_srt_off.add_argument("--video", required=True)
+    p_srt_off.add_argument("--subtitles", required=True)
+    p_srt_off.add_argument("--scan-seconds", type=float, default=600.0, help="Max leading seconds to scan (default 600.0)")
+    p_srt_off.add_argument("--max-offset", type=float, default=12.0, help="Max +/- offset search window in seconds (default 12.0)")
+    p_srt_off.set_defaults(func=cmd_detect_srt_offset)
 
     p_asr = sub.add_parser("transcribe", help="Transcribe videos to SRT using MiMo ASR, local FunASR, or FireRedASR")
     p_asr.add_argument("--videos", nargs="+", required=True)
@@ -2542,6 +2937,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_split.add_argument("--copy-split-line", type=int, default=0, help="Optional 1-based line number where copy_part2 starts (2-shard)")
     p_split.add_argument("--copy-split-lines", default="", help="Optional comma-separated 1-based line numbers for N-shard copy splits")
     p_split.add_argument("--scene-cuts", default="", help="Optional scene_cuts.txt/.json path to slice per shard")
+    p_split.add_argument("--plot-analysis", default="", help="Optional plot_analysis.md path to boost semantic anchor-aligned cut points")
+    p_split.add_argument("--read-buffer", type=float, default=15.0, help="Read-only subtitle context buffer in seconds on each side of shard write_range (default 15.0)")
     p_split.set_defaults(func=cmd_split_episode)
 
     p_merge = sub.add_parser("merge-scripts", help="Merge sharded script JSONs, renumber _id/OST=1, validate, and optionally extract+slice verify sheets")
@@ -2594,7 +2991,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan_rc.add_argument("--exclude-ranges", default="")
     p_plan_rc.add_argument("--pad", type=float, default=15.0, help="Seconds of padding before/after each mismatched cluster (default 15.0)")
     p_plan_rc.add_argument("--merge-gap", type=float, default=20.0, help="Cluster mismatched clips within this gap in seconds (default 20.0)")
-    p_plan_rc.add_argument("--max-sheets-per-shard", type=int, default=6)
+    p_plan_rc.add_argument("--max-sheets-per-shard", type=int, default=8)
+    p_plan_rc.add_argument("--max-workers", type=int, default=6, help="Max vf-fix worker shards via FFD bin-packing (0 = unlimited, default 6)")
+    p_plan_rc.add_argument("--voice-rate", type=float, default=0.0, help="TTS voice rate for adjustable_neighbors slack calculation")
     p_plan_rc.add_argument("--extract", action="store_true", help="Immediately extract contact sheets for all planned windows")
     p_plan_rc.add_argument("--cols", type=int, default=2)
     p_plan_rc.add_argument("--rows", type=int, default=6)
@@ -2653,6 +3052,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_s1.add_argument("--output-dir", required=True)
     p_s1.add_argument("--subtitles", default="")
     p_s1.add_argument("--raw-subtitles", nargs="*", default=[], help="Optional raw .srt/.ass/.ssa files to combine into <output-dir>/combined_subtitles.txt in the same CLI call")
+    p_s1.add_argument("--offset-seconds", type=float, default=0.0, help="Explicit SRT timestamp shift in seconds (e.g. -5.3)")
+    p_s1.add_argument("--auto-align-srt", action="store_true", help="Automatically shift combined_subtitles.txt if detect-srt-offset detects high-confidence lag/lead >= 0.8s")
     p_s1.add_argument("--scene-threshold", type=float, default=0.35)
     p_s1.add_argument("--scene-min-gap", type=float, default=0.5)
     p_s1.add_argument("--boundary-step", type=float, default=4.0)
