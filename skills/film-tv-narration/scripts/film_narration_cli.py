@@ -9,10 +9,13 @@ import argparse
 import json
 import os
 import re
+import shutil
 import sys
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -32,10 +35,13 @@ from media_engine import (  # noqa: E402
     render_narration_video,
 )
 from subtitle_engine import (  # noqa: E402
+    DEFAULT_VALIDATION_VOICE_RATE,
     NARRATION_CHARS_PER_SECOND,
     NARRATION_DURATION_TOLERANCE_SECONDS,
+    PACING_FREEZE_RATIO_LIMIT,
     build_subtitle_index,
     combine_subtitles,
+    effective_narration_cps,
     ms_to_timestamp,
     parse_exclude_ranges,
     parse_script_timestamp_range,
@@ -241,6 +247,19 @@ def _probe_existing_video_durations_ms(video_paths: List[str]) -> Dict[int, int]
     return durations_ms
 
 
+def _resolve_validation_voice_rate(explicit_rate: float = 0.0) -> float:
+    if explicit_rate and float(explicit_rate) > 0:
+        return float(explicit_rate)
+    try:
+        prof = load_voice_profile(DEFAULT_PROFILE_PATH)
+        rate = float((prof.get("active") or {}).get("voice_rate") or DEFAULT_VALIDATION_VOICE_RATE)
+        if 0.5 <= rate <= 2.5:
+            return rate
+    except Exception:
+        pass
+    return DEFAULT_VALIDATION_VOICE_RATE
+
+
 def _validate_and_save_script(
     items: List[Dict[str, Any]],
     *,
@@ -250,18 +269,21 @@ def _validate_and_save_script(
     narration_copy_path: str = "",
     strict_copy: bool = False,
     exclude_ranges_raw: str = "",
+    voice_rate: float = 0.0,
 ) -> Dict[str, Any]:
     subtitle_text = Path(subtitles_path).expanduser().resolve().read_text(encoding="utf-8")
     video_paths = [str(Path(v).expanduser().resolve()) for v in (videos or [])]
     subtitle_index = build_subtitle_index(subtitle_text, video_paths)
     exclude_ranges = parse_exclude_ranges(exclude_ranges_raw) if exclude_ranges_raw else []
     video_durations_ms = _probe_existing_video_durations_ms(video_paths)
+    eff_rate = _resolve_validation_voice_rate(voice_rate)
     result = validate_narration_script_items(
         items,
         subtitle_index,
         video_paths,
         exclude_ranges=exclude_ranges,
         video_durations_ms=video_durations_ms or None,
+        voice_rate=eff_rate,
     )
 
     total_ms = 0
@@ -376,6 +398,7 @@ def cmd_validate_script(args: argparse.Namespace) -> None:
         narration_copy_path=getattr(args, "narration_copy", "") or "",
         strict_copy=bool(getattr(args, "strict_copy", False)),
         exclude_ranges_raw=getattr(args, "exclude_ranges", "") or "",
+        voice_rate=float(getattr(args, "voice_rate", 0.0) or 0.0),
     )
     payload.pop("_normalized_items", None)
     _emit({"status": "ok", **payload})
@@ -763,6 +786,7 @@ def cmd_merge_scripts(args: argparse.Namespace) -> None:
         "inputs": input_counts,
     }
 
+    verified_items = renumbered
     if args.subtitles:
         val = _validate_and_save_script(
             renumbered,
@@ -772,46 +796,162 @@ def cmd_merge_scripts(args: argparse.Namespace) -> None:
             narration_copy_path=args.narration_copy or "",
             strict_copy=bool(args.strict_copy),
             exclude_ranges_raw=getattr(args, "exclude_ranges", "") or "",
+            voice_rate=float(getattr(args, "voice_rate", 0.0) or 0.0),
         )
-        val.pop("_normalized_items", None)
+        normalized = val.pop("_normalized_items", renumbered)
         payload["validation"] = val
+        if val.get("valid"):
+            verified_items = normalized
+
+    verify_out = getattr(args, "verify_output_dir", "") or ""
+    if verify_out and (args.videos or []) and ((not args.subtitles) or payload.get("validation", {}).get("valid", False)):
+        vf_res = extract_script_verification_sheets(
+            script_items=verified_items,
+            video_paths=args.videos,
+            output_dir=verify_out,
+            frames_per_clip=2,
+            cols=2,
+            rows=6,
+            image_format="jpg",
+            jpeg_quality=4,
+        )
+        vf_dir = Path(verify_out).expanduser().resolve()
+        script_for_manifest = str(Path(args.validated_output).expanduser().resolve()) if args.validated_output else str(out_path)
+        vf_manifest_path = vf_dir / "verify_manifest.json"
+        vf_manifest_path.write_text(
+            json.dumps({"script": script_for_manifest, **vf_res}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        payload["verify_frames"] = {
+            "output_dir": str(vf_dir),
+            "manifest_path": str(vf_manifest_path),
+            "clip_count": vf_res.get("clip_count", 0),
+            "sheet_count": vf_res.get("sheet_count", 0),
+            "sheet_paths": [s["sheet_path"] for s in vf_res.get("sheets", [])],
+        }
+        slice_out = getattr(args, "slice_output_dir", "") or ""
+        if slice_out:
+            payload["slice_verify"] = _slice_verify_sheets(
+                script_items=verified_items,
+                script_path_str=script_for_manifest,
+                sheets_dir=vf_dir,
+                out_dir=Path(slice_out).expanduser().resolve(),
+                max_sheets_per_shard=int(getattr(args, "max_sheets_per_shard", 6) or 6),
+                clips_per_sheet=6,
+            )
 
     _emit(payload)
 
 
-def cmd_slice_verify(args: argparse.Namespace) -> None:
-    script_path = Path(args.script).expanduser().resolve()
-    if not script_path.exists():
-        _emit({"status": "error", "message": f"Script file not found: {args.script}"}, exit_code=1)
-    sheets_dir = Path(args.sheets_dir).expanduser().resolve()
-    if not sheets_dir.exists():
-        _emit({"status": "error", "message": f"Sheets directory not found: {args.sheets_dir}"}, exit_code=1)
+def _slice_verify_sheets(
+    *,
+    script_items: List[Dict[str, Any]],
+    script_path_str: str,
+    sheets_dir: Path,
+    out_dir: Path,
+    max_sheets_per_shard: int = 6,
+    clips_per_sheet: int = 6,
+) -> Dict[str, Any]:
+    """Partition verify-frames sheets into balanced worker shards using verify_manifest.json as source of truth."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    max_sheets = max(1, int(max_sheets_per_shard))
+    clips_per_sheet = max(1, int(clips_per_sheet))
+    by_id = {int(c.get("_id", i)): c for i, c in enumerate(script_items, start=1)}
 
-    items = _extract_script_items(json.loads(script_path.read_text(encoding="utf-8")))
+    manifest_path = sheets_dir / "verify_manifest.json"
+    sheet_entries: List[Tuple[str, List[int]]] = []
+    if manifest_path.exists():
+        try:
+            mdata = json.loads(manifest_path.read_text(encoding="utf-8"))
+            for sh in mdata.get("sheets") or []:
+                sp = str(sh.get("sheet_path") or "").strip()
+                if not sp:
+                    continue
+                seen: set[int] = set()
+                cids: List[int] = []
+                for c in sh.get("clips") or []:
+                    cid = int(c.get("_id", 0))
+                    if cid and cid not in seen:
+                        seen.add(cid)
+                        cids.append(cid)
+                sheet_entries.append((sp, cids))
+        except Exception:
+            sheet_entries = []
+
+    shards: List[Dict[str, Any]] = []
+    if sheet_entries:
+        total_sheets = len(sheet_entries)
+        shard_count = (total_sheets + max_sheets - 1) // max_sheets
+        base_size = total_sheets // shard_count
+        extra = total_sheets % shard_count
+        cursor = 0
+        covered_ids: set[int] = set()
+        for shard_idx in range(1, shard_count + 1):
+            count = base_size + (1 if shard_idx <= extra else 0)
+            chunk = sheet_entries[cursor : cursor + count]
+            sheet_paths_str = [sp for sp, _ in chunk]
+            shard_cids: List[int] = []
+            seen_in_shard: set[int] = set()
+            for _, cids in chunk:
+                for cid in cids:
+                    if cid not in seen_in_shard and cid in by_id:
+                        seen_in_shard.add(cid)
+                        shard_cids.append(cid)
+                        covered_ids.add(cid)
+            shard_clips = [by_id[cid] for cid in shard_cids]
+            slice_path = out_dir / f"vf_slice_{shard_idx}.json"
+            slice_payload = {
+                "shard_id": shard_idx,
+                "sheet_paths": sheet_paths_str,
+                "clip_ids": shard_cids,
+                "clips": shard_clips,
+            }
+            slice_path.write_text(json.dumps(slice_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            shards.append(
+                {
+                    "shard_id": shard_idx,
+                    "slice_json": str(slice_path),
+                    "clip_count": len(shard_clips),
+                    "clip_ids": shard_cids,
+                    "sheet_count": len(sheet_paths_str),
+                    "sheets": sheet_paths_str,
+                }
+            )
+            cursor += count
+
+        expected_ids = set(by_id.keys())
+        missing_ids = sorted(expected_ids - covered_ids)
+        if missing_ids:
+            raise ValueError(
+                f"verify_manifest.json missed {len(missing_ids)} script clips (IDs: {missing_ids[:10]}); re-run verify-frames"
+            )
+        return {
+            "script": script_path_str,
+            "total_clips": len(script_items),
+            "total_sheets": total_sheets,
+            "shard_count": len(shards),
+            "manifest_driven": True,
+            "shards": shards,
+        }
+
+    # Legacy fallback when verify_manifest.json is absent
     sheet_files = sorted(
         list(sheets_dir.glob("verify_sheet_*.jpg")) + list(sheets_dir.glob("verify_sheet_*.png"))
     )
     if not sheet_files:
-        _emit({"status": "error", "message": f"No verify_sheet_* images found in {sheets_dir}"}, exit_code=1)
+        raise FileNotFoundError(f"No verify_sheet_* images found in {sheets_dir}")
 
-    out_dir = Path(args.output_dir).expanduser().resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    max_sheets = max(1, int(args.max_sheets_per_shard))
-    clips_per_sheet = max(1, int(args.clips_per_sheet))
-
-    shards: List[Dict[str, Any]] = []
     total_sheets = len(sheet_files)
     shard_count = (total_sheets + max_sheets - 1) // max_sheets
     base_size = total_sheets // shard_count
     extra = total_sheets % shard_count
-
     cursor = 0
     for shard_idx in range(1, shard_count + 1):
         count = base_size + (1 if shard_idx <= extra else 0)
         shard_sheets = sheet_files[cursor : cursor + count]
         clip_start = cursor * clips_per_sheet
-        clip_end = min(len(items), (cursor + count) * clips_per_sheet)
-        shard_clips = items[clip_start:clip_end]
+        clip_end = len(script_items) if shard_idx == shard_count else min(len(script_items), (cursor + count) * clips_per_sheet)
+        shard_clips = script_items[clip_start:clip_end]
         slice_path = out_dir / f"vf_slice_{shard_idx}.json"
         sheet_paths_str = [str(s) for s in shard_sheets]
         slice_payload = {
@@ -833,23 +973,41 @@ def cmd_slice_verify(args: argparse.Namespace) -> None:
         )
         cursor += count
 
-    _emit(
-        {
-            "status": "ok",
-            "script": str(script_path),
-            "total_clips": len(items),
-            "total_sheets": total_sheets,
-            "shard_count": len(shards),
-            "shards": shards,
-        }
+    return {
+        "script": script_path_str,
+        "total_clips": len(script_items),
+        "total_sheets": total_sheets,
+        "shard_count": len(shards),
+        "manifest_driven": False,
+        "shards": shards,
+    }
+
+
+def cmd_slice_verify(args: argparse.Namespace) -> None:
+    script_path = Path(args.script).expanduser().resolve()
+    if not script_path.exists():
+        _emit({"status": "error", "message": f"Script file not found: {args.script}"}, exit_code=1)
+    sheets_dir = Path(args.sheets_dir).expanduser().resolve()
+    if not sheets_dir.exists():
+        _emit({"status": "error", "message": f"Sheets directory not found: {args.sheets_dir}"}, exit_code=1)
+
+    items = _extract_script_items(json.loads(script_path.read_text(encoding="utf-8")))
+    result = _slice_verify_sheets(
+        script_items=items,
+        script_path_str=str(script_path),
+        sheets_dir=sheets_dir,
+        out_dir=Path(args.output_dir).expanduser().resolve(),
+        max_sheets_per_shard=int(args.max_sheets_per_shard),
+        clips_per_sheet=int(args.clips_per_sheet),
     )
+    _emit({"status": "ok", **result})
 
 
-def _min_validator_duration_sec(chars: int) -> float:
-    if chars <= 10:
-        return 0.5
-    raw_min = (chars - 10) / float(NARRATION_CHARS_PER_SECOND) - float(NARRATION_DURATION_TOLERANCE_SECONDS)
-    return round(max(0.5, raw_min + 0.05), 2)
+def _min_validator_duration_sec(chars: int, voice_rate: float = DEFAULT_VALIDATION_VOICE_RATE) -> float:
+    if chars <= 6:
+        return 0.8
+    cps = effective_narration_cps(voice_rate)
+    return round(max(0.8, chars / (cps * (PACING_FREEZE_RATIO_LIMIT - 0.05)) + 0.05), 2)
 
 
 def _build_window_context(
@@ -1282,18 +1440,28 @@ def cmd_apply_patches(args: argparse.Namespace) -> None:
 
     patched_items: List[Dict[str, Any]] = []
     modified_indices: List[int] = []
+    old_to_new: Dict[str, List[int]] = {}
+    modified_old_ids: List[int] = []
+    deleted_old_ids: List[int] = []
     applied_count = 0
 
     for orig in items:
         cid = int(orig.get("_id", 0))
         if cid not in patch_map:
+            new_id = len(patched_items) + 1
+            old_to_new[str(cid)] = [new_id]
             patched_items.append(dict(orig))
             continue
         applied_count += 1
         patch = patch_map[cid]
         if patch.get("delete"):
+            old_to_new[str(cid)] = []
+            deleted_old_ids.append(cid)
+            modified_old_ids.append(cid)
             continue
+        modified_old_ids.append(cid)
         if isinstance(patch.get("replace_with"), list) and patch["replace_with"]:
+            new_ids_for_split: List[int] = []
             for sub_clip in patch["replace_with"]:
                 merged_sub = {
                     "video_id": orig.get("video_id", 1),
@@ -1302,13 +1470,16 @@ def cmd_apply_patches(args: argparse.Namespace) -> None:
                     **sub_clip,
                 }
                 modified_indices.append(len(patched_items))
+                new_ids_for_split.append(len(patched_items) + 1)
                 patched_items.append(merged_sub)
+            old_to_new[str(cid)] = new_ids_for_split
         else:
             updated = dict(orig)
             for key in ("timestamp", "picture", "narration", "OST", "video_id", "video_name"):
                 if key in patch and patch[key] is not None:
                     updated[key] = patch[key]
             modified_indices.append(len(patched_items))
+            old_to_new[str(cid)] = [len(patched_items) + 1]
             patched_items.append(updated)
 
     renumbered = _renumber_script_items(patched_items)
@@ -1318,12 +1489,26 @@ def cmd_apply_patches(args: argparse.Namespace) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(renumbered, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    remap_dir = Path(args.verify_output_dir).expanduser().resolve() if args.verify_output_dir else out_path.parent
+    remap_dir.mkdir(parents=True, exist_ok=True)
+    id_remap_path = remap_dir / "id_remap.json"
+    id_remap_payload = {
+        "old_item_count": len(items),
+        "new_item_count": len(renumbered),
+        "old_to_new": old_to_new,
+        "modified_old_ids": modified_old_ids,
+        "deleted_old_ids": deleted_old_ids,
+        "modified_new_ids": modified_new_ids,
+    }
+    id_remap_path.write_text(json.dumps(id_remap_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
     payload: Dict[str, Any] = {
         "status": "ok",
         "output": str(out_path),
         "applied_patch_count": applied_count,
         "item_count": len(renumbered),
         "modified_clip_ids": modified_new_ids,
+        "id_remap_path": str(id_remap_path),
     }
 
     verify_source_items = renumbered
@@ -1336,6 +1521,7 @@ def cmd_apply_patches(args: argparse.Namespace) -> None:
             narration_copy_path=args.narration_copy or "",
             strict_copy=bool(args.strict_copy),
             exclude_ranges_raw=getattr(args, "exclude_ranges", "") or "",
+            voice_rate=float(getattr(args, "voice_rate", 0.0) or 0.0),
         )
         normalized = val.pop("_normalized_items", renumbered)
         payload["validation"] = val
@@ -1421,18 +1607,51 @@ def _parse_vf_markdown_rows(text: str) -> tuple[Dict[int, Dict[str, str]], Optio
 
 
 def cmd_assemble_vf_report(args: argparse.Namespace) -> None:
-    """Deterministically merge vf_part_*.md + vf_recheck_*.md into a clean visual_verification.md without shell backtick hazards."""
-    merged_rows: Dict[int, Dict[str, str]] = {}
+    """Deterministically merge vf_part_*.md + vf_recheck_*.md into visual_verification.md with optional --id-map remapping."""
+    base_rows: Dict[int, Dict[str, str]] = {}
     hardcoded_obs: Optional[str] = None
 
-    for p_str in args.parts:
+    prev_report = getattr(args, "prev_report", "") or ""
+    if prev_report:
+        pr = Path(prev_report).expanduser().resolve()
+        if not pr.exists():
+            _emit({"status": "error", "message": f"Previous report not found: {prev_report}"}, exit_code=1)
+        prev_rows, hc = _parse_vf_markdown_rows(pr.read_text(encoding="utf-8"))
+        base_rows.update(prev_rows)
+        if hc and not hardcoded_obs:
+            hardcoded_obs = hc
+
+    for p_str in (args.parts or []):
         p = Path(p_str).expanduser().resolve()
         if not p.exists():
             _emit({"status": "error", "message": f"Part report not found: {p_str}"}, exit_code=1)
         part_rows, hc = _parse_vf_markdown_rows(p.read_text(encoding="utf-8"))
-        merged_rows.update(part_rows)
+        base_rows.update(part_rows)
         if hc and not hardcoded_obs:
             hardcoded_obs = hc
+
+    id_map_arg = getattr(args, "id_map", "") or ""
+    id_map_used = False
+    merged_rows: Dict[int, Dict[str, str]] = {}
+    if id_map_arg:
+        mp = Path(id_map_arg).expanduser().resolve()
+        if not mp.exists():
+            _emit({"status": "error", "message": f"ID remap file not found: {id_map_arg}"}, exit_code=1)
+        id_map_data = json.loads(mp.read_text(encoding="utf-8"))
+        old_to_new = id_map_data.get("old_to_new") or {}
+        mod_old = {int(x) for x in (id_map_data.get("modified_old_ids") or [])}
+        for old_id_int, row in base_rows.items():
+            if old_id_int in mod_old:
+                continue  # Modified/split/deleted clips must come from --recheck
+            mapped = old_to_new.get(str(old_id_int))
+            if isinstance(mapped, list) and len(mapped) == 1:
+                new_cid = int(mapped[0])
+                remapped_row = dict(row)
+                remapped_row["_id"] = str(new_cid)
+                merged_rows[new_cid] = remapped_row
+        id_map_used = True
+    else:
+        merged_rows = dict(base_rows)
 
     for r_str in (args.recheck or []):
         rp = Path(r_str).expanduser().resolve()
@@ -1443,12 +1662,18 @@ def cmd_assemble_vf_report(args: argparse.Namespace) -> None:
         if hc and not hardcoded_obs:
             hardcoded_obs = hc
 
+    count_shift_warning = ""
     script_items: List[Dict[str, Any]] = []
     if args.script:
         sp = Path(args.script).expanduser().resolve()
         if not sp.exists():
             _emit({"status": "error", "message": f"Script file not found: {args.script}"}, exit_code=1)
         script_items = _extract_script_items(json.loads(sp.read_text(encoding="utf-8")))
+        if (args.recheck or []) and not id_map_used and base_rows and len(script_items) != len(base_rows):
+            count_shift_warning = (
+                f"Detected clip count shift ({len(base_rows)} base rows -> {len(script_items)} script clips) without --id-map; "
+                f"pass --id-map <id_remap.json> from apply-patches to prevent ghost ID mismatches."
+            )
         for item in script_items:
             cid = int(item.get("_id", 0))
             if cid not in merged_rows:
@@ -1495,17 +1720,20 @@ def cmd_assemble_vf_report(args: argparse.Namespace) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    _emit(
-        {
-            "status": "ok",
-            "output": str(out_path),
-            "passed_count": passed_count,
-            "total_count": total_count,
-            "mismatched_count": len(mismatched_ids),
-            "mismatched_ids": mismatched_ids,
-            "hardcoded_subtitles": hardcoded_obs or "unknown",
-        }
-    )
+    out_payload: Dict[str, Any] = {
+        "status": "ok",
+        "output": str(out_path),
+        "passed_count": passed_count,
+        "total_count": total_count,
+        "mismatched_count": len(mismatched_ids),
+        "mismatched_ids": mismatched_ids,
+        "hardcoded_subtitles": hardcoded_obs or "unknown",
+        "id_map_used": id_map_used,
+    }
+    if count_shift_warning:
+        out_payload["warning"] = count_shift_warning
+
+    _emit(out_payload)
 
 
 _OST_META_CLICHES = (
@@ -1645,76 +1873,143 @@ def cmd_compress_images(args: argparse.Namespace) -> None:
     _emit({"status": "ok", **res})
 
 
+def _emit_worker_tools(out_dir: Path) -> str:
+    """Copy zero-dependency _worker_tools.py into <work_dir> for zero-approval sandboxed worker checks."""
+    src = SCRIPT_DIR / "worker_tools_template.py"
+    if not src.exists():
+        return ""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dst = out_dir / "_worker_tools.py"
+    shutil.copy2(src, dst)
+    return str(dst)
+
+
+def cmd_emit_worker_tools(args: argparse.Namespace) -> None:
+    out_dir = Path(args.output_dir).expanduser().resolve()
+    dst = _emit_worker_tools(out_dir)
+    if not dst:
+        _emit({"status": "error", "message": "worker_tools_template.py not found in plugin scripts"}, exit_code=1)
+    _emit({"status": "ok", "worker_tools_path": dst})
+
+
 def cmd_stage1_prep(args: argparse.Namespace) -> None:
-    """One-shot Stage 1 prep: probe + detect-scenes + 1-pass boundary sheets + optional overview/image compression."""
+    """One-shot parallel Stage 1 prep: optional raw-subtitle prep, probe, fast scene cuts, boundary/overview sheets, image compression & _worker_tools.py."""
+    t_total_start = time.monotonic()
+    timings: Dict[str, float] = {}
     out_dir = Path(args.output_dir).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     video_path = str(Path(args.video).expanduser().resolve())
 
+    # Optional: prepare raw subtitles in the same CLI call to save a BypassSandbox round-trip
+    subtitles_path = args.subtitles or ""
+    raw_subs = getattr(args, "raw_subtitles", None) or []
+    if raw_subs and not subtitles_path:
+        t0 = time.monotonic()
+        sub_paths = [str(Path(s).expanduser().resolve()) for s in raw_subs]
+        combined = combine_subtitles(sub_paths, [video_path], strip_tags=True)
+        comb_path = out_dir / "combined_subtitles.txt"
+        comb_path.write_text(combined, encoding="utf-8")
+        subtitles_path = str(comb_path)
+        timings["prepare_subtitles"] = round(time.monotonic() - t0, 2)
+
+    worker_tools_path = _emit_worker_tools(out_dir)
+
+    t0 = time.monotonic()
     meta = probe_video(video_path)
-    scenes = detect_scene_cuts(
-        video_path,
-        threshold=args.scene_threshold,
-        min_gap_seconds=args.scene_min_gap,
-    )
-    scene_cuts_txt = out_dir / "scene_cuts.txt"
-    sc_lines = [
-        f"# Scene cuts for {Path(scenes['video']).name} (threshold={scenes['threshold']}, min_gap={scenes['min_gap_seconds']}s, total={scenes['cut_count']})"
-    ]
-    for c in scenes["cuts"]:
-        sc_lines.append(f"{c['hms']} ({c['seconds']:.2f}s)")
-    scene_cuts_txt.write_text("\n".join(sc_lines) + "\n", encoding="utf-8")
+    timings["probe"] = round(time.monotonic() - t0, 2)
 
-    boundary_res = extract_boundary_prep_sheets(
-        video_path,
-        str(out_dir / "boundary_sheets"),
-        subtitles_path=args.subtitles,
-        scene_cuts_seconds=[c["seconds"] for c in scenes["cuts"]],
-        step_seconds=args.boundary_step,
-        fine_pad_seconds=args.boundary_fine_pad,
-        cols=2,
-        rows=6,
-        image_format="jpg",
-        jpeg_quality=4,
-    )
+    def _run_scenes_and_boundaries() -> Tuple[Dict[str, Any], Path, Dict[str, Any], float, float]:
+        ts0 = time.monotonic()
+        sc = detect_scene_cuts(
+            video_path,
+            threshold=args.scene_threshold,
+            min_gap_seconds=args.scene_min_gap,
+        )
+        t_sc = round(time.monotonic() - ts0, 2)
+        sc_txt = out_dir / "scene_cuts.txt"
+        sc_lines = [
+            f"# Scene cuts for {Path(sc['video']).name} (threshold={sc['threshold']}, min_gap={sc['min_gap_seconds']}s, total={sc['cut_count']})"
+        ]
+        for c in sc["cuts"]:
+            sc_lines.append(f"{c['hms']} ({c['seconds']:.2f}s)")
+        sc_txt.write_text("\n".join(sc_lines) + "\n", encoding="utf-8")
 
-    overview_res: Optional[Dict[str, Any]] = None
-    if args.overview_interval and args.overview_interval > 0:
+        tb0 = time.monotonic()
+        b_res = extract_boundary_prep_sheets(
+            video_path,
+            str(out_dir / "boundary_sheets"),
+            subtitles_path=subtitles_path,
+            scene_cuts_seconds=[c["seconds"] for c in sc["cuts"]],
+            step_seconds=args.boundary_step,
+            fine_pad_seconds=args.boundary_fine_pad,
+            cols=2,
+            rows=6,
+            image_format="jpg",
+            jpeg_quality=4,
+        )
+        t_b = round(time.monotonic() - tb0, 2)
+        return sc, sc_txt, b_res, t_sc, t_b
+
+    def _run_overview() -> Tuple[Optional[Dict[str, Any]], float]:
+        if not (args.overview_interval and args.overview_interval > 0):
+            return None, 0.0
+        to0 = time.monotonic()
         ov_sheets = extract_contact_sheets(
             video_path,
             str(out_dir / "overview_sheets"),
             interval_seconds=args.overview_interval,
             cols=2,
             rows=6,
-            subtitles_path=args.subtitles,
+            subtitles_path=subtitles_path,
             image_format="jpg",
             jpeg_quality=4,
         )
-        overview_res = {
-            "output_dir": str(out_dir / "overview_sheets"),
-            "sheet_count": len(ov_sheets),
-            "sheets": [s["sheet_path"] for s in ov_sheets],
-        }
-
-    annotate_res: Optional[Dict[str, Any]] = None
-    if args.annotate_dir:
-        annotate_res = compress_images_dir(
-            args.annotate_dir,
-            str(out_dir / "annotate_jpgs"),
-            max_width=1280,
-            jpeg_quality=4,
+        return (
+            {
+                "output_dir": str(out_dir / "overview_sheets"),
+                "sheet_count": len(ov_sheets),
+                "sheets": [s["sheet_path"] for s in ov_sheets],
+            },
+            round(time.monotonic() - to0, 2),
         )
 
-    actors_res: Optional[Dict[str, Any]] = None
-    if args.actors_dir:
-        actors_out = args.shared_actors_cache or str(out_dir / "actor_jpgs")
-        actors_res = compress_images_dir(
-            args.actors_dir,
-            actors_out,
-            max_width=1280,
-            jpeg_quality=4,
-            skip_existing=bool(args.shared_actors_cache),
-        )
+    def _run_images() -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], float]:
+        ti0 = time.monotonic()
+        a_res: Optional[Dict[str, Any]] = None
+        ac_res: Optional[Dict[str, Any]] = None
+        if args.annotate_dir:
+            a_res = compress_images_dir(
+                args.annotate_dir,
+                str(out_dir / "annotate_jpgs"),
+                max_width=1280,
+                jpeg_quality=4,
+            )
+        if args.actors_dir:
+            actors_out = args.shared_actors_cache or str(out_dir / "actor_jpgs")
+            ac_res = compress_images_dir(
+                args.actors_dir,
+                actors_out,
+                max_width=1280,
+                jpeg_quality=4,
+                skip_existing=bool(args.shared_actors_cache),
+            )
+        return a_res, ac_res, round(time.monotonic() - ti0, 2)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        fut_sb = pool.submit(_run_scenes_and_boundaries)
+        fut_ov = pool.submit(_run_overview)
+        fut_im = pool.submit(_run_images)
+        scenes, scene_cuts_txt, boundary_res, t_scenes, t_bounds = fut_sb.result()
+        overview_res, t_overview = fut_ov.result()
+        annotate_res, actors_res, t_images = fut_im.result()
+
+    timings["detect_scenes"] = t_scenes
+    timings["boundary_sheets"] = t_bounds
+    if overview_res is not None:
+        timings["overview_sheets"] = t_overview
+    if annotate_res is not None or actors_res is not None:
+        timings["compress_images"] = t_images
+    timings["total"] = round(time.monotonic() - t_total_start, 2)
 
     payload: Dict[str, Any] = {
         "status": "ok",
@@ -1722,8 +2017,13 @@ def cmd_stage1_prep(args: argparse.Namespace) -> None:
         "video": meta,
         "scene_cuts_path": str(scene_cuts_txt),
         "scene_cut_count": scenes["cut_count"],
+        "scene_detect_hwaccel": scenes.get("hwaccel", "cpu"),
         "boundaries": boundary_res,
+        "worker_tools_path": worker_tools_path,
+        "timings_sec": timings,
     }
+    if subtitles_path:
+        payload["subtitles_path"] = subtitles_path
     if overview_res is not None:
         payload["overview"] = overview_res
     if annotate_res is not None:
@@ -1910,6 +2210,7 @@ def _run_render_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                     if old_text and old_mp3.exists() and old_mp3.stat().st_size > 0:
                         reuse_tts_map[old_text] = old_mp3
 
+    use_single_pass = not bool(getattr(args, "two_pass", False))
     result = render_narration_video(
         script_items=script_items,
         video_paths=video_paths,
@@ -1936,7 +2237,7 @@ def _run_render_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
         clip_workers=int(getattr(args, "clip_workers", 0) or 0),
         tts_atempo_rate=inline_atempo_rate,
         reuse_tts_unscaled=reuse_tts_unscaled,
-        single_pass=bool(getattr(args, "single_pass", False)),
+        single_pass=use_single_pass,
         render_options={
             "tts_engine": engine_id,
             "voice_name": voice_name,
@@ -1947,6 +2248,24 @@ def _run_render_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
     result["tts_engine"] = engine_id
     result["voice_name"] = voice_name
     result["work_dir"] = str(work_dir)
+
+    save_prof_path = getattr(args, "save_series_profile", "") or ""
+    if save_prof_path and result.get("manifest_path"):
+        prof_path = Path(save_prof_path).expanduser().resolve()
+        existing_prof: Dict[str, Any] = {}
+        if prof_path.exists():
+            try:
+                existing_prof = json.loads(prof_path.read_text(encoding="utf-8"))
+            except Exception:
+                existing_prof = {}
+        if result.get("render_options"):
+            existing_prof.setdefault("render_options", {}).update(result["render_options"])
+        if result.get("summary"):
+            existing_prof["last_episode_summary"] = result["summary"]
+        prof_path.parent.mkdir(parents=True, exist_ok=True)
+        prof_path.write_text(json.dumps(existing_prof, ensure_ascii=False, indent=2), encoding="utf-8")
+        result["series_profile_path"] = str(prof_path)
+
     return result
 
 
@@ -2200,6 +2519,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.add_argument("--narration-copy", default="", help="Optional reviewed narration copy text file to audit 100% OST=0 text preservation")
     p_val.add_argument("--strict-copy", action="store_true", help="Fail validation if normalized OST=0 narration coverage falls outside 98%-102% of --narration-copy")
     p_val.add_argument("--exclude-ranges", default="", help="Optional comma-separated hard exclusion ranges (e.g. 00:00:00-00:00:08,00:49:19-00:51:51)")
+    p_val.add_argument("--voice-rate", type=float, default=0.0, help="TTS voice rate for freeze-frame pacing validation (0 = auto from active voice profile or 1.2)")
     p_val.set_defaults(func=cmd_validate_script)
 
     p_scenes = sub.add_parser("detect-scenes", help="Detect visual scene-cut timestamps via FFmpeg for Stage 4A alignment")
@@ -2224,7 +2544,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_split.add_argument("--scene-cuts", default="", help="Optional scene_cuts.txt/.json path to slice per shard")
     p_split.set_defaults(func=cmd_split_episode)
 
-    p_merge = sub.add_parser("merge-scripts", help="Merge sharded script JSONs, renumber _id/OST=1, and optionally validate")
+    p_merge = sub.add_parser("merge-scripts", help="Merge sharded script JSONs, renumber _id/OST=1, validate, and optionally extract+slice verify sheets")
     p_merge.add_argument("--inputs", nargs="+", required=True)
     p_merge.add_argument("--output", required=True)
     p_merge.add_argument("--subtitles", default="")
@@ -2232,7 +2552,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_merge.add_argument("--narration-copy", default="")
     p_merge.add_argument("--strict-copy", action="store_true")
     p_merge.add_argument("--exclude-ranges", default="")
+    p_merge.add_argument("--voice-rate", type=float, default=0.0)
     p_merge.add_argument("--validated-output", default="")
+    p_merge.add_argument("--verify-output-dir", default="", help="Optional dir to run verify-frames immediately when validation passes")
+    p_merge.add_argument("--slice-output-dir", default="", help="Optional dir to run slice-verify immediately after --verify-output-dir")
+    p_merge.add_argument("--max-sheets-per-shard", type=int, default=6)
     p_merge.set_defaults(func=cmd_merge_scripts)
 
     p_slice = sub.add_parser("slice-verify", help="Partition verify-frames sheets and clip JSON into balanced worker shards")
@@ -2280,7 +2604,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan_rc.add_argument("--compact", action="store_true")
     p_plan_rc.set_defaults(func=cmd_plan_recheck)
 
-    p_patch = sub.add_parser("apply-patches", help="Apply structured Stage 4C visual-fix JSON patches, re-validate, and re-extract modified clips")
+    p_patch = sub.add_parser("apply-patches", help="Apply structured Stage 4C visual-fix JSON patches, emit id_remap.json, re-validate, and re-extract modified clips")
     p_patch.add_argument("--script", required=True)
     p_patch.add_argument("--patches", nargs="+", required=True)
     p_patch.add_argument("--output", required=True)
@@ -2289,13 +2613,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_patch.add_argument("--narration-copy", default="")
     p_patch.add_argument("--strict-copy", action="store_true")
     p_patch.add_argument("--exclude-ranges", default="")
+    p_patch.add_argument("--voice-rate", type=float, default=0.0)
     p_patch.add_argument("--validated-output", default="")
     p_patch.add_argument("--verify-output-dir", default="")
     p_patch.add_argument("--compact", action="store_true")
     p_patch.set_defaults(func=cmd_apply_patches)
 
-    p_asm_vf = sub.add_parser("assemble-vf-report", help="Merge vf_part_*.md and vf_recheck_*.md into visual_verification.md with compact summary")
-    p_asm_vf.add_argument("--parts", nargs="+", required=True)
+    p_asm_vf = sub.add_parser("assemble-vf-report", help="Merge vf_part_*.md and vf_recheck_*.md into visual_verification.md (supports --id-map for replace_with splits)")
+    p_asm_vf.add_argument("--parts", nargs="*", default=[])
+    p_asm_vf.add_argument("--prev-report", default="", help="Optional prior visual_verification.md baseline report")
+    p_asm_vf.add_argument("--id-map", default="", help="Optional id_remap.json emitted by apply-patches to remap unchanged base rows across replace_with splits")
     p_asm_vf.add_argument("--recheck", nargs="*", default=[])
     p_asm_vf.add_argument("--script", default="", help="Optional script_validated.json to verify full clip coverage")
     p_asm_vf.add_argument("--exclude-ranges", default="")
@@ -2321,10 +2648,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_cimg.add_argument("--compact", action="store_true")
     p_cimg.set_defaults(func=cmd_compress_images)
 
-    p_s1 = sub.add_parser("stage1-prep", help="One-shot Stage 1 prep: probe, scene cuts, 1-pass intro/outro boundary sheets, optional overview & image compression")
+    p_s1 = sub.add_parser("stage1-prep", help="One-shot parallel Stage 1 prep: optional raw-subtitles combine, probe, fast scene cuts, boundary/overview sheets, image compression & _worker_tools.py")
     p_s1.add_argument("--video", required=True)
     p_s1.add_argument("--output-dir", required=True)
     p_s1.add_argument("--subtitles", default="")
+    p_s1.add_argument("--raw-subtitles", nargs="*", default=[], help="Optional raw .srt/.ass/.ssa files to combine into <output-dir>/combined_subtitles.txt in the same CLI call")
     p_s1.add_argument("--scene-threshold", type=float, default=0.35)
     p_s1.add_argument("--scene-min-gap", type=float, default=0.5)
     p_s1.add_argument("--boundary-step", type=float, default=4.0)
@@ -2334,6 +2662,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_s1.add_argument("--actors-dir", default="", help="Optional actor collage images dir to compress")
     p_s1.add_argument("--shared-actors-cache", default="", help="Optional series-level shared actor JPEG cache dir (reused across episodes)")
     p_s1.set_defaults(func=cmd_stage1_prep)
+
+    p_wt = sub.add_parser("emit-worker-tools", help="Emit zero-dependency _worker_tools.py into <work_dir> for sandboxed worker checks")
+    p_wt.add_argument("--output-dir", required=True)
+    p_wt.set_defaults(func=cmd_emit_worker_tools)
 
     p_vc = sub.add_parser("voice-config", help="Manage custom user TTS voice configuration")
     p_vc.add_argument("voice_action", choices=["show", "list-engines", "set", "import-from-mimo-env"])
@@ -2404,7 +2736,17 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument(
             "--single-pass",
             action="store_true",
-            help="Opt-in single-pass per-clip subtitle burn-in (no BGM only; skips merged_raw.mp4 re-encode)",
+            help="Explicitly request single-pass per-clip subtitle burn-in (now default when no BGM is used)",
+        )
+        p.add_argument(
+            "--two-pass",
+            action="store_true",
+            help="Force two-pass render (preserves merged_raw.mp4 before burning global ASS subtitles)",
+        )
+        p.add_argument(
+            "--save-series-profile",
+            default="",
+            help="Optional <drama>_series_profile.json path to save/update immediately after render",
         )
         p.add_argument("--compact", action="store_true", help="Emit concise stdout summary without full clips array")
         if needs_draft:

@@ -1797,3 +1797,187 @@ def test_render_pipeline_overlap_single_pass_atempo_stage5_autodiscovery_and_pro
     assert c_rs == 0 and r_rs["state"]["phase"] == "phase_a_complete"
     c_rs2, r_rs2 = _run_cli("run-state", "show", "--path", str(rs_path), cwd=tmp_path)
     assert c_rs2 == 0 and r_rs2["state"]["exclude_ranges"] == "00:00:00-00:00:08"
+
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not available")
+def test_v140_apply_patches_id_remap_and_assemble(tmp_path: Path):
+    src_video = tmp_path / "remap_v.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=teal:s=320x180:d=12:r=25",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", str(src_video),
+        ],
+        capture_output=True, check=True,
+    )
+    subs = tmp_path / "subs.txt"
+    subs.write_text(
+        "# 视频 1: remap_v.mp4\n\n"
+        "1\n00:00:00,000 --> 00:00:11,500\n对白测试。\n",
+        encoding="utf-8",
+    )
+    copy_f = tmp_path / "copy.txt"
+    copy_f.write_text("第一句开场。第二句前半，第二句后半。第三句收尾。\n", encoding="utf-8")
+    script = tmp_path / "script.json"
+    script.write_text(
+        json.dumps([
+            {"_id": 1, "video_id": 1, "video_name": "remap_v.mp4", "timestamp": "00:00:00,000-00:00:02,500", "picture": "A", "narration": "第一句开场。", "OST": 0},
+            {"_id": 2, "video_id": 1, "video_name": "remap_v.mp4", "timestamp": "00:00:03,000-00:00:07,000", "picture": "B", "narration": "第二句前半，第二句后半。", "OST": 0},
+            {"_id": 3, "video_id": 1, "video_name": "remap_v.mp4", "timestamp": "00:00:08,000-00:00:11,000", "picture": "C", "narration": "第三句收尾。", "OST": 0},
+        ], ensure_ascii=False),
+        encoding="utf-8",
+    )
+    part1_md = tmp_path / "vf_part_1.md"
+    part1_md.write_text(
+        "- Hardcoded Subtitles: no\n\n"
+        "| _id | OST | Status | Observed Scene | Issue & Suggested Action |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| 1 | 0 | PASS | A准确 | |\n"
+        "| 2 | 0 | MISMATCH | B跨场 | 需拆分 |\n"
+        "| 3 | 0 | PASS | C准确 | |\n",
+        encoding="utf-8",
+    )
+    patch_f = tmp_path / "patch_split.json"
+    patch_f.write_text(
+        json.dumps({
+            "patches": [{
+                "_id": 2,
+                "replace_with": [
+                    {"timestamp": "00:00:03,000-00:00:05,000", "picture": "B1", "narration": "第二句前半，", "OST": 0},
+                    {"timestamp": "00:00:05,200-00:00:07,200", "picture": "B2", "narration": "第二句后半。", "OST": 0},
+                ],
+            }]
+        }, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    recheck_dir = tmp_path / "verify_recheck"
+    c_ap, r_ap = _run_cli(
+        "apply-patches", "--script", str(script), "--patches", str(patch_f),
+        "--output", str(tmp_path / "script_raw.json"), "--subtitles", str(subs),
+        "--videos", str(src_video), "--narration-copy", str(copy_f),
+        "--validated-output", str(script), "--verify-output-dir", str(recheck_dir), "--compact",
+        cwd=tmp_path,
+    )
+    assert c_ap == 0 and r_ap["validation"]["valid"] is True and r_ap["item_count"] == 4
+    assert r_ap["modified_clip_ids"] == [2, 3]
+    id_map_p = Path(r_ap["id_remap_path"])
+    assert id_map_p.exists()
+    remap_data = json.loads(id_map_p.read_text(encoding="utf-8"))
+    assert remap_data["old_to_new"] == {"1": [1], "2": [2, 3], "3": [4]}
+
+    recheck_md = tmp_path / "vf_recheck_final.md"
+    recheck_md.write_text("| 2 | 0 | PASS | B1准确 | |\n| 3 | 0 | PASS | B2准确 | |\n", encoding="utf-8")
+
+    # Without --id-map -> emits shift warning
+    c_warn, r_warn = _run_cli(
+        "assemble-vf-report", "--parts", str(part1_md), "--recheck", str(recheck_md),
+        "--script", str(script), "--output", str(tmp_path / "vf_warn.md"), cwd=tmp_path,
+    )
+    assert c_warn == 0 and "warning" in r_warn and r_warn["id_map_used"] is False
+
+    # With --id-map -> clean 4/4 PASS with zero ghost mismatches!
+    c_ok, r_ok = _run_cli(
+        "assemble-vf-report", "--parts", str(part1_md), "--id-map", str(id_map_p),
+        "--recheck", str(recheck_md), "--script", str(script),
+        "--output", str(tmp_path / "vf_clean.md"), cwd=tmp_path,
+    )
+    assert c_ok == 0 and r_ok["id_map_used"] is True
+    assert r_ok["passed_count"] == 4 and r_ok["total_count"] == 4 and r_ok["mismatched_ids"] == []
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not available")
+def test_v140_slice_verify_manifest_driven_short_clips_no_drop(tmp_path: Path):
+    src_video = tmp_path / "short_v.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=maroon:s=320x180:d=15:r=25",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", str(src_video),
+        ],
+        capture_output=True, check=True,
+    )
+    # 7 clips including clip #2 < 0.8s (1 frame) -> 13 tiles across 2 sheets (rows=6, cols=2)
+    items = [
+        {"_id": 1, "video_id": 1, "video_name": "short_v.mp4", "timestamp": "00:00:00,000-00:00:02,000", "picture": "p1", "narration": "片段一。", "OST": 0},
+        {"_id": 2, "video_id": 1, "video_name": "short_v.mp4", "timestamp": "00:00:02,100-00:00:02,700", "picture": "p2", "narration": "短镜。", "OST": 0},
+        {"_id": 3, "video_id": 1, "video_name": "short_v.mp4", "timestamp": "00:00:03,000-00:00:05,000", "picture": "p3", "narration": "片段三。", "OST": 0},
+        {"_id": 4, "video_id": 1, "video_name": "short_v.mp4", "timestamp": "00:00:05,200-00:00:07,000", "picture": "p4", "narration": "片段四。", "OST": 0},
+        {"_id": 5, "video_id": 1, "video_name": "short_v.mp4", "timestamp": "00:00:07,200-00:00:09,000", "picture": "p5", "narration": "片段五。", "OST": 0},
+        {"_id": 6, "video_id": 1, "video_name": "short_v.mp4", "timestamp": "00:00:09,200-00:00:11,000", "picture": "p6", "narration": "片段六。", "OST": 0},
+        {"_id": 7, "video_id": 1, "video_name": "short_v.mp4", "timestamp": "00:00:11,200-00:00:13,500", "picture": "p7", "narration": "片段七收尾。", "OST": 0},
+    ]
+    script = tmp_path / "script7.json"
+    script.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
+    vf_dir = tmp_path / "vf_out"
+    c_vf, r_vf = _run_cli("verify-frames", "--script", str(script), "--videos", str(src_video), "--output-dir", str(vf_dir), "--compact", cwd=tmp_path)
+    assert c_vf == 0 and r_vf["clip_count"] == 7
+
+    c_sl, r_sl = _run_cli(
+        "slice-verify", "--script", str(script), "--sheets-dir", str(vf_dir),
+        "--output-dir", str(tmp_path / "slices"), "--max-sheets-per-shard", "1", cwd=tmp_path,
+    )
+    assert c_sl == 0 and r_sl["manifest_driven"] is True
+    covered = set()
+    for sh in r_sl["shards"]:
+        covered.update(sh["clip_ids"])
+    assert covered == {1, 2, 3, 4, 5, 6, 7}
+
+
+def test_v140_validate_script_freeze_frame_pacing_guard(tmp_path: Path):
+    subs = tmp_path / "sub.txt"
+    subs.write_text("# 视频 1: ep.mp4\n\n1\n00:00:00,000 --> 00:00:10,000\n对白。\n", encoding="utf-8")
+    # 17 chars in 1.4s -> ~3.08s @ 1.2x -> 2.20x freeze-frame -> must FAIL
+    bad_script = tmp_path / "bad_pacing.json"
+    bad_script.write_text(
+        json.dumps([{
+            "_id": 1, "video_id": 1, "video_name": "ep.mp4",
+            "timestamp": "00:00:01,000-00:00:02,400",
+            "picture": "黑车急停", "narration": "多辆黑色轿车疾驰停在正贤疗养医院外，", "OST": 0,
+        }], ensure_ascii=False),
+        encoding="utf-8",
+    )
+    c_bad, r_bad = _run_cli("validate-script", "--script", str(bad_script), "--subtitles", str(subs), "--voice-rate", "1.2", cwd=tmp_path)
+    assert c_bad == 0 and r_bad["valid"] is False
+    assert any("减速定格" in e for e in r_bad["errors"])
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not available")
+def test_v140_stage1_prep_raw_subtitles_parallel_and_worker_tools(tmp_path: Path):
+    src_v = tmp_path / "s1_v.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=red:s=320x180:d=2:r=25",
+            "-f", "lavfi", "-i", "color=c=blue:s=320x180:d=2:r=25",
+            "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]", "-map", "[v]",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", str(src_v),
+        ],
+        capture_output=True, check=True,
+    )
+    raw_srt = tmp_path / "raw.srt"
+    raw_srt.write_text("1\n00:00:00,500 --> 00:00:03,500\n测试字幕。\n", encoding="utf-8")
+    work = tmp_path / "work"
+    c_s1, r_s1 = _run_cli(
+        "stage1-prep", "--video", str(src_v), "--raw-subtitles", str(raw_srt),
+        "--output-dir", str(work), cwd=tmp_path,
+    )
+    assert c_s1 == 0
+    assert Path(r_s1["subtitles_path"]).exists()
+    assert "timings_sec" in r_s1 and "detect_scenes" in r_s1["timings_sec"]
+    wt_path = Path(r_s1["worker_tools_path"])
+    assert wt_path.exists()
+
+    # Run workspace-local zero-dep _worker_tools.py directly
+    copy_f = tmp_path / "copy.txt"
+    copy_f.write_text("这是一段干净的解说文案测试。\n", encoding="utf-8")
+    proc_ac = subprocess.run(
+        [sys.executable, str(wt_path), "audit-copy", "--copy", str(copy_f), "--target-chars", "14"],
+        capture_output=True, text=True, check=True,
+    )
+    ac_res = json.loads(proc_ac.stdout)
+    assert ac_res["passed"] is True
+
+    proc_qc = subprocess.run(
+        [sys.executable, str(wt_path), "query-cuts", "--scene-cuts", r_s1["scene_cuts_path"], "--start", "0", "--end", "4"],
+        capture_output=True, text=True, check=True,
+    )
+    qc_res = json.loads(proc_qc.stdout)
+    assert qc_res["status"] == "ok" and qc_res["count"] >= 1

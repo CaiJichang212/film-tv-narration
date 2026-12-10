@@ -10,7 +10,9 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import lru_cache
 from pathlib import Path
@@ -488,7 +490,7 @@ def extract_script_verification_sheets(
         end_sec = max(start_sec + 0.1, end_ms / 1000.0)
         clip_dur = end_sec - start_sec
 
-        if frames_per_clip == 1 or clip_dur < 1.5:
+        if frames_per_clip == 1 or clip_dur < 0.8:
             fractions = [0.5]
         elif frames_per_clip == 2:
             fractions = [0.20, 0.75]
@@ -660,30 +662,47 @@ def detect_scene_cuts(
     min_gap_seconds: float = 0.5,
     start_seconds: float = 0.0,
     end_seconds: Optional[float] = None,
+    downscale_width: int = 320,
 ) -> Dict[str, Any]:
-    """Detect visual shot/scene cut timestamps via FFmpeg scene-score filter."""
+    """Detect visual shot/scene cut timestamps via downscaled (+ hardware-accelerated) FFmpeg scene-score filter."""
     src = Path(video_path).expanduser().resolve()
     if not src.exists():
         raise FileNotFoundError(f"Video not found: {video_path}")
     thr = max(0.05, min(0.95, float(threshold)))
     min_gap = max(0.0, float(min_gap_seconds))
+    dw = max(0, int(downscale_width or 0))
+    vf_chain = f"scale={dw}:-2,select='gt(scene,{thr:.3f})',showinfo" if dw > 0 else f"select='gt(scene,{thr:.3f})',showinfo"
 
-    cmd = ["ffmpeg", "-hide_banner", "-v", "info"]
-    if start_seconds and start_seconds > 0:
-        cmd.extend(["-ss", f"{float(start_seconds):.3f}"])
-    if end_seconds is not None and end_seconds > start_seconds:
-        cmd.extend(["-to", f"{float(end_seconds):.3f}"])
-    cmd.extend([
-        "-i",
-        str(src),
-        "-vf",
-        f"select='gt(scene,{thr:.3f})',showinfo",
-        "-an",
-        "-f",
-        "null",
-        "-",
-    ])
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    def _build_cmd(use_hwaccel: bool) -> List[str]:
+        cmd = ["ffmpeg", "-hide_banner", "-v", "info"]
+        if use_hwaccel and sys.platform == "darwin":
+            cmd.extend(["-hwaccel", "videotoolbox"])
+        if start_seconds and start_seconds > 0:
+            cmd.extend(["-ss", f"{float(start_seconds):.3f}"])
+        if end_seconds is not None and end_seconds > start_seconds:
+            cmd.extend(["-to", f"{float(end_seconds):.3f}"])
+        cmd.extend([
+            "-i",
+            str(src),
+            "-vf",
+            vf_chain,
+            "-an",
+            "-f",
+            "null",
+            "-",
+        ])
+        return cmd
+
+    used_hwaccel = False
+    if sys.platform == "darwin":
+        proc = subprocess.run(_build_cmd(use_hwaccel=True), capture_output=True, text=True, check=False)
+        if proc.returncode == 0:
+            used_hwaccel = True
+        else:
+            proc = subprocess.run(_build_cmd(use_hwaccel=False), capture_output=True, text=True, check=False)
+    else:
+        proc = subprocess.run(_build_cmd(use_hwaccel=False), capture_output=True, text=True, check=False)
+
     offset = float(start_seconds) if (start_seconds and start_seconds > 0) else 0.0
     cuts: List[Dict[str, Any]] = []
     last_ts = -1e9
@@ -696,6 +715,8 @@ def detect_scene_cuts(
         "video": str(src),
         "threshold": thr,
         "min_gap_seconds": min_gap,
+        "downscale_width": dw,
+        "hwaccel": "videotoolbox" if used_hwaccel else "cpu",
         "cut_count": len(cuts),
         "cuts": cuts,
     }
@@ -1406,18 +1427,23 @@ def _render_single_clip(
         # - If TTS is longer than available_take: slow down (<=1.6x) and/or freeze-pad to match tts_dur.
         # - If available_take is longer than TTS: trim video to tts_dur so there is no dead silent tail.
         available_take = min(clip_dur, max(0.2, src_duration - start_sec)) if src_duration > start_sec else clip_dur
+        slowdown_factor = 1.0
+        freeze_pad_sec = 0.0
         if tts_dur > available_take + 0.05:
             source_take = available_take
             ratio = min(tts_dur / source_take, 1.6)
+            slowdown_factor = ratio
             slowed_dur = source_take * ratio
             pad_extra = max(0.0, tts_dur - slowed_dur)
             base_vf = f"{scale_pad_vf},setpts=PTS*{ratio:.4f},fps={target_fps}"
             if pad_extra > 0.05:
+                freeze_pad_sec = pad_extra
                 base_vf = f"{base_vf},tpad=stop_mode=clone:stop_duration={pad_extra:.3f}"
         else:
             source_take = min(available_take, tts_dur)
             base_vf = f"{scale_pad_vf},fps={target_fps}"
             if tts_dur > source_take + 0.01:
+                freeze_pad_sec = tts_dur - source_take
                 base_vf = f"{base_vf},tpad=stop_mode=clone:stop_duration={tts_dur - source_take:.3f}"
 
         final_clip_dur = tts_dur
@@ -1482,6 +1508,9 @@ def _render_single_clip(
             "clip_out": clip_out,
             "tts_path": str(tts_file),
             "tts_dur_ms": tts_dur_ms,
+            "source_dur_ms": int(round(clip_dur * 1000)),
+            "slowdown_factor": round(slowdown_factor, 3),
+            "freeze_pad_ms": int(round(freeze_pad_sec * 1000)),
             "tts_silences_ms": tts_silences_ms,
             "actual_dur_ms": actual_dur_ms,
             "narration": narration,
@@ -1597,10 +1626,11 @@ def render_narration_video(
     clip_workers: int = 0,
     tts_atempo_rate: float = 1.0,
     reuse_tts_unscaled: bool = False,
-    single_pass: bool = False,
+    single_pass: bool = True,
     render_options: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Pure-FFmpeg end-to-end Film & TV Narration renderer with hardware encoding & overlapped TTS/clip stages."""
+    t_render_start = time.monotonic()
     out_video = Path(output_video_path).expanduser().resolve()
     out_video.parent.mkdir(parents=True, exist_ok=True)
     work = Path(work_dir).expanduser().resolve()
@@ -1653,6 +1683,7 @@ def render_narration_video(
     )
 
     # Stage A + B (Pipeline Overlap): OST=1 and cached-TTS clips render immediately while fresh TTS streams into clip_pool
+    t_pool_start = time.monotonic()
     clip_results: List[Dict[str, Any]] = []
     if script_items:
         with ThreadPoolExecutor(max_workers=resolved_tts_workers) as tts_pool, ThreadPoolExecutor(
@@ -1705,6 +1736,7 @@ def render_narration_video(
 
             clip_results = [fut.result() for fut in clip_futures]
             clip_results.sort(key=lambda r: int(r["idx"]))
+    t_pool_sec = round(time.monotonic() - t_pool_start, 2)
 
     # Stage C: Deterministic sequential timeline assembly
     rendered_clips: List[Path] = []
@@ -1733,6 +1765,9 @@ def render_narration_video(
                 "start_ms": timeline_ms,
                 "duration_ms": actual_dur_ms,
                 "tts_dur_ms": tts_dur_ms,
+                "source_dur_ms": int(res.get("source_dur_ms") or actual_dur_ms),
+                "slowdown_factor": float(res.get("slowdown_factor") or 1.0),
+                "freeze_pad_ms": int(res.get("freeze_pad_ms") or 0),
                 "narration": str(res["narration"]),
             }
         )
@@ -1761,6 +1796,8 @@ def render_narration_video(
         encoding="utf-8",
     )
 
+    t_concat_start = time.monotonic()
+    t_burn_sec = 0.0
     if single_pass_active:
         subprocess.run(
             [
@@ -1780,6 +1817,7 @@ def render_narration_video(
             text=True,
             check=True,
         )
+        t_concat_sec = round(time.monotonic() - t_concat_start, 2)
     else:
         merged_video = work / "merged_raw.mp4"
         subprocess.run(
@@ -1800,8 +1838,10 @@ def render_narration_video(
             text=True,
             check=True,
         )
+        t_concat_sec = round(time.monotonic() - t_concat_start, 2)
 
         # Build final post-processing filter graph (optional subtitle mask, subtitle burn-in, BGM mix)
+        t_burn_start = time.monotonic()
         need_video_filter = bool(subtitle_mask_enabled or (subtitle_enabled and subtitle_cues))
 
         if not need_video_filter and not has_bgm:
@@ -1853,6 +1893,7 @@ def render_narration_video(
                 cmd.extend(["-c:v", "copy"])
             cmd.extend(["-c:a", "aac", "-ar", "48000", "-ac", "2", "-shortest", "-threads", str(threads), str(out_video)])
             subprocess.run(cmd, capture_output=True, text=True, check=True)
+        t_burn_sec = round(time.monotonic() - t_burn_start, 2)
 
     fmt_dur, v_dur, a_dur = _probe_stream_durations(out_video)
     av_delta = round(abs(v_dur - a_dur), 3) if (v_dur > 0 and a_dur > 0) else 0.0
@@ -1907,7 +1948,42 @@ def render_narration_video(
         "copy_non_ws_chars": copy_non_ws_chars,
     }
 
+    ost0_clips_m = [c for c in clip_manifest if int(c.get("ost", 0)) == 0]
+    ost0_slowdown_count = sum(1 for c in ost0_clips_m if float(c.get("slowdown_factor", 1.0)) > 1.05)
+    ost0_freeze_pad_count = sum(1 for c in ost0_clips_m if int(c.get("freeze_pad_ms", 0)) > 50)
+    ost0_ratios = [
+        round(int(c.get("tts_dur_ms", 0)) / max(1, int(c.get("source_dur_ms", 1))), 2)
+        for c in ost0_clips_m
+        if int(c.get("tts_dur_ms", 0)) > 0
+    ]
+    pacing_audit = {
+        "ost0_slowdown_count": ost0_slowdown_count,
+        "ost0_freeze_pad_count": ost0_freeze_pad_count,
+        "max_tts_src_ratio": max(ost0_ratios) if ost0_ratios else 0.0,
+    }
+    timings_sec = {
+        "tts_and_clip_pool": t_pool_sec,
+        "concat": t_concat_sec,
+        "subtitle_burn": t_burn_sec,
+        "qa_extract": 0.0,
+        "total": round(time.monotonic() - t_render_start, 2),
+    }
+
     manifest_path = work / "render_manifest.json"
+    render_qa_payload: Optional[Dict[str, Any]] = None
+    if qa_output_dir:
+        t_qa_start = time.monotonic()
+        render_qa_payload = build_stage5_render_qa(
+            str(out_video),
+            qa_output_dir,
+            subtitles_path=str(srt_path) if srt_path.exists() else "",
+            clip_manifest=clip_manifest,
+            sync_audit=sync_audit,
+            sample_count=qa_sample_count,
+        )
+        timings_sec["qa_extract"] = round(time.monotonic() - t_qa_start, 2)
+        timings_sec["total"] = round(time.monotonic() - t_render_start, 2)
+
     manifest_path.write_text(
         json.dumps(
             {
@@ -1920,6 +1996,8 @@ def render_narration_video(
                 "render_options": persisted_options,
                 "summary": summary_stats,
                 "sync_audit": sync_audit,
+                "pacing_audit": pacing_audit,
+                "timings_sec": timings_sec,
                 "clips": clip_manifest,
             },
             ensure_ascii=False,
@@ -1941,17 +2019,12 @@ def render_narration_video(
         "render_options": persisted_options,
         "summary": summary_stats,
         "sync_audit": sync_audit,
+        "pacing_audit": pacing_audit,
+        "timings_sec": timings_sec,
         "clips": clip_manifest,
     }
-    if qa_output_dir:
-        result_payload["render_qa"] = build_stage5_render_qa(
-            str(out_video),
-            qa_output_dir,
-            subtitles_path=str(srt_path) if srt_path.exists() else "",
-            clip_manifest=clip_manifest,
-            sync_audit=sync_audit,
-            sample_count=qa_sample_count,
-        )
+    if render_qa_payload is not None:
+        result_payload["render_qa"] = render_qa_payload
     return result_payload
 
 

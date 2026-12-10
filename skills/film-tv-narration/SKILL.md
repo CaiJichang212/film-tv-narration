@@ -13,15 +13,15 @@ This skill provides a **100% self-contained** Film & TV Narration workflow insid
 
 ## Environment & CLI Entrypoint
 
-Resolve `<PLUGIN_DIR>` as the directory containing this plugin's `plugin.json` (three levels up from `scripts/film_narration_cli.py`). Invoke the bundled CLI using the plugin's own `pyproject.toml` environment (`uv run --project <PLUGIN_DIR> python ...`, or `<PLUGIN_DIR>/.venv/bin/python` once synced; only `ffmpeg`/`ffprobe` is required on system `PATH`):
+Resolve `<PLUGIN_DIR>` as the directory containing this plugin's `plugin.json` (three levels up from `scripts/film_narration_cli.py`). Prefer the short-prefix launcher `film-narration <subcommand> ...` (if `<PLUGIN_DIR>/bin/film-narration` is symlinked on `PATH`, e.g. `~/.local/bin/film-narration`, so one "Always Allow" generalizes across all subcommands) or invoke `<PLUGIN_DIR>/bin/film-narration` / `<PLUGIN_DIR>/.venv/bin/python` directly (only `ffmpeg`/`ffprobe` is required on system `PATH`):
 
 ```bash
-uv run --project "<PLUGIN_DIR>" python \
-  "<PLUGIN_DIR>/skills/film-tv-narration/scripts/film_narration_cli.py" \
-  <subcommand> [args...]
+film-narration <subcommand> [args...]
+# or directly:
+"<PLUGIN_DIR>/bin/film-narration" <subcommand> [args...]
 ```
 
-> **macOS Sandbox Note**: Inside Antigravity's macOS sandbox, `uv run` may panic in `SystemConfiguration` (`exit 101`). If that happens, invoke `<PLUGIN_DIR>/.venv/bin/python` (or workspace `.venv/bin/python`) directly. Commands that access files outside the workspace, call cloud TTS APIs, or use `h264_videotoolbox` hardware encoding require `BypassSandbox: true`. See [references/troubleshooting-and-best-practices.md](./references/troubleshooting-and-best-practices.md) for the full operational playbook.
+> **macOS Sandbox & Zero-Approval Worker Tools Note**: Inside Antigravity's macOS sandbox, `uv run` may panic in `SystemConfiguration` (`exit 101`) and direct execution under `.gemini/config/plugins/` requires `BypassSandbox: true`. To minimize approval prompts, use compound CLI flags (`stage1-prep --raw-subtitles`, `merge-scripts --verify-output-dir --slice-output-dir`, `render --save-series-profile`) and let sandboxed workers (`copywriter`, `sm-part-*`) call the zero-dependency `<work_dir>/_worker_tools.py` auto-emitted by `stage1-prep` (`audit-copy`, `check-shard`, `query-cuts`, `slice-ids`) with zero approval delay. See [references/troubleshooting-and-best-practices.md](./references/troubleshooting-and-best-practices.md) for the full operational playbook.
 
 Store intermediate files for a run (combined subtitles, plot analysis, narration copy, clip JSON, sampled keyframes, rendered clips) in a dedicated working directory (e.g. `<output_dir>/work_<timestamp>/`).
 
@@ -54,7 +54,7 @@ Confirm with the user (using sensible defaults if they want to start right away)
 - **Narration Language (`narration_language`)**: default `简体中文（中国）`
 - **Target Word Count (`narration_word_count`)**: `100`–`5000` (default `500`)
 - **Original Sound Ratio (`original_sound_ratio`)**: `0`–`90` in steps of 10 (default `30`%)
-- **Output Settings**: aspect ratio (`16:9` / `9:16` / `1:1`), quality (`480p` / `576p` / `720p` / `1080p` / `1440p` / `2160p`), optional `--video-y` vertical offset, `--font-size` (`0` = auto-scale by resolution height), subtitle mask (optional), local BGM file (optional), optional `--single-pass` (explicit opt-in; default keeps `merged_raw.mp4` for instant subtitle re-burn), Jianying draft export (optional).
+- **Output Settings**: aspect ratio (`16:9` / `9:16` / `1:1`), quality (`480p` / `576p` / `720p` / `1080p` / `1440p` / `2160p`), optional `--video-y` vertical offset, `--font-size` (`0` = auto-scale by resolution height), subtitle mask (optional), local BGM file (optional), single-pass parallel subtitle burn-in (**default when no BGM is used**, saving ~90s and avoiding secondary H.264 compression; pass `--two-pass` only if you want `merged_raw.mp4` preserved), Jianying draft export (optional).
   - *Ultrawide TV drama tip*: For `2.37:1` / `576P` sources (e.g. `864×364`), prefer `--aspect 16:9 --quality 576p --video-y 64` (avoid `--no-upscale` in `720p`/`1080p`, which creates 4-sided black bars) so the picture fills full `1024×432` width with a clean `80 px` bottom subtitle strip.
 - **Series Continuity (`series_profile.json`) & First-Hand-Only Mode**:
   - For multi-episode series, check `<series_output_root>/<drama_name>_series_profile.json` via `film_narration_cli.py series-profile show --path ...` to inherit exact framing, voice, OST ratio, actor-dictionary, and `shared_actor_jpgs/` cache in 1 step (save/update after Stage 5 with `series-profile save --from-manifest ...`).
@@ -70,8 +70,8 @@ Run `voice-config show` to check the active TTS engine:
    - If the user provided `.srt`/`.ass`/`.ssa` files, run `prepare-subtitles --videos ... --subtitles ... --output <work_dir>/combined_subtitles.txt` (natively parses ASS/SSA, strips markup tags, and separates headers cleanly).
    - Otherwise, run `transcribe --videos ... --backend <mimo|local|firered> --output-dir <work_dir>/subtitles` and then `prepare-subtitles`.
    - If subtitles have ASR typos or need translation to match `narration_language`, dispatch `srt-helper` (`Gemini 4 Hydrogen (Low)`) to clean/translate the SRT while preserving timestamps.
-2. **One-Shot `stage1-prep` (Probe + Scene Cuts + 1-Pass Boundary Sheets + Image Compression)**:
-   - Run `film_narration_cli.py stage1-prep --video <v> --subtitles <work_dir>/combined_subtitles.txt --output-dir <work_dir> [--overview-interval 25] [--annotate-dir <dir>] [--actors-dir <dir> --shared-actors-cache <series_root>/shared_actor_jpgs]` (or `probe` + `compress-images` + `extract-sheets --compact` individually).
+2. **One-Shot Parallel `stage1-prep` (Optional Raw Subtitles + Probe + Fast Downscaled Scene Cuts + Boundary/Overview Sheets + Image Compression + `_worker_tools.py`)**:
+   - Run `film-narration stage1-prep --video <v> [--raw-subtitles <s.srt> | --subtitles <work_dir>/combined_subtitles.txt] --output-dir <work_dir> [--overview-interval 25] [--annotate-dir <dir>] [--actors-dir <dir> --shared-actors-cache <series_root>/shared_actor_jpgs]` (runs hardware-accelerated downscaled `detect-scenes` in parallel with overview extraction & image compression, and emits `<work_dir>/_worker_tools.py` for zero-approval sandboxed worker checks).
    - Dispatch parallel `Gemini 4 Neon (Low)` visual workers (`≤ 6–8` compact JPEGs each, **no** full raw subtitle dump, and **always attach the lightweight character/actor lookup CSV** to every visual worker including intro/outro checkers) to lock 1-second-accurate hard-exclusion ranges (`--exclude-ranges`), hardcoded-subtitle status, and visual baseline notes in `<work_dir>/visual_notes.md`. Harvest the batch once all sibling workers finish.
 
 ### Stage 2: Plot Analysis (`Gemini 4 Neon (High)`)
@@ -116,16 +116,19 @@ Run `voice-config show` to check the active TTS engine:
      - **Default shard count**: automatically selects **4 shards (`sm-part-1..4`)** when copy `> 3,000` non-whitespace chars (`> 150` expected clips), or **2 shards (`sm-part-1..2`)** otherwise (override explicitly with `--shards 2|4`, `--midpoint`, or `--cut-points`).
      - If Part 1 opening hooks preview later scenes, pre-allocate 2–3 mutually exclusive 4–5s hook windows in the worker briefs so shards never collide.
      - Dispatch `sm-part-1..N` (`Gemini 4 Neon (Medium)`) in parallel with compact briefs pointing to `prompt-templates.md §3`, `<work_dir>/plot_analysis.md`, `<work_dir>/visual_notes.md`, their `subtitles_part{k}.txt`, `copy_part{k}.txt`, `scene_cuts_part{k}.txt`, and `original_sound_ratio`.
-   - Merge, renumber `_id` (`1..N`) + `"播放原片+<_id>"`, enforce hard-exclusion ranges, and validate 100% `OST=0` copy preservation in **one CLI call**:
+   - Merge, renumber `_id` (`1..N`) + `"播放原片+<_id>"`, enforce hard-exclusion ranges + voice-rate freeze-frame pacing guard, validate 100% `OST=0` copy preservation, AND optionally extract + slice Stage 4B verify sheets in **one compound CLI call**:
      ```bash
-     film_narration_cli.py merge-scripts \
+     film-narration merge-scripts \
        --inputs <part1_path> <part2_path> [<part3_path> <part4_path>] \
        --output <work_dir>/script_raw.json \
        --subtitles <work_dir>/combined_subtitles.txt \
        --videos <v1> [v2 ...] \
        --narration-copy <work_dir>/narration_copy.txt \
        --exclude-ranges "<intro/outro ranges>" \
-       --validated-output <work_dir>/script_validated.json
+       --validated-output <work_dir>/script_validated.json \
+       --verify-output-dir <work_dir>/verify_sheets \
+       --slice-output-dir <work_dir> \
+       --max-sheets-per-shard 6
      ```
    - *(Short single-pass episodes)* Dispatch a single `script-matcher` (`Gemini 4 Neon (Medium)`) writing `<work_dir>/script_raw.json`, then run `film_narration_cli.py validate-script --script <work_dir>/script_raw.json --subtitles <work_dir>/combined_subtitles.txt --videos <v1> [v2 ...] --narration-copy <work_dir>/narration_copy.txt --exclude-ranges "<ranges>" --output <work_dir>/script_validated.json`.
 2. **Deterministic Repair (only if `"valid": false`)**:
@@ -170,9 +173,9 @@ Run `voice-config show` to check the active TTS engine:
        --extract --compact
      ```
    - Dispatch parallel `vf-fix-1..N` workers (`Gemini 4 Neon (Low)`, reading only `recheck_shard_k.json` + its `≤ 6–8` JPEGs) with `prompt-templates.md §7` to output `<work_dir>/patch_1.json .. patch_N.json` (proactively splitting dual-beat short close-ups via `replace_with` on Round 1). Harvest the batch once all finish.
-   - Apply all patches, renumber `_id`, re-validate 100% text preservation + exclusions, extract recheck sheets, AND emit lightweight `<work_dir>/verify_sheets_recheck/recheck_slice.json` in **one CLI call**:
+   - Apply all patches, renumber `_id`, emit `<work_dir>/verify_sheets_recheck/id_remap.json` (so `replace_with` splits never cause ghost ID mismatches!), re-validate 100% text preservation + exclusions + pacing, extract recheck sheets, AND emit lightweight `<work_dir>/verify_sheets_recheck/recheck_slice.json` in **one CLI call**:
      ```bash
-     film_narration_cli.py apply-patches \
+     film-narration apply-patches \
        --script <work_dir>/script_validated.json \
        --patches <work_dir>/patch_1.json [<work_dir>/patch_2.json ...] \
        --output <work_dir>/script_raw.json \
@@ -184,7 +187,7 @@ Run `voice-config show` to check the active TTS engine:
        --verify-output-dir <work_dir>/verify_sheets_recheck \
        --compact
      ```
-   - Dispatch a fresh `vf-recheck-final` worker (`Gemini 4 Neon (Low)`) reading **only** `<work_dir>/verify_sheets_recheck/recheck_slice.json` + its `sheet_paths` (~20s) to write `<work_dir>/vf_recheck_final.md`, then finalize with `assemble-vf-report --parts <work_dir>/vf_part_*.md --recheck <work_dir>/vf_recheck_final.md --script <work_dir>/script_validated.json --output <work_dir>/visual_verification.md` until **100% (`N/N`) pass**.
+   - Dispatch a fresh `vf-recheck-final` worker (`Gemini 4 Neon (Low)`) reading **only** `<work_dir>/verify_sheets_recheck/recheck_slice.json` + its `sheet_paths` (~20s) to write `<work_dir>/vf_recheck_final.md`, then finalize with `film-narration assemble-vf-report --parts <work_dir>/vf_part_*.md --id-map <work_dir>/verify_sheets_recheck/id_remap.json --recheck <work_dir>/vf_recheck_final.md --script <work_dir>/script_validated.json --output <work_dir>/visual_verification.md` until **100% (`N/N`) pass** (always pass `--id-map` after `apply-patches` so `replace_with` splits never create ghost mismatches!).
 5. **Human Checkpoint 3**: Show the validated clip count, visual verification pass status (`N/N` PASS), estimated duration, OST ratio, clickable links to `<work_dir>/script_validated.json` and `<work_dir>/visual_verification.md`, and active voice configuration (`voice-config show`). Offer `test-tts` preview if desired.
 
 ### Stage 5: Render Final Video & Zero-Image Post-Render Verification (`render-qa`)
@@ -201,12 +204,12 @@ Run `voice-config show` to check the active TTS engine:
      --aspect <16:9|9:16|1:1> \
      --quality <480p|576p|720p|1080p|1440p|2160p> \
      [--video-y <px>] [--font-size 0] [--subtitle-mask] [--bgm-file <path>] \
-     [--single-pass] \
+     [--two-pass] [--save-series-profile <series_root>/<drama_name>_series_profile.json] \
      [--reuse-tts-script <prev_script.json> --reuse-tts-dir <prev_work>/tts_audio] \
      --qa-output-dir <work_dir>/verify_render \
      --compact
    ```
-   - `--single-pass` is an **explicit opt-in** flag (when no BGM is used, burns per-clip subtitles directly in a single encode pass to save ~30s and avoid secondary compression; default omits `--single-pass` and preserves `merged_raw.mp4` for instant subtitle re-burn).
+   - When no BGM is used, **single-pass parallel per-clip subtitle burn-in is enabled by default** (eliminates the ~100s serial Pass-2 re-encode and secondary H.264 compression; pass `--two-pass` only if you want `merged_raw.mp4` preserved for subtitle re-burn). Pass `--save-series-profile` to persist series defaults in the same CLI call.
    - On iterative fixes (`v2`, `v3`, ...), **never overwrite** prior output files; use a new output filename and pass `--reuse-tts-script` + `--reuse-tts-dir` to reuse unchanged TTS audio with zero extra API calls.
    - *(Standalone QA for already-rendered videos)* Run `film_narration_cli.py stage5-qa --video <work_dir>/final_narration.mp4 --output-dir <work_dir>/verify_render` (auto-discovers `render_build/render_manifest.json` or `render_*/render_manifest.json`).
 2. **Mandatory Post-Render Verification Gate (`sync_audit` + `render-qa` Worker)**:
