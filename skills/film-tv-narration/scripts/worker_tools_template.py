@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-WORKER_TOOLS_VERSION = "2.4.0"
+WORKER_TOOLS_VERSION = "2.5.0"
 _EXPECTED_CPS_AT_1_2X = 5.65
 _P10_SAFE_CPS_AT_1_2X = 4.85
 _P10_FREEZE_RATIO_LIMIT = 1.50
@@ -1034,6 +1034,41 @@ def _compute_elastic_shard_count(total_sheets: int, max_sheets: int = 6, max_wor
     return min(batches * workers, balanced)
 
 
+def _classify_vf_shard_difficulty(shard_clips: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Classify Stage 4B visual verification shard difficulty for adaptive Claude Sonnet 5.5 thinking routing."""
+    reasons: List[str] = []
+    ost0_total = 0
+    short_ost0 = 0
+    non_monotonic_jumps = 0
+    prev_by_vid: Dict[int, int] = {}
+    for clip in shard_clips:
+        vid = int(clip.get("video_id", 1) or 1)
+        try:
+            s_ms, e_ms = _parse_script_range_ms(clip.get("timestamp", ""))
+        except Exception:
+            continue
+        if vid in prev_by_vid and s_ms + 500 < prev_by_vid[vid]:
+            non_monotonic_jumps += 1
+        prev_by_vid[vid] = max(prev_by_vid.get(vid, 0), e_ms)
+        if int(clip.get("OST", 0)) == 0:
+            ost0_total += 1
+            if (e_ms - s_ms) < 2500:
+                short_ost0 += 1
+    short_ratio = (short_ost0 / ost0_total) if ost0_total > 0 else 0.0
+    if non_monotonic_jumps >= 3:
+        reasons.append(f"non_monotonic_jumps={non_monotonic_jumps}")
+    if ost0_total >= 5 and short_ratio >= 0.35:
+        reasons.append(f"short_ost0_ratio={short_ratio:.2f}")
+    is_high = bool(reasons)
+    thinking = "High" if is_high else "Medium"
+    return {
+        "difficulty": "high" if is_high else "medium",
+        "recommended_thinking": thinking,
+        "recommended_model": f"Claude Sonnet 5.5 ({thinking})",
+        "difficulty_reasons": reasons or ["standard_scene_verification"],
+    }
+
+
 def cmd_slice_verify(args: argparse.Namespace) -> None:
     script_path = Path(args.script).expanduser().resolve()
     if not script_path.exists():
@@ -1091,9 +1126,10 @@ def cmd_slice_verify(args: argparse.Namespace) -> None:
                         shard_cids.append(cid)
                         covered_ids.add(cid)
             shard_clips = [by_id[cid] for cid in shard_cids]
+            diff_meta = _classify_vf_shard_difficulty(shard_clips)
             slice_path = out_dir / f"vf_slice_{shard_idx}.json"
-            slice_path.write_text(json.dumps({"shard_id": shard_idx, "sheet_paths": sheet_paths_str, "clip_ids": shard_cids, "clips": shard_clips}, ensure_ascii=False, indent=2), encoding="utf-8")
-            shards.append({"shard_id": shard_idx, "slice_json": str(slice_path), "clip_count": len(shard_clips), "clip_ids": shard_cids, "sheet_count": len(sheet_paths_str), "sheets": sheet_paths_str})
+            slice_path.write_text(json.dumps({"shard_id": shard_idx, "sheet_paths": sheet_paths_str, "clip_ids": shard_cids, **diff_meta, "clips": shard_clips}, ensure_ascii=False, indent=2), encoding="utf-8")
+            shards.append({"shard_id": shard_idx, "slice_json": str(slice_path), "clip_count": len(shard_clips), "clip_ids": shard_cids, "sheet_count": len(sheet_paths_str), "sheets": sheet_paths_str, **diff_meta})
             cursor += count
         missing_ids = sorted(set(by_id.keys()) - covered_ids)
         if missing_ids:
@@ -1114,10 +1150,11 @@ def cmd_slice_verify(args: argparse.Namespace) -> None:
         clip_start = cursor * clips_per_sheet
         clip_end = len(script_items) if shard_idx == shard_count else min(len(script_items), (cursor + count) * clips_per_sheet)
         shard_clips = script_items[clip_start:clip_end]
+        diff_meta = _classify_vf_shard_difficulty(shard_clips)
         slice_path = out_dir / f"vf_slice_{shard_idx}.json"
         sheet_paths_str = [str(s) for s in shard_sheets]
-        slice_path.write_text(json.dumps({"shard_id": shard_idx, "sheet_paths": sheet_paths_str, "clip_ids": [int(c.get("_id", 0)) for c in shard_clips], "clips": shard_clips}, ensure_ascii=False, indent=2), encoding="utf-8")
-        shards.append({"shard_id": shard_idx, "slice_json": str(slice_path), "clip_count": len(shard_clips), "clip_ids": [int(c.get("_id", 0)) for c in shard_clips], "sheet_count": len(shard_sheets), "sheets": sheet_paths_str})
+        slice_path.write_text(json.dumps({"shard_id": shard_idx, "sheet_paths": sheet_paths_str, "clip_ids": [int(c.get("_id", 0)) for c in shard_clips], **diff_meta, "clips": shard_clips}, ensure_ascii=False, indent=2), encoding="utf-8")
+        shards.append({"shard_id": shard_idx, "slice_json": str(slice_path), "clip_count": len(shard_clips), "clip_ids": [int(c.get("_id", 0)) for c in shard_clips], "sheet_count": len(shard_sheets), "sheets": sheet_paths_str, **diff_meta})
         cursor += count
     _emit({"status": "ok", "script": str(script_path), "total_clips": len(script_items), "total_sheets": total_sheets, "shard_count": len(shards), "manifest_driven": False, "shards": shards})
 

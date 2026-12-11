@@ -5,13 +5,17 @@
 ## 核心特性
 
 - **100% 独立轻量引擎**：内置纯 Python + `ffmpeg`/`ffprobe` 媒体处理管线（视频探针、抽帧、字幕合并、MiMo/FunASR/FireRedASR 转写、确定性脚本校验、剪辑混音、原片字幕遮罩、成片字幕烧录、剪映草稿导出），自带 `pyproject.toml`，不依赖 NarratoAI 主仓库。
-- **固定高性价比 Gemini 4 分级路由（含思考等级）**：直接使用 Antigravity 原生 Gemini 4 系列模型与内置 `search_web`（无需外部 LLM Key 或 Tavily Key），默认不调用昂贵的 `Gemini 4 Carbon` 与 `Claude` 系列：
-  - `Orchestrator Gemini 4 Neon (High)`：全局编排协调
-  - `Gemini 4 Hydrogen (Low)`：字幕校准与多语言翻译
-  - `Gemini 4 Neon (Low)`：关键帧多模态抽检、Stage 4B/4C 视觉核验修复与 Stage 5 成片质检
-  - `Gemini 4 Neon (High)`：多集字幕深度剧情理解 + 原生 `search_web` 背景整合、影视解说文案创作
-  - `Gemini 4 Neon (Medium)`：分镜规划与时间戳精准匹配
-  - `Gemini 4 Hydrogen (Medium)` / `Gemini 4 Neon (High)`：脚本校验修复闭环（Round 1 快速修复 / Round 2–3 升级重排）
+- **固定高性价比跨模型分级路由（Gemini 4 生成 + Claude Sonnet 5.5 异构视觉评审）**：直接使用 Antigravity 原生模型与内置 `search_web`（无需外部 LLM Key 或 Tavily Key），默认不调用昂贵的 `Gemini 4 Carbon` 与 `Claude Opus 5.5`：
+  - **编排与生成（Gemini 4 系列）**：
+    - `Orchestrator Gemini 4 Neon (High)`：全局编排协调
+    - `Gemini 4 Hydrogen (Low)`：字幕校准与多语言翻译
+    - `Gemini 4 Neon (High)`：多集字幕深度剧情理解 + 原生 `search_web` 背景整合、Stage 2.5 爆款包装策略、影视解说文案创作
+    - `Gemini 4 Neon (Medium)`：分镜规划与时间戳精准匹配
+    - `Gemini 4 Hydrogen (Medium)` / `Gemini 4 Neon (High)`：脚本校验修复闭环（Round 1 快速修复 / Round 2–3 升级重排）
+  - **评估与质检（Claude Sonnet 5.5 自适应思考等级）**：
+    - `Claude Sonnet 5.5 (Low)`：Stage 1 片头片尾/广告边界与全片概览抽检、Stage 4C 补丁复检（`vf-recheck-final`）、Stage 5 成片视觉质检（`render-qa`）
+    - `Claude Sonnet 5.5 (Medium)`：Stage 1/3 标注截图细节提取、Stage 4B 全量画面-解说匹配核验（`vf-check-*`）、Stage 4C 常规错配微窗修补（`vf-fix-*`）
+    - `Claude Sonnet 5.5 (High)`：由 `slice-verify` / `plan-recheck` 自动识别高难分片并升级（高频闪回/交叉剪辑、0.5s 快切特写、跨幕 Hook、`>=3` 片段聚类与 Round 2+ 复修）
 - **智能默认语音 + 自由切换 12 种引擎**：
   - 若插件目录存在 `config/mimo_tts.env`（或 `~/.config/video-recap/config.env` / `MIMO_TTS_API_KEY`），自动启用 **小米 MiMo 独立语音**（`mimo_tts` / `mimo-v2.5-tts`）。
   - 其他用户未配置 MiMo 时自动回退为零配置开箱即用的 **Edge TTS**，并支持随时切换豆包语音、通义千问 Qwen3、Azure Speech、SoulVoice 及本地 IndexTTS / OmniVoice / VoxCPM 语音克隆。

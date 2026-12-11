@@ -1925,6 +1925,65 @@ def _compute_elastic_shard_count(
     return min(batches * workers, balanced)
 
 
+def _classify_vf_shard_difficulty(shard_clips: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Classify Stage 4B visual verification shard difficulty for adaptive Claude Sonnet 5.5 thinking routing."""
+    reasons: List[str] = []
+    ost0_total = 0
+    short_ost0 = 0
+    non_monotonic_jumps = 0
+    prev_by_vid: Dict[int, int] = {}
+    for clip in shard_clips:
+        vid = int(clip.get("video_id", 1) or 1)
+        try:
+            s_ms, e_ms, _ = parse_script_timestamp_range(clip.get("timestamp", ""))
+        except Exception:
+            continue
+        if vid in prev_by_vid and s_ms + 500 < prev_by_vid[vid]:
+            non_monotonic_jumps += 1
+        prev_by_vid[vid] = max(prev_by_vid.get(vid, 0), e_ms)
+        if int(clip.get("OST", 0)) == 0:
+            ost0_total += 1
+            if (e_ms - s_ms) < 2500:
+                short_ost0 += 1
+    short_ratio = (short_ost0 / ost0_total) if ost0_total > 0 else 0.0
+    if non_monotonic_jumps >= 3:
+        reasons.append(f"non_monotonic_jumps={non_monotonic_jumps}")
+    if ost0_total >= 5 and short_ratio >= 0.35:
+        reasons.append(f"short_ost0_ratio={short_ratio:.2f}")
+    is_high = bool(reasons)
+    thinking = "High" if is_high else "Medium"
+    return {
+        "difficulty": "high" if is_high else "medium",
+        "recommended_thinking": thinking,
+        "recommended_model": f"Claude Sonnet 5.5 ({thinking})",
+        "difficulty_reasons": reasons or ["standard_scene_verification"],
+    }
+
+
+def _classify_recheck_shard_difficulty(
+    grp: List[Dict[str, Any]],
+    shard_contexts: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Classify Stage 4C recheck/patching shard difficulty for adaptive Claude Sonnet 5.5 thinking routing."""
+    reasons: List[str] = []
+    if any(float(w.get("interval", 1.5)) <= 0.5 for w in grp):
+        reasons.append("dense_0.5s_window")
+    if any(bool(w.get("custom_window")) for w in grp) or any(int(cid) <= 5 for w in grp for cid in (w.get("clip_ids") or [])):
+        reasons.append("hook_or_custom_window")
+    if any(len(w.get("clip_ids") or []) >= 3 for w in grp):
+        reasons.append("multi_clip_cluster>=3")
+    if any(len(ctx.get("adjustable_neighbors") or []) >= 2 for ctx in shard_contexts):
+        reasons.append("coordinated_neighbor_shift")
+    is_high = bool(reasons)
+    thinking = "High" if is_high else "Medium"
+    return {
+        "difficulty": "high" if is_high else "medium",
+        "recommended_thinking": thinking,
+        "recommended_model": f"Claude Sonnet 5.5 ({thinking})",
+        "difficulty_reasons": reasons or ["standard_micro_window_patch"],
+    }
+
+
 def _slice_verify_sheets(
     *,
     script_items: List[Dict[str, Any]],
@@ -1985,11 +2044,13 @@ def _slice_verify_sheets(
                         shard_cids.append(cid)
                         covered_ids.add(cid)
             shard_clips = [by_id[cid] for cid in shard_cids]
+            diff_meta = _classify_vf_shard_difficulty(shard_clips)
             slice_path = out_dir / f"vf_slice_{shard_idx}.json"
             slice_payload = {
                 "shard_id": shard_idx,
                 "sheet_paths": sheet_paths_str,
                 "clip_ids": shard_cids,
+                **diff_meta,
                 "clips": shard_clips,
             }
             slice_path.write_text(json.dumps(slice_payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -2001,6 +2062,7 @@ def _slice_verify_sheets(
                     "clip_ids": shard_cids,
                     "sheet_count": len(sheet_paths_str),
                     "sheets": sheet_paths_str,
+                    **diff_meta,
                 }
             )
             cursor += count
@@ -2038,12 +2100,14 @@ def _slice_verify_sheets(
         clip_start = cursor * clips_per_sheet
         clip_end = len(script_items) if shard_idx == shard_count else min(len(script_items), (cursor + count) * clips_per_sheet)
         shard_clips = script_items[clip_start:clip_end]
+        diff_meta = _classify_vf_shard_difficulty(shard_clips)
         slice_path = out_dir / f"vf_slice_{shard_idx}.json"
         sheet_paths_str = [str(s) for s in shard_sheets]
         slice_payload = {
             "shard_id": shard_idx,
             "sheet_paths": sheet_paths_str,
             "clip_ids": [int(c.get("_id", 0)) for c in shard_clips],
+            **diff_meta,
             "clips": shard_clips,
         }
         slice_path.write_text(json.dumps(slice_payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -2055,6 +2119,7 @@ def _slice_verify_sheets(
                 "clip_ids": [int(c.get("_id", 0)) for c in shard_clips],
                 "sheet_count": len(shard_sheets),
                 "sheets": sheet_paths_str,
+                **diff_meta,
             }
         )
         cursor += count
@@ -2628,10 +2693,12 @@ def cmd_plan_recheck(args: argparse.Namespace) -> None:
             shard_cids.extend(w["clip_ids"])
             shard_sheets.extend(w.get("sheets", []))
             shard_contexts.append(window_contexts[w["name"]])
+        diff_meta = _classify_recheck_shard_difficulty(grp, shard_contexts)
         shard_payload = {
             "shard_id": s_idx,
             "clip_ids": shard_cids,
             "sheet_paths": shard_sheets,
+            **diff_meta,
             "windows": shard_contexts,
         }
         shard_path.write_text(json.dumps(shard_payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -2643,6 +2710,7 @@ def cmd_plan_recheck(args: argparse.Namespace) -> None:
                 "window_names": [w["name"] for w in grp],
                 "sheet_count": len(shard_sheets) if shard_sheets else sum(w.get("estimated_sheets", 1) for w in grp),
                 "sheet_paths": shard_sheets,
+                **diff_meta,
             }
         )
 
@@ -2676,6 +2744,10 @@ def cmd_plan_recheck(args: argparse.Namespace) -> None:
                     "shard_json": s["shard_json"],
                     "clip_ids": s["clip_ids"],
                     "sheet_count": s["sheet_count"],
+                    "difficulty": s["difficulty"],
+                    "recommended_thinking": s["recommended_thinking"],
+                    "recommended_model": s["recommended_model"],
+                    "difficulty_reasons": s["difficulty_reasons"],
                 }
                 for s in shards_out
             ],
