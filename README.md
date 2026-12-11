@@ -54,7 +54,7 @@
 
 ---
 
-## 🏗️ 端到端架构与工作流
+## 📐 端到端架构与工作流
 
 插件采用 **6 阶段流水线 + 3 个可交互人工检查点（Human Checkpoints）**，确保剧情准确、包装吸睛、画面与解说逐帧吻合后再出片：
 
@@ -151,7 +151,7 @@ chmod 600 config/mimo_tts.env
 
 ---
 
-## 🎙️ 12 种 TTS 语音引擎
+## 🎤 12 种 TTS 语音引擎
 
 用户自定义音色配置独立持久化在 `~/.gemini/config/narratoai-film-narration/voice_config.toml`（权限 `0600`），与插件代码完全解耦：
 
@@ -177,7 +177,7 @@ film-narration test-tts --text "试听测试" --output /tmp/preview.mp3
 
 ---
 
-## 🛠️ CLI 工具链与目录结构
+## 🔧 CLI 工具链与目录结构
 
 <details>
 <summary><strong>点击展开：核心 CLI 子命令速览（28+ 个确定性工具）</strong></summary>

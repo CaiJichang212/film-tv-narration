@@ -51,7 +51,7 @@
 
 ---
 
-## 🏗️ Architecture & Workflow
+## 📐 Architecture & Workflow
 
 A **6-stage pipeline with 3 interactive Human Checkpoints** ensures plot fidelity, strong packaging, and frame-accurate narration before final rendering:
 
@@ -141,7 +141,7 @@ Simply prompt Antigravity in natural language:
 
 ---
 
-## 🎙️ 12 Supported TTS Engines
+## 🎤 12 Supported TTS Engines
 
 Custom voice profiles are persisted independently in `~/.gemini/config/narratoai-film-narration/voice_config.toml` (`chmod 600`):
 
@@ -167,7 +167,7 @@ film-narration test-tts --text "Voice preview test." --output /tmp/preview.mp3
 
 ---
 
-## 🛠️ CLI Toolchain & Repository Structure
+## 🔧 CLI Toolchain & Repository Structure
 
 <details>
 <summary><strong>Click to expand: 28+ Bundled Deterministic CLI Subcommands</strong></summary>
