@@ -291,3 +291,13 @@ def test_p0_1_worker_tools_version_sync_and_phase_b_handoff(tmp_path: Path):
     merged = json.loads((work_dir / "merged.json").read_text(encoding="utf-8"))
     assert [m["_id"] for m in merged] == [1, 2]
     assert merged[1]["narration"] == "播放原片+2"
+
+
+def test_p0_1_version_metadata_aligned():
+    import re
+    plugin_json = json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))
+    pyproject_txt = (PLUGIN_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    m = re.search(r'^version\s*=\s*"([^"]+)"', pyproject_txt, re.M)
+    assert m is not None
+    wt_ver = cli_mod._read_worker_tools_version(WORKER_TOOLS)
+    assert plugin_json["version"] == m.group(1) == wt_ver
