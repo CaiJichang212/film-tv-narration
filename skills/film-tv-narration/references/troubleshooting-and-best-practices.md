@@ -69,9 +69,10 @@ Distilled from real-world end-to-end production runs (including multi-round visu
    - Pass `--qa-output-dir <work_dir>/verify_render` directly to `render` (or run `film_narration_cli.py stage5-qa --video <final.mp4> --output-dir <work_dir>/verify_render` for existing renders) so `sync_audit` verification and 12-frame `OST=0`/`OST=1` QA sheet extraction run in one CLI call.
    - Confirm `sync_audit.passed` is `true` (`av_delta_seconds <= 0.25`, `ost0_tail_gap_over_500ms_count == 0`, `ost0_max_tail_gap_ms` typically `< 100 ms`).
    - Dispatch a fresh, zero-history `render-qa` (`Gemini 4 Neon (Low)`) worker to inspect `verify_render/sheet_*.jpg` (never call `read_file` on images in the Coordinator turn) and confirm CJK glyph rendering, framing/black bars, and subtitle-to-scene alignment.
-4. **Fast, Zero-Waste Re-Renders (`v2`/`v3`)**:
+4. **Fast, Zero-Waste Re-Renders (`v2`/`v3`) & Content-Addressed TTS Cache**:
    - Never overwrite a previous delivery (name iterations `...-v2.mp4`, `...-v3.mp4` with separate `--work-dir render_build_v2`).
-   - Pass `--reuse-tts-script <prev_script.json> --reuse-tts-dir <prev_work>/tts_audio` to reuse unchanged TTS audio files with zero extra API calls.
+   - Prefer `--tts-cache-dir auto` (resolves to shared `<series_dir>/.tts_cache/`) or `--tts-cache-dir <dir>` to cache TTS audio + `.json` duration metadata by `sha256(provider|voice|speed|pitch|normalized_text)`. On `v2`/`v3` partial copy edits, unchanged lines hit the cache instantaneously with zero manual path discovery (and zero `zsh: no matches found` glob failures). Legacy `--reuse-tts-script <prev_script.json> --reuse-tts-dir <prev_work>/tts_audio` remains supported for backward compatibility.
+   - Inspect `render_manifest.json -> telemetry` (`tts_cache_hits`, `tts_cache_misses`, `actual_cps_mean`, `actual_cps_p10`, `ost_ratio_predicted`, `ost_ratio_actual`, `freeze_frame_ids`) and the stderr `[RENDER-SUMMARY]` line after each render to monitor voice speed drift and confirm `freeze_frame_ids == []`.
    - For **subtitle-only or style-only fixes** (font, size, margin) where clips and audio are unchanged, re-burn `narration.ass` directly onto `render_build/merged_raw.mp4` with `-c:a copy` and hardware encoding (~1 min for a 15-min video).
 
 ---
@@ -107,3 +108,54 @@ Distilled from complex multi-timeline episode production (flashbacks + dense cro
    - **Role dictionary on ALL visual workers**: Attach lightweight `_演员角色对照.csv` to every Stage 1 visual worker (including intro/outro boundary checkers) so character names are never misspelled.
    - **Anti-spoiler & real-case compliance**: Never import future-episode plots into current narration; if the user supplies local authoritative real-world case compilations, enforce the 3 compliance redlines (separate fiction from reality, official public pseudonyms/outcomes only with zero actionable details, anchor to statutes/public hotlines).
    - **Manual-note cross-check & timeline math**: When manual notes conflict with on-screen subtitle years/durations, subtitles win; avoid `"镜头正对着..."` fourth-wall wording; avoid verbatim-quoting an `OST=1` line right before the `OST=1` clip.
+
+---
+
+## 6. `v1 → v2` Remake Pre-Flight Checklist
+
+Whenever re-running or remaking an episode from existing Stage 1/2 assets (skipping `stage1-prep`), verify these 4 gates before spawning Stage 2.5–5 workers:
+
+1. **Refresh `<work_dir>/_worker_tools.py` version**:
+   - Old work directories may contain an outdated `_worker_tools.py` missing newer subcommands (`lint-packaging`, `split-episode --packaging`, dual-CPS `check-shard`). `stage1-prep`, `run-state save`, and `split-episode` automatically version-sync `_worker_tools.py` against `WORKER_TOOLS_VERSION`; if starting mid-pipeline, run `python3 <work_dir>/_worker_tools.py --version` or refresh from `worker_tools_template.py`.
+2. **Subtitle offset pre-gate (`SUBTITLE_OFFSET_UNAPPLIED`)**:
+   - Never let Stage 4A workers mentally subtract a known `+5.5s` offset. Before Stage 4A, `split-episode` checks `calibration_report.json` / `stage1_prep_manifest.json`; if `|offset| > 0.5s` is unapplied, re-run with `--apply-offset <sec>` to generate `combined_subtitles_calibrated.txt` automatically.
+3. **Pass `--packaging <work_dir>/packaging.md` to `split-episode`**:
+   - Auto-generates `<work_dir>/shards/hook_brief.md` with the selected title, cover/hook timestamps, opening-15s directives, and `keep_secret` redlines, and attaches it directly to `sm-part-1` so Coordinator does not waste context manually stitching hook windows from 5 files.
+4. **Hardcoded-subtitle mask inheritance & `series_profile.json` protection**:
+   - Always pass `--series-profile <drama>_series_profile.json` and `--tts-cache-dir auto` to `render`. `cmd_render` automatically enables `--subtitle-mask` whenever `visual_verification.md` reports `Hardcoded Subtitles: yes` (unless explicitly overridden with `--allow-no-subtitle-mask`), and `series_profile.json` uses tri-state boolean merging so omitted flags never clobber a confirmed `subtitle_mask_enabled: true`.
+
+---
+
+## 7. Stage 4C Cross-Act Cold-Hook Targeted Extraction SOP
+
+Opening cold-hook clips (`_id=1..5`) frequently preview scenes from mid- or late-episode acts. When a Hook clip fails Stage 4B visual verification because it points to the wrong act/location:
+
+1. **Do NOT blindly expand `±15s` around the wrong timestamp**:
+   - Expanding around a wrong-act timestamp (e.g. hospital `00:07:24 ± 15s` when the narration describes a beach scene at `00:19:35`) wastes an entire Stage 4C round and forces a costly Round 2.
+2. **Anchor the real plot window first**:
+   - Look up the target scene's true timestamp in `plot_analysis.md`, `shards/hook_brief.md`, or `combined_subtitles.txt`. Note that `plan-recheck` automatically emits `hook_window_warning` when an early clip (`_id <= 5` or `hook_clip: true`) is scheduled for recheck without a custom window.
+3. **Pass `--custom-window <id>:<start>-<end>` to `plan-recheck`**:
+   - Example: `film-narration plan-recheck ... --custom-window 3:00:19:20-00:19:50 --extract --compact`.
+   - `plan-recheck` uses LPT bin packing (`max_workers=6`, spread `<= 2` sheets) and shrinks `pad <= 10s` whenever `interval <= 1.0`, converging Stage 4C in a single round.
+
+---
+
+## 8. 15 Production Failure Patterns & Standard Fixes (E01–E15)
+
+| ID | Failure Pattern | Root Cause | Standard Fix (SOP) |
+| :--- | :--- | :--- | :--- |
+| **E01** | `film-narration` fails with `Operation not permitted` in macOS sandbox | `.venv` lives outside the video workspace; full paths / `;` chains break prefix auto-approval | Run pure-stdlib subcommands via `python3 <work_dir>/_worker_tools.py`; invoke media/network CLI strictly with bare `film-narration <subcmd>` |
+| **E02** | `audit-copy --forbid a b c` exits with code 2 | Legacy single-string `--forbid`/`--require` rejected space-separated tokens | Both CLI and `_worker_tools.py` now accept `nargs="+"` with comma/Chinese-comma/space splitting |
+| **E03** | `ls <prev_work>/*tts*` fails with `zsh: no matches found` | TTS files live inside `render_<hash>/tts_audio/`, not top-level `<work_dir>` | Use `--tts-cache-dir auto` (content-addressed sha256 cache) or read `render_manifest.json` |
+| **E04** | Remake work dir lacks new `_worker_tools.py` subcommands | Stale `_worker_tools.py` left over from earlier plugin version | Auto-synced via `WORKER_TOOLS_VERSION` on `stage1-prep` / `run-state save` / `split-episode` |
+| **E05** | Corrupted compound shell commands (`;`, placeholder paths) at high context | Manual shell chaining under high turn count | Never chain `;` commands; invoke single dedicated CLI subcommands |
+| **E06** | `packager` reads `_worker_tools.py` source or fails strict `drama_name in title` | Unnormalized episode suffix in `drama_name` and missing inline linter rules | `packaging_linter.py` normalizes core drama name; prompt template inlines linter rules and forbids reading `_worker_tools.py` |
+| **E07** | `copywriter` first draft overshoots target chars by +40%–50% | Total char target without per-paragraph budget anchors | Enforce `0.95×T` draft budget with per-section caps (`<= 300` chars/section) in `prompt-templates.md` |
+| **E08** | Uncalibrated `+5.5s` subtitle offset causes LLM mental math & ~10% visual mismatch | Remake skipped Stage 1 without verifying offset application | `split-episode` enforces `SUBTITLE_OFFSET_UNAPPLIED` gate; pass `--apply-offset <sec>` |
+| **E09** | `sm-part-k` rewrites entire 71-clip JSON just to bump OST by 4.7% | Misinterpreting global 30% target as a rigid per-shard rule | Per-shard OST tolerance band is `24%–36%` (`ost_status: OK`); only localized `edit_file` allowed |
+| **E10** | 38 Stage 4B sheets split into 7 shards, forcing a 1-worker Batch 2 (+58s) | Fixed `ceil(N / 6)` ignored `max_workers=6` soft cap | `slice-verify` elastic packing (`--max-workers 6 --soft-max-sheets 8`) packs `<= 48` sheets into 1 batch |
+| **E11** | Stage 4C `vf-fix` bins skew to `[8,8,8,8,13,15]` (+68s straggler) | Repeatedly merging smallest two bins created oversized tail bins | `plan-recheck` uses LPT packing (spread `<= 2` sheets) and caps `pad <= 10s` for `interval <= 1.0` |
+| **E12** | Stage 4C Round 2 triggered by wrong-act Hook search & cameo credit cards | Blind `±15s` expansion on Hook clips; unflagged cameo credit subtitles | Use `--custom-window` + `shards/hook_brief.md`; `split-episode` & `validate-script` flag `CAMEO_CREDIT_OVERLAP` |
+| **E13** | Slow-tail TTS sentence triggers `tpad` freeze-frame; 54–73 `heavy_trim` inflates OST +5% | Single mean CPS (`5.52`) missed `p10` slow tail (`4.79–5.00`) | Dual-CPS validation (`p10_safe_cps > 1.50x` Error, `OVERLONG_SOURCE_TRIM` warning, post-trim OST estimate) + `render_manifest.json` telemetry |
+| **E14** | Episode rendered without `--subtitle-mask` and clobbered `series_profile.json` | Omitted CLI flag defaulted to `false` and overwrote shared profile | `cmd_render` auto-enables mask on `Hardcoded Subtitles: yes`; `series_profile.json` uses tri-state safe merge |
+| **E15** | 30-turn `[plan review due]` & 150k context blowup on parallel worker wakeups | Coordinator called `read_board`/`update_steps` on every single `[done]` wakeup | Silent Batch Convergence Protocol: wait silently until the final sibling in a batch finishes; keep Phase B `< 20` turns and `< 90k` tokens |

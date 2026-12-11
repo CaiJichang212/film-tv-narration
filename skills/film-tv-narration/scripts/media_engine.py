@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -14,6 +15,7 @@ import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -1776,6 +1778,209 @@ def _render_single_clip(
     }
 
 
+def compute_tts_cache_key(
+    provider: str,
+    voice: str,
+    speed: float,
+    pitch: Any,
+    text: str,
+) -> str:
+    """Compute deterministic sha256 content-addressed TTS cache key."""
+    norm_provider = str(provider or "").strip().lower()
+    norm_voice = str(voice or "").strip()
+    try:
+        norm_speed = f"{float(speed):.3f}"
+    except (TypeError, ValueError):
+        norm_speed = "1.000"
+    norm_pitch = str(pitch if pitch is not None else "").strip()
+    norm_text = re.sub(r"\s+", " ", str(text or "").strip())
+    payload = f"{norm_provider}|{norm_voice}|{norm_speed}|{norm_pitch}|{norm_text}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _percentile(sorted_vals: Sequence[float], q: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return float(sorted_vals[0])
+    pos = max(0.0, min(1.0, float(q))) * (len(sorted_vals) - 1)
+    lo = int(pos)
+    hi = min(len(sorted_vals) - 1, lo + 1)
+    frac = pos - lo
+    return float(sorted_vals[lo]) * (1.0 - frac) + float(sorted_vals[hi]) * frac
+
+
+def _compute_predicted_ost_ratio(script_items: Sequence[Dict[str, Any]]) -> float:
+    ost1_src_ms = 0
+    total_src_ms = 0
+    for item in script_items:
+        ts = str(item.get("timestamp") or "").strip()
+        if not ts:
+            continue
+        try:
+            s_ms, e_ms, _ = parse_script_timestamp_range(ts)
+        except Exception:
+            continue
+        dur_ms = max(0, int(e_ms) - int(s_ms))
+        total_src_ms += dur_ms
+        if int(item.get("OST", 0)) == 1:
+            ost1_src_ms += dur_ms
+    if total_src_ms <= 0:
+        return 0.0
+    return round((ost1_src_ms / float(total_src_ms)) * 100.0, 1)
+
+
+def compute_render_telemetry(
+    script_items: Sequence[Dict[str, Any]],
+    clip_manifest: Sequence[Dict[str, Any]],
+    *,
+    tts_cache_dir: str = "",
+    tts_cache_hits: int = 0,
+    tts_cache_misses: int = 0,
+    tts_reuse_hits: int = 0,
+) -> Dict[str, Any]:
+    """Compute standardized Stage 5 render telemetry for render_manifest.json and speed calibration."""
+    ost0_ms = sum(int(c.get("duration_ms") or 0) for c in clip_manifest if int(c.get("ost", 0)) == 0)
+    ost1_ms = sum(int(c.get("duration_ms") or 0) for c in clip_manifest if int(c.get("ost", 0)) == 1)
+    total_ms = max(1, ost0_ms + ost1_ms)
+    ost_ratio_actual = round((ost1_ms / float(total_ms)) * 100.0, 1) if (ost0_ms + ost1_ms) > 0 else 0.0
+    ost_ratio_predicted = _compute_predicted_ost_ratio(script_items)
+
+    cps_vals: List[float] = []
+    freeze_frame_ids: List[int] = []
+    for c in clip_manifest:
+        if int(c.get("ost", 0)) != 0:
+            continue
+        if int(c.get("freeze_pad_ms") or 0) > 50:
+            freeze_frame_ids.append(int(c.get("_id", 0)))
+        tts_ms = int(c.get("tts_dur_ms") or 0)
+        non_ws_chars = len(re.sub(r"\s+", "", str(c.get("narration") or "")))
+        if tts_ms > 0 and non_ws_chars > 0:
+            cps_vals.append(non_ws_chars / (tts_ms / 1000.0))
+
+    cps_vals.sort()
+    actual_cps_mean = round(sum(cps_vals) / len(cps_vals), 2) if cps_vals else 0.0
+    actual_cps_p10 = round(_percentile(cps_vals, 0.10), 2) if cps_vals else 0.0
+
+    return {
+        "tts_cache_dir": str(tts_cache_dir) if tts_cache_dir else "",
+        "tts_cache_hits": int(tts_cache_hits),
+        "tts_cache_misses": int(tts_cache_misses),
+        "tts_reuse_hits": int(tts_reuse_hits),
+        "actual_cps_mean": actual_cps_mean,
+        "actual_cps_p10": actual_cps_p10,
+        "ost_ratio_predicted": ost_ratio_predicted,
+        "ost_ratio_actual": ost_ratio_actual,
+        "freeze_frame_ids": freeze_frame_ids,
+    }
+
+
+def inspect_tts_cache_coverage(
+    script_items: Sequence[Dict[str, Any]],
+    *,
+    tts_cache_dir: str | Path = "",
+    tts_cache_identity: Optional[Dict[str, Any]] = None,
+    reuse_tts_map: Optional[Dict[str, Path]] = None,
+) -> Dict[str, Any]:
+    """Dry-run inspection of content-addressed TTS cache & legacy reuse map coverage."""
+    cache_root = Path(tts_cache_dir).expanduser().resolve() if tts_cache_dir else None
+    ident = dict(tts_cache_identity or {})
+    provider = str(ident.get("provider") or "")
+    voice = str(ident.get("voice") or "")
+    speed = float(ident.get("speed") if ident.get("speed") is not None else 1.0)
+    pitch = ident.get("pitch") if ident.get("pitch") is not None else ""
+
+    ost0_total = 0
+    hits = 0
+    misses = 0
+    reuse_hits = 0
+    for item in script_items:
+        if int(item.get("OST", 0)) != 0:
+            continue
+        ost0_total += 1
+        nar_text = str(item.get("narration") or "").strip()
+        matched = False
+        if cache_root is not None and nar_text:
+            ckey = compute_tts_cache_key(provider, voice, speed, pitch, nar_text)
+            caudio = cache_root / f"{ckey}.mp3"
+            if caudio.exists() and caudio.stat().st_size > 0:
+                hits += 1
+                matched = True
+        if not matched and reuse_tts_map:
+            reused = reuse_tts_map.get(nar_text)
+            if reused and Path(reused).exists() and Path(reused).stat().st_size > 0:
+                hits += 1
+                reuse_hits += 1
+                matched = True
+        if not matched:
+            misses += 1
+
+    return {
+        "tts_cache_dir": str(cache_root) if cache_root else "",
+        "ost0_clip_count": ost0_total,
+        "tts_cache_hits": hits,
+        "tts_cache_misses": misses,
+        "tts_reuse_hits": reuse_hits,
+        "hit_rate_percent": round((hits / float(ost0_total)) * 100.0, 1) if ost0_total > 0 else 0.0,
+        "ost_ratio_predicted": _compute_predicted_ost_ratio(script_items),
+    }
+
+
+def _write_tts_cache_entry(
+    cache_root: Path,
+    cache_key: str,
+    audio_src: Path,
+    *,
+    provider: str,
+    voice: str,
+    speed: float,
+    pitch: Any,
+    text: str,
+    tts_raw_unscaled: bool,
+) -> None:
+    if not audio_src.exists() or audio_src.stat().st_size <= 0:
+        return
+    cache_root.mkdir(parents=True, exist_ok=True)
+    cache_audio = cache_root / f"{cache_key}.mp3"
+    cache_meta = cache_root / f"{cache_key}.json"
+    tmp_audio = cache_root / f".{cache_key}.{os.getpid()}.{time.monotonic_ns()}.tmp.mp3"
+    try:
+        shutil.copy2(audio_src, tmp_audio)
+        os.replace(tmp_audio, cache_audio)
+    except Exception:
+        if tmp_audio.exists():
+            try:
+                tmp_audio.unlink()
+            except OSError:
+                pass
+        return
+    try:
+        dur_sec = round(float(probe_media_duration(cache_audio)), 3)
+    except Exception:
+        dur_sec = 0.0
+    meta_payload = {
+        "key": cache_key,
+        "provider": str(provider or ""),
+        "voice": str(voice or ""),
+        "speed": float(speed),
+        "pitch": str(pitch if pitch is not None else ""),
+        "text": str(text or ""),
+        "duration_seconds": dur_sec,
+        "tts_raw_unscaled": bool(tts_raw_unscaled),
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    tmp_meta = cache_root / f".{cache_key}.{os.getpid()}.{time.monotonic_ns()}.tmp.json"
+    try:
+        tmp_meta.write_text(json.dumps(meta_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_meta, cache_meta)
+    except Exception:
+        if tmp_meta.exists():
+            try:
+                tmp_meta.unlink()
+            except OSError:
+                pass
+
+
 def render_narration_video(
     *,
     script_items: Sequence[Dict[str, Any]],
@@ -1797,6 +2002,8 @@ def render_narration_video(
     no_upscale: bool = False,
     video_y: Optional[int] = None,
     reuse_tts_map: Optional[Dict[str, Path]] = None,
+    tts_cache_dir: str | Path = "",
+    tts_cache_identity: Optional[Dict[str, Any]] = None,
     qa_output_dir: str = "",
     qa_sample_count: int = 12,
     tts_workers: int = 8,
@@ -1860,13 +2067,36 @@ def render_narration_video(
     )
 
     # Stage A + B (Pipeline Overlap): OST=1 and cached-TTS clips render immediately while fresh TTS streams into clip_pool
+    cache_root: Optional[Path] = Path(tts_cache_dir).expanduser().resolve() if tts_cache_dir else None
+    if cache_root is not None:
+        cache_root.mkdir(parents=True, exist_ok=True)
+    _ropts = dict(render_options or {})
+    _ident = dict(tts_cache_identity or {})
+    cache_provider = str(_ident.get("provider") or _ropts.get("tts_engine") or "")
+    cache_voice = str(_ident.get("voice") or _ropts.get("voice_name") or "")
+    cache_speed = float(
+        _ident.get("speed")
+        if _ident.get("speed") is not None
+        else (_ropts.get("voice_rate") if _ropts.get("voice_rate") is not None else 1.0)
+    )
+    cache_pitch = (
+        _ident.get("pitch")
+        if _ident.get("pitch") is not None
+        else (_ropts.get("voice_pitch") if _ropts.get("voice_pitch") is not None else "")
+    )
+    raw_unscaled_flag = bool(abs(float(tts_atempo_rate) - 1.0) > 0.01)
+
+    tts_cache_hits = 0
+    tts_cache_misses = 0
+    tts_reuse_hits = 0
+
     t_pool_start = time.monotonic()
     clip_results: List[Dict[str, Any]] = []
     if script_items:
         with ThreadPoolExecutor(max_workers=resolved_tts_workers) as tts_pool, ThreadPoolExecutor(
             max_workers=resolved_clip_workers
         ) as clip_pool:
-            pending_tts: Dict[Any, Tuple[int, Dict[str, Any], str]] = {}
+            pending_tts: Dict[Any, Tuple[int, Dict[str, Any], str, str, str, Path]] = {}
             clip_futures: List[Any] = []
 
             def _submit_clip(idx_val: int, it_val: Dict[str, Any], src_v: str, atempo_r: float) -> None:
@@ -1895,20 +2125,69 @@ def render_narration_video(
                 if int(item.get("OST", 0)) == 0:
                     nar_text = str(item.get("narration") or "").strip()
                     target_tts = audio_dir / f"tts_{idx:04d}.mp3"
+                    cache_key = (
+                        compute_tts_cache_key(cache_provider, cache_voice, cache_speed, cache_pitch, nar_text)
+                        if (cache_root is not None and nar_text)
+                        else ""
+                    )
+                    cached_audio = (cache_root / f"{cache_key}.mp3") if (cache_root is not None and cache_key) else None
+                    if cached_audio is not None and cached_audio.exists() and cached_audio.stat().st_size > 0:
+                        if cached_audio.resolve() != target_tts.resolve():
+                            shutil.copy2(cached_audio, target_tts)
+                        cached_unscaled = raw_unscaled_flag
+                        cached_meta = cache_root / f"{cache_key}.json"
+                        if cached_meta.exists():
+                            try:
+                                meta_obj = json.loads(cached_meta.read_text(encoding="utf-8"))
+                                if "tts_raw_unscaled" in meta_obj:
+                                    cached_unscaled = bool(meta_obj["tts_raw_unscaled"])
+                            except Exception:
+                                pass
+                        tts_cache_hits += 1
+                        _submit_clip(idx, item, src_video, tts_atempo_rate if cached_unscaled else 1.0)
+                        continue
+
                     reused_src = (reuse_tts_map or {}).get(nar_text)
                     if reused_src and Path(reused_src).exists() and Path(reused_src).stat().st_size > 0:
                         if Path(reused_src).resolve() != target_tts.resolve():
                             shutil.copy2(reused_src, target_tts)
+                        if cache_root is not None and cache_key:
+                            _write_tts_cache_entry(
+                                cache_root,
+                                cache_key,
+                                target_tts,
+                                provider=cache_provider,
+                                voice=cache_voice,
+                                speed=cache_speed,
+                                pitch=cache_pitch,
+                                text=nar_text,
+                                tts_raw_unscaled=reuse_tts_unscaled,
+                            )
+                        tts_cache_hits += 1
+                        tts_reuse_hits += 1
                         _submit_clip(idx, item, src_video, tts_atempo_rate if reuse_tts_unscaled else 1.0)
                     else:
+                        tts_cache_misses += 1
                         fut = tts_pool.submit(tts_synthesizer, nar_text, target_tts)
-                        pending_tts[fut] = (idx, item, src_video)
+                        pending_tts[fut] = (idx, item, src_video, cache_key, nar_text, target_tts)
                 else:
                     _submit_clip(idx, item, src_video, 1.0)
 
             for tts_fut in as_completed(pending_tts):
                 tts_fut.result()
-                idx_val, it_val, src_v = pending_tts[tts_fut]
+                idx_val, it_val, src_v, ckey, ntext, t_path = pending_tts[tts_fut]
+                if cache_root is not None and ckey:
+                    _write_tts_cache_entry(
+                        cache_root,
+                        ckey,
+                        t_path,
+                        provider=cache_provider,
+                        voice=cache_voice,
+                        speed=cache_speed,
+                        pitch=cache_pitch,
+                        text=ntext,
+                        tts_raw_unscaled=raw_unscaled_flag,
+                    )
                 _submit_clip(idx_val, it_val, src_v, tts_atempo_rate)
 
             clip_results = [fut.result() for fut in clip_futures]
@@ -2181,19 +2460,39 @@ def render_narration_video(
         timings_sec["qa_extract"] = round(time.monotonic() - t_qa_start, 2)
         timings_sec["total"] = round(time.monotonic() - t_render_start, 2)
 
+    telemetry = compute_render_telemetry(
+        script_items,
+        clip_manifest,
+        tts_cache_dir=str(cache_root) if cache_root is not None else "",
+        tts_cache_hits=tts_cache_hits,
+        tts_cache_misses=tts_cache_misses,
+        tts_reuse_hits=tts_reuse_hits,
+    )
+    final_duration_sec = round(fmt_dur or probe_media_duration(out_video), 3)
+    telemetry_summary = (
+        f"[RENDER-SUMMARY] clips={len(clip_manifest)} dur={final_duration_sec:.1f}s "
+        f"tts_cache={tts_cache_hits}/{tts_cache_hits + tts_cache_misses} "
+        f"cps(mean={telemetry['actual_cps_mean']:.2f}, p10={telemetry['actual_cps_p10']:.2f}) "
+        f"ost(pred={telemetry['ost_ratio_predicted']:.1f}%, actual={telemetry['ost_ratio_actual']:.1f}%) "
+        f"freeze={len(telemetry['freeze_frame_ids'])} heavy_trim={heavy_trim_count} mask={subtitle_mask_enabled}"
+    )
+    print(telemetry_summary, file=sys.stderr)
+
     manifest_path.write_text(
         json.dumps(
             {
                 "video_path": str(out_video),
                 "subtitle_path": str(srt_path),
                 "ass_path": str(ass_path),
-                "duration_seconds": round(fmt_dur or probe_media_duration(out_video), 3),
+                "duration_seconds": final_duration_sec,
                 "resolution": f"{width}x{height}",
                 "font_size_effective": resolved_fs,
                 "render_options": persisted_options,
                 "summary": summary_stats,
                 "sync_audit": sync_audit,
                 "pacing_audit": pacing_audit,
+                "telemetry": telemetry,
+                "telemetry_summary": telemetry_summary,
                 "timings_sec": timings_sec,
                 "clips": clip_manifest,
             },
@@ -2208,7 +2507,7 @@ def render_narration_video(
         "subtitle_path": str(srt_path),
         "ass_path": str(ass_path),
         "manifest_path": str(manifest_path),
-        "duration_seconds": round(fmt_dur or probe_media_duration(out_video), 3),
+        "duration_seconds": final_duration_sec,
         "resolution": f"{width}x{height}",
         "font_size_effective": resolved_fs,
         "single_pass": single_pass_active,
@@ -2217,6 +2516,8 @@ def render_narration_video(
         "summary": summary_stats,
         "sync_audit": sync_audit,
         "pacing_audit": pacing_audit,
+        "telemetry": telemetry,
+        "telemetry_summary": telemetry_summary,
         "timings_sec": timings_sec,
         "clips": clip_manifest,
     }

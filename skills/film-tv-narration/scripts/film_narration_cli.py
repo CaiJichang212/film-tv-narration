@@ -26,12 +26,14 @@ from media_engine import (  # noqa: E402
     batch_extract_recheck_sheets,
     build_stage5_render_qa,
     compress_images_dir,
+    compute_tts_cache_key,
     detect_scene_cuts,
     detect_srt_audio_offset,
     extract_boundary_prep_sheets,
     extract_contact_sheets,
     extract_frames,
     extract_script_verification_sheets,
+    inspect_tts_cache_coverage,
     probe_video,
     render_narration_video,
 )
@@ -1069,6 +1071,184 @@ def _detect_unapplied_subtitle_offset(
     return None
 
 
+_HOOK_TS_RE = re.compile(r"\b(\d{1,2}:\d{2}:\d{2})\b")
+
+
+def _extract_packaging_hook_brief(packaging_path: Path, out_dir: Path) -> Dict[str, Any]:
+    """Parse packaging.md or packaging_plan.json and write <out_dir>/shards/hook_brief.md for sm-part-1."""
+    raw = packaging_path.read_text(encoding="utf-8")
+    selected_title = ""
+    selected_thumb = ""
+    hook_timestamps: List[str] = []
+    hook_directives: List[str] = []
+    keep_secret: List[str] = []
+
+    def _add_ts(val: Any) -> None:
+        if isinstance(val, (list, tuple)):
+            for x in val:
+                _add_ts(x)
+            return
+        for m in _HOOK_TS_RE.findall(str(val or "")):
+            parts = m.split(":")
+            norm = f"{int(parts[0]):02d}:{int(parts[1]):02d}:{int(parts[2]):02d}"
+            if norm not in hook_timestamps:
+                hook_timestamps.append(norm)
+
+    def _add_secret(val: Any) -> None:
+        if isinstance(val, (list, tuple)):
+            for x in val:
+                _add_secret(x)
+            return
+        for tok in re.split(r"[,，、\n]+", str(val or "")):
+            t = tok.strip().strip("`")
+            if t and t not in keep_secret:
+                keep_secret.append(t)
+
+    parsed_json: Any = None
+    if packaging_path.suffix.lower() == ".json":
+        parsed_json = json.loads(raw)
+    else:
+        stripped = raw.lstrip()
+        if stripped.startswith("{") or stripped.startswith("["):
+            try:
+                parsed_json = json.loads(raw)
+            except Exception:
+                parsed_json = None
+
+    if isinstance(parsed_json, dict):
+        sel = (
+            parsed_json.get("selected_option")
+            or parsed_json.get("selected")
+            or parsed_json.get("recommended")
+            or (
+                parsed_json.get("top_options")[0]
+                if isinstance(parsed_json.get("top_options"), list) and parsed_json.get("top_options")
+                else {}
+            )
+            or {}
+        )
+        if not isinstance(sel, dict):
+            sel = {}
+        selected_title = str(
+            sel.get("title")
+            or sel.get("selected_title")
+            or parsed_json.get("selected_title")
+            or parsed_json.get("title")
+            or ""
+        ).strip()
+        selected_thumb = str(
+            sel.get("thumbnail_text")
+            or sel.get("cover_text")
+            or parsed_json.get("selected_thumbnail_text")
+            or parsed_json.get("thumbnail_text")
+            or ""
+        ).strip()
+        for key in ("hook_timestamps", "suggested_timestamps", "cover_timestamps", "selected_cover_timestamps"):
+            if key in sel:
+                _add_ts(sel.get(key))
+            if key in parsed_json:
+                _add_ts(parsed_json.get(key))
+        for key in ("hook_anchor", "opening_hook", "hook_directive", "hook_directives", "hook_instruction", "hook_formula"):
+            for container in (sel, parsed_json):
+                val = container.get(key)
+                if isinstance(val, str) and val.strip():
+                    if val.strip() not in hook_directives:
+                        hook_directives.append(val.strip())
+                    _add_ts(val)
+                elif isinstance(val, list):
+                    for item in val:
+                        s = str(item or "").strip()
+                        if s and s not in hook_directives:
+                            hook_directives.append(s)
+                        _add_ts(s)
+                elif isinstance(val, dict):
+                    for dk, dv in val.items():
+                        s = f"{dk}: {dv}"
+                        if s not in hook_directives:
+                            hook_directives.append(s)
+                        _add_ts(dv)
+        for key in ("keep_secret", "spoiler_redlines"):
+            if key in sel:
+                _add_secret(sel.get(key))
+            if key in parsed_json:
+                _add_secret(parsed_json.get(key))
+    else:
+        for line in raw.splitlines():
+            s = line.strip()
+            m_title = re.match(r"^[-*]?\s*Selected Title\s*[:：]\s*(.+)$", s, re.IGNORECASE)
+            if m_title and not selected_title:
+                selected_title = m_title.group(1).strip().strip("`")
+                continue
+            m_thumb = re.match(r"^[-*]?\s*Selected Thumbnail Text\s*[:：]\s*(.+)$", s, re.IGNORECASE)
+            if m_thumb and not selected_thumb:
+                selected_thumb = m_thumb.group(1).strip().strip("`")
+                continue
+            m_cov = re.match(r"^[-*]?\s*Selected Cover Timestamps\s*[:：]\s*(.+)$", s, re.IGNORECASE)
+            if m_cov:
+                _add_ts(m_cov.group(1))
+                continue
+            m_sec = re.match(r"^[-*]?\s*keep_secret\s*[:：]\s*(.+)$", s, re.IGNORECASE)
+            if m_sec:
+                _add_secret(m_sec.group(1))
+                continue
+
+        # Extract opening-15s Hook section from Markdown
+        in_hook_section = False
+        for line in raw.splitlines():
+            stripped = line.strip()
+            if re.match(r"^#{1,3}\s+", stripped):
+                if re.search(r"(前\s*15\s*秒|Hook|开场钩子|开篇钩子)", stripped, re.IGNORECASE):
+                    in_hook_section = True
+                    continue
+                elif in_hook_section:
+                    break
+            if in_hook_section and stripped and not stripped.startswith("---"):
+                hook_directives.append(stripped)
+                if not re.search(r"(严禁|禁止|禁区|下集预告|切勿|forbid|exclude|avoid)", stripped, re.IGNORECASE):
+                    _add_ts(stripped)
+                if len(hook_directives) >= 12:
+                    break
+
+    shards_dir = out_dir / "shards"
+    shards_dir.mkdir(parents=True, exist_ok=True)
+    brief_path = shards_dir / "hook_brief.md"
+    lines: List[str] = [
+        "# Stage 4A Opening-15s Cold Hook Brief (Auto-Injected for sm-part-1)",
+        "",
+        f"- Source Packaging: `{packaging_path}`",
+    ]
+    if selected_title:
+        lines.append(f"- Selected Title: `{selected_title}`")
+    if selected_thumb:
+        lines.append(f"- Selected Thumbnail Text: `{selected_thumb}`")
+    if hook_timestamps:
+        lines.append("- Suggested Hook / Cover Visual Timestamps: " + ", ".join(f"`{t}`" for t in hook_timestamps))
+    else:
+        lines.append("- Suggested Hook / Cover Visual Timestamps: (none explicitly listed; anchor from opening hook copy)")
+    if keep_secret:
+        lines.append("- Spoiler Redlines (`keep_secret` — do NOT spoil in opening Hook visuals): " + ", ".join(keep_secret[:12]))
+    lines.extend(
+        [
+            "",
+            "## Allocation Rule for `sm-part-1`",
+            "- Claim small dedicated `2.5s–4.5s` sub-windows around the suggested Hook timestamps for opening cold-hook clips (`_id=1..N`).",
+            "- Avoid overlapping with later chronological scenes in `sm-part-2..4`; keep Hook clips strictly non-overlapping.",
+        ]
+    )
+    if hook_directives:
+        lines.extend(["", "## Opening-15s Hook Anchor & Directives"])
+        for d in hook_directives[:12]:
+            lines.append(d if d.startswith(("-", "*", "1.", "2.", "3.")) else f"- {d}")
+    brief_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return {
+        "hook_brief_path": str(brief_path),
+        "selected_title": selected_title,
+        "selected_thumbnail_text": selected_thumb,
+        "hook_timestamps": hook_timestamps,
+        "keep_secret": keep_secret,
+    }
+
+
 def cmd_split_episode(args: argparse.Namespace) -> None:
     sub_path = Path(args.subtitles).expanduser().resolve()
     if not sub_path.exists():
@@ -1121,6 +1301,14 @@ def cmd_split_episode(args: argparse.Namespace) -> None:
     _emit_worker_tools(out_dir)
     if (out_dir.parent / "_worker_tools.py").exists():
         _emit_worker_tools(out_dir.parent)
+
+    hook_brief_info: Optional[Dict[str, Any]] = None
+    packaging_arg = getattr(args, "packaging", "") or ""
+    if packaging_arg:
+        pkg_path = Path(packaging_arg).expanduser().resolve()
+        if not pkg_path.exists():
+            _emit({"status": "error", "message": f"Packaging file not found: {packaging_arg}"}, exit_code=1)
+        hook_brief_info = _extract_packaging_hook_brief(pkg_path, out_dir)
 
     raw_copy = ""
     total_copy_chars = 0
@@ -1230,6 +1418,10 @@ def cmd_split_episode(args: argparse.Namespace) -> None:
         shard_soft = [r for r in soft_exclude_ranges if r["start_ms"] < w_hi_ms and r["end_ms"] > w_lo_ms]
         if shard_soft:
             note += "# Soft exclude (cameo/credits): " + ", ".join(r["range"] for r in shard_soft) + "\n"
+        if k == 0 and hook_brief_info:
+            note += f"# Hook brief (sm-part-1): {hook_brief_info['hook_brief_path']}\n"
+            if hook_brief_info.get("hook_timestamps"):
+                note += "# Suggested hook timestamps: " + ", ".join(hook_brief_info["hook_timestamps"]) + "\n"
         body = "\n\n".join(sub_buckets[k])
         sp.write_text(prefix + note + ("\n" if note and body else "") + body + ("\n" if body else ""), encoding="utf-8")
         sub_paths.append(sp)
@@ -1274,19 +1466,25 @@ def cmd_split_episode(args: argparse.Namespace) -> None:
             entry["copy_chars"] = len(re.sub(r"\s+", "", copy_parts[k]))
         if scene_cut_paths:
             entry["scene_cuts_path"] = scene_cut_paths[k]
+        if k == 0 and hook_brief_info:
+            entry["hook_brief_path"] = hook_brief_info["hook_brief_path"]
+            entry["hook_timestamps"] = hook_brief_info["hook_timestamps"]
         shards_meta.append(entry)
 
     payload: Dict[str, Any] = {
         "status": "ok",
         "shard_count": shard_count,
         "alignment_mode": alignment_mode,
-        "opening_hook_hint": opening_hook_hint,
+        "opening_hook_hint": bool(opening_hook_hint or (hook_brief_info and hook_brief_info.get("hook_timestamps"))),
         "read_buffer_seconds": read_buffer_sec,
         "cut_points_seconds": [round(s, 2) for s in cut_points_sec],
         "total_subtitle_blocks": len(parsed_blocks),
         "soft_exclude_ranges": soft_exclude_ranges,
         "shards": shards_meta,
     }
+    if hook_brief_info:
+        payload["hook_brief_path"] = hook_brief_info["hook_brief_path"]
+        payload["hook_timestamps"] = hook_brief_info["hook_timestamps"]
     if calibrated_sub_path:
         payload["calibrated_subtitles_path"] = calibrated_sub_path
         payload["applied_offset_seconds"] = applied_offset_sec
@@ -3159,6 +3357,31 @@ def _safe_merge_series_profile(
     return merged
 
 
+def _resolve_tts_cache_dir(args: argparse.Namespace, script_path: Path) -> str:
+    raw = str(getattr(args, "tts_cache_dir", "") or "").strip()
+    if raw.lower() in {"none", "off", "false", "0"}:
+        return ""
+    if raw.lower() == "auto":
+        sp = str(getattr(args, "series_profile", "") or getattr(args, "save_series_profile", "") or "").strip()
+        if sp:
+            return str((Path(sp).expanduser().resolve().parent / ".tts_cache").resolve())
+        return str((script_path.parent.parent / ".tts_cache").resolve())
+    if raw:
+        return str(Path(raw).expanduser().resolve())
+    sp = str(getattr(args, "series_profile", "") or "").strip()
+    if sp:
+        sp_path = Path(sp).expanduser().resolve()
+        if sp_path.exists():
+            try:
+                pdata = json.loads(sp_path.read_text(encoding="utf-8"))
+                prof_cache = str(pdata.get("tts_cache_dir") or (pdata.get("render_options") or {}).get("tts_cache_dir") or "").strip()
+                if prof_cache:
+                    return str(Path(prof_cache).expanduser().resolve())
+            except Exception:
+                pass
+    return ""
+
+
 def _run_render_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
     profile_path = Path(args.profile).expanduser().resolve() if args.profile else DEFAULT_PROFILE_PATH
     profile = load_voice_profile(profile_path)
@@ -3227,6 +3450,41 @@ def _run_render_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
 
     mask_info = _resolve_effective_subtitle_mask(args, script_path, work_dir)
     use_single_pass = not bool(getattr(args, "two_pass", False))
+    tts_cache_dir = _resolve_tts_cache_dir(args, script_path)
+    tts_cache_identity = {
+        "provider": engine_id,
+        "voice": voice_name,
+        "speed": rate,
+        "pitch": pitch,
+    }
+
+    if bool(getattr(args, "dry_run", False)):
+        cache_cov = inspect_tts_cache_coverage(
+            script_items,
+            tts_cache_dir=tts_cache_dir,
+            tts_cache_identity=tts_cache_identity,
+            reuse_tts_map=reuse_tts_map or None,
+        )
+        return {
+            "dry_run": True,
+            "script_path": str(script_path),
+            "video_paths": video_paths,
+            "output_video_path": str(output_video),
+            "work_dir": str(work_dir),
+            "tts_engine": engine_id,
+            "voice_name": voice_name,
+            "voice_rate": rate,
+            "voice_pitch": pitch,
+            "single_pass": use_single_pass,
+            "clip_count": len(script_items),
+            "ost0_clip_count": cache_cov["ost0_clip_count"],
+            "ost1_clip_count": len(script_items) - cache_cov["ost0_clip_count"],
+            "ost_ratio_predicted": cache_cov["ost_ratio_predicted"],
+            "subtitle_mask_gate": mask_info,
+            "tts_cache_dir": tts_cache_dir,
+            "tts_cache_coverage": cache_cov,
+        }
+
     result = render_narration_video(
         script_items=script_items,
         video_paths=video_paths,
@@ -3247,6 +3505,8 @@ def _run_render_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
         no_upscale=bool(getattr(args, "no_upscale", False)),
         video_y=getattr(args, "video_y", None),
         reuse_tts_map=reuse_tts_map or None,
+        tts_cache_dir=tts_cache_dir,
+        tts_cache_identity=tts_cache_identity,
         qa_output_dir=getattr(args, "qa_output_dir", "") or "",
         qa_sample_count=int(getattr(args, "qa_sample_count", 12) or 12),
         tts_workers=int(getattr(args, "tts_workers", 8) or 8),
@@ -3259,6 +3519,7 @@ def _run_render_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             "voice_name": voice_name,
             "voice_rate": rate,
             "voice_pitch": pitch,
+            "tts_cache_dir": tts_cache_dir,
             "subtitle_mask_explicit": bool(mask_info["explicit"]),
             "subtitle_mask_auto_enabled": bool(mask_info["auto_enabled"]),
         },
@@ -3679,6 +3940,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_split.add_argument("--copy-split-lines", default="", help="Optional comma-separated 1-based line numbers for N-shard copy splits")
     p_split.add_argument("--scene-cuts", default="", help="Optional scene_cuts.txt/.json path to slice per shard")
     p_split.add_argument("--plot-analysis", default="", help="Optional plot_analysis.md path to boost semantic anchor-aligned cut points")
+    p_split.add_argument("--packaging", default="", help="Optional packaging.md or packaging_plan.json path to auto-generate shards/hook_brief.md for sm-part-1")
     p_split.add_argument("--read-buffer", type=float, default=15.0, help="Read-only subtitle context buffer in seconds on each side of shard write_range (default 15.0)")
     p_split.add_argument("--apply-offset", type=float, default=None, help="Shift all subtitle timestamps by offset seconds and write combined_subtitles_calibrated.txt before splitting")
     p_split.add_argument("--ignore-offset-check", action="store_true", help="Bypass unapplied calibration_report.json / stage1_prep_manifest.json offset gate")
@@ -3895,6 +4157,16 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--video-y", type=int, default=None)
         p.add_argument("--reuse-tts-script", default="")
         p.add_argument("--reuse-tts-dir", default="")
+        p.add_argument(
+            "--tts-cache-dir",
+            default="",
+            help="Persistent content-addressed sha256 TTS cache dir (pass 'auto' for shared <series_dir>/.tts_cache)",
+        )
+        p.add_argument(
+            "--dry-run",
+            action="store_true",
+            help="Resolve voice, mask gate, predicted OST ratio, and TTS cache coverage without running FFmpeg or TTS synthesis",
+        )
         p.add_argument(
             "--qa-output-dir",
             default="",
