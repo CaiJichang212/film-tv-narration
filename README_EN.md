@@ -1,0 +1,260 @@
+<div align="center">
+  <img src="assets/logo.svg" alt="NarratoAI Film & TV Narration Logo" width="108" />
+  <h1>NarratoAI Film &amp; TV Narration</h1>
+  <p>
+    <strong>Standalone End-to-End Film &amp; TV Narration Plugin for Antigravity — Packaging-First, Cross-Model Visual QA, and Pure FFmpeg Pipelines</strong>
+  </p>
+
+  <p>
+    <a href="./README.md">简体中文</a> | <strong>English</strong>
+  </p>
+
+  <p>
+    <a href="https://github.com/CaiJichang212/film-tv-narration/releases"><img src="https://img.shields.io/badge/Version-v2.5.0-blue?style=flat-square" alt="Version v2.5.0" /></a>
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-orange?style=flat-square" alt="License: PolyForm Noncommercial 1.0.0" /></a>
+    <a href="https://github.com/CaiJichang212/film-tv-narration/stargazers"><img src="https://img.shields.io/github/stars/CaiJichang212/film-tv-narration?style=flat-square&logo=github" alt="GitHub Stars" /></a>
+    <a href="https://github.com/CaiJichang212/film-tv-narration/network/members"><img src="https://img.shields.io/github/forks/CaiJichang212/film-tv-narration?style=flat-square&logo=git" alt="GitHub Forks" /></a>
+    <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" />
+    <img src="https://img.shields.io/badge/Engine-Pure%20FFmpeg-007808?style=flat-square&logo=ffmpeg&logoColor=white" alt="Pure FFmpeg" />
+    <img src="https://img.shields.io/badge/Routing-Gemini%204%20%2B%20Claude%20Sonnet%205.5-8A2BE2?style=flat-square" alt="Hybrid Cross-Model Routing" />
+  </p>
+
+  <p>
+    <a href="#-key-features">Features</a> •
+    <a href="#-architecture--workflow">Architecture</a> •
+    <a href="#-cross-model-task-routing">Model Routing</a> •
+    <a href="#-quick-start">Quick Start</a> •
+    <a href="#-12-supported-tts-engines">TTS Engines</a> •
+    <a href="#-release-highlights">Releases</a> •
+    <a href="#-license">License</a>
+  </p>
+</div>
+
+---
+
+> **TL;DR**: Drop in any local movie or TV episode video (with optional subtitles) and let Antigravity run the complete narration production pipeline — **subtitle sync & FPS drift calibration → deep plot analysis → Packaging-First title/cover/hook strategy → narration copywriting → sharded timestamp matching → pre-render & post-render cross-model visual QA → hardware-accelerated MP4 rendering & Jianying (CapCut) draft export**.
+
+## ✨ Key Features
+
+- **🎬 100% Standalone Pure-FFmpeg Media Engine**: Built-in Python + `ffmpeg`/`ffprobe` pipeline (media probing, keyframe/contact-sheet extraction, scene-cut detection, subtitle calibration & merging, MiMo/FunASR/FireRedASR transcription, deterministic script validation, concurrent audio/video mixing, automatic hardcoded-subtitle masking, single-pass parallel subtitle burn-in, and Jianying draft export). Ships with `pyproject.toml` and `uv.lock` with **zero dependency on the NarratoAI main repository**.
+- **🧠 Hybrid Cross-Model Task Routing (Gemini 4 Generation + Claude Sonnet 5.5 Visual Judge)**: Runs natively on Antigravity models and built-in `search_web` (no external LLM or Tavily API keys required), avoiding expensive default tiers (`Gemini 4 Carbon` / `Claude Opus 5.5`). Uses an independent **Claude Sonnet 5.5** visual judge with difficulty-adaptive thinking levels (`Low` / `Medium` / `High`) to eliminate single-model blind spots.
+- **🎯 Packaging-First Strategy (Stage 2.5)**: Locks high-CTR, anti-clickbait titles, complementary cover text & base frames, spoiler redlines, and opening-15s hook promises (`lint-packaging`) **before** copywriting begins, then audits hook fulfillment via `audit-copy --packaging`.
+- **⏱️ Full-Episode Subtitle Sync Audit & FPS Drift Calibration (v2.4)**: Pure FFmpeg 300–3000 Hz speech-band envelope + stdlib FFT detects `UTF-16`/`GBK` encodings, constant offsets, linear frame-rate drift (`24 ↔ 23.976 fps` = `1.001x`), and mid-episode platform cuts (`audit-subtitles` / `calibrate-subtitles --auto --verify`), with automatic non-destructive backups and `.ass`/`.ssa` style preservation.
+- **👁️ Dual Visual QA Gates (Pre-Render & Post-Render)**:
+  - **Pre-Render (Stage 4B/4C)**: Mandatory full-script frame verification (`verify-frames` + `slice-verify`) → adaptive `0.5s / 0.75s / 1.5s` micro-window mismatch clustering & patching (`plan-recheck` + `apply-patches` + `id_remap.json` to prevent ghost ID shifts on clip splits) → `100% (N/N)` pass gate before render.
+  - **Post-Render (Stage 5)**: Automated `sync_audit` (A/V stream parity, zero `OST=0` silent tails) + independent `render-qa` visual inspection (CJK glyph legibility, framing, hardcoded-subtitle clearance, subtitle-scene sync).
+- **🎙️ Smart Default + 12 Pluggable TTS Engines**: Auto-enables **Xiaomi MiMo TTS** (`mimo-v2.5-tts`) if `config/mimo_tts.env` is present; otherwise falls back to zero-config **Microsoft Edge TTS** out of the box. Switch anytime to Doubao (Volcengine), Qwen3 TTS, Azure Speech, SoulVoice, or local zero-shot voice cloning (IndexTTS / OmniVoice / VoxCPM).
+- **⚡ Production-Grade Engineering & Context Hygiene**:
+  - **Zero-Image Coordinator & Silent Batch Convergence**: Keeps main Coordinator peak context `< 90k` tokens; automatically saves `run_state.json` and `phase_b_handoff.md` at Checkpoint 2 for seamless Phase A → Phase B dual-session handoff on long episodes.
+  - **Zero-Friction macOS Sandbox Tiering**: Pure-stdlib checks run zero-approval inside the sandbox via `<work_dir>/_worker_tools.py`, while heavy media commands use the bare `film-narration <subcmd>` launcher for single-approval session reuse.
+  - **Multi-Episode Continuity & Incremental Re-Renders**: Reuse series-wide framing/voice/actor caches via `series_profile.json` and skip redundant TTS synthesis on revisions via `--reuse-tts-script`.
+
+---
+
+## 🏗️ Architecture & Workflow
+
+A **6-stage pipeline with 3 interactive Human Checkpoints** ensures plot fidelity, strong packaging, and frame-accurate narration before final rendering:
+
+```mermaid
+flowchart TD
+    S0["Stage 0: Parameter Setup & Voice Profile Check"] --> S1["Stage 1: Probe / Subtitle Sync Calibration / Scene Cuts & Visual Baseline"]
+    S1 --> S2["Stage 2: Deep Plot Analysis + Native search_web Context"]
+    S2 --> S25["Stage 2.5: Packaging-First (Titles / Cover Frames / Spoiler Redlines / 15s Hook)"]
+    S25 --> CP1{"Checkpoint 1: Lock Plot & Packaging Direction"}
+    CP1 --> S3["Stage 3: Narration Copywriting + audit-copy Hook & Redline Gate"]
+    S3 --> CP2{"Checkpoint 2: Approve Copy & Phase A→B Handoff"}
+
+    subgraph S4 ["Stage 4: Sharded Matching · Deterministic Validation · Cross-Model Visual QA"]
+        S4A["4A: 2/4-Shard Matching (split-episode & merge-scripts)"] --> VAL["Deterministic Validation (100% Copy Preservation / Dual-CPS Anti-Freeze)"]
+        VAL --> S4B["4B: Full Visual Scene Verification (verify-frames + Claude Sonnet 5.5)"]
+        S4B -->|Mismatches Found| S4C["4C: Adaptive Micro-Window Patching (plan-recheck + apply-patches + Recheck)"]
+        S4C --> S4B
+    end
+
+    CP2 --> S4A
+    S4B -->|100% PASS| CP3{"Checkpoint 3: Confirm Clip Script & Voice Preview"}
+    CP3 --> S5["Stage 5: Concurrent TTS + Hardware Render + Auto-Mask + sync_audit & render-qa"]
+    S5 --> OUT["Deliver Final MP4 / Optional Jianying Draft / Update series_profile.json"]
+```
+
+---
+
+## 🧩 Cross-Model Task Routing
+
+Antigravity `swarm` enforces fixed task-level routing, separating **Orchestration & Generation** from **Multimodal Evaluation & QA**:
+
+| Stage / Task | Worker Role | Fixed Target Model | Thinking Level | Responsibility |
+| :--- | :--- | :--- | :--- | :--- |
+| **Global Orchestration** | `coordinator` | `Orchestrator Gemini 4 Neon` | `High` | Workflow scheduling, CLI coordination, checkpoints (Zero-Image) |
+| **Subtitle Cleanup / Translation** | `srt-helper` | `Gemini 4 Hydrogen` | `Low` | Fast ASR typo cleanup & timestamp-preserving translation |
+| **Plot Analysis & Web Context** | `plot-analyst` | `Gemini 4 Neon` | `High` | Long-context multi-episode plot analysis + `search_web` grounding |
+| **Packaging Strategy** | `packager` | `Gemini 4 Neon` | `High` | High-CTR title/cover psychology, spoiler redlines, 15s hook anchor |
+| **Narration Copywriting** | `copywriter` | `Gemini 4 Neon` | `High` | Narrative pacing, hook payoff, and engaging scriptwriting |
+| **Sharded Script Matching** | `sm-part-1..4` | `Gemini 4 Neon` | `Medium` | Scene-cut alignment, timestamp matching, OST ratio enforcement |
+| **Script Validation Repair** | `script-repairer` | `Gemini 4 Hydrogen` / `Neon` | `Medium` → `High` | Round 1 fast JSON fixes; Round 2–3 escalated re-splits |
+| **Stage 1 Visual Baseline** | `vc-boundary` / `vc-overview-*` | `Claude Sonnet 5.5` | `Low` | Intro/outro/ad boundaries, hardcoded-subtitle status & offset, overview |
+| **Annotated Frame Extraction** | `vc-annotate-*` | `Claude Sonnet 5.5` | `Medium` | Fine-grained props, on-screen text, actions, and character mapping |
+| **Stage 4B Scene Verification** | `vf-check-*` | `Claude Sonnet 5.5` | `Medium` (auto-`High`) | Cross-model visual-semantic gate, opening-frame priority, leakage check |
+| **Stage 4C Mismatch Patching** | `vf-fix-*` | `Claude Sonnet 5.5` | `Medium` (auto-`High`) | `0.5s/0.75s/1.5s` micro-window constraint solving & `replace_with` splits |
+| **Patch Recheck & Render QA** | `vf-recheck-final` / `render-qa` | `Claude Sonnet 5.5` | `Low` (`Medium` on re-QA) | Fresh zero-history verification of patched clips and rendered output |
+
+<details>
+<summary><strong>Click to expand: Claude Sonnet 5.5 Adaptive Escalation Criteria</strong></summary>
+
+- **Stage 4B (`slice-verify`) auto-escalates to `High`** when a shard has frequent flashbacks/non-monotonic jumps (`non_monotonic_jumps >= 3`) or dense short clips (`short_ost0_ratio >= 0.35` with `>= 5` clips under `2.5s`).
+- **Stage 4C (`plan-recheck`) auto-escalates to `High`** when any window uses `0.5s` dense sampling, a cross-act `--custom-window` / Hook clip (`_id <= 5`), `>= 3` clustered mismatches, `>= 2` coordinated `adjustable_neighbors`, or Round 2+ retries.
+- **Rate-Limit Safety**: On `429` or quota limits, workers gracefully fall back down the cost-safe ladder (`Claude Sonnet 5.5 (High)` → `Medium` → `Gemini 4 Neon (Medium/Low)`) without silently upgrading to expensive tiers.
+
+</details>
+
+---
+
+## 🚀 Quick Start
+
+### 1. Prerequisites
+- **`ffmpeg`** (including `ffprobe`, e.g. `brew install ffmpeg`)
+- **`uv`** (recommended) or **Python 3.11+**
+
+### 2. Install the Plugin
+
+Clone into Antigravity's global plugins directory (recommended) or a workspace `.agents/plugins/` folder:
+
+```bash
+# Global installation (recommended)
+git clone https://github.com/CaiJichang212/film-tv-narration.git ~/.gemini/config/plugins/narratoai-film-narration
+
+# Initialize standalone virtual environment
+cd ~/.gemini/config/plugins/narratoai-film-narration
+uv sync
+
+# (Recommended) Symlink short CLI launcher for single-approval session reuse
+mkdir -p ~/.local/bin
+ln -sf ~/.gemini/config/plugins/narratoai-film-narration/bin/film-narration ~/.local/bin/film-narration
+```
+
+### 3. (Optional) Configure Xiaomi MiMo Speech
+
+If you have a MiMo Speech API key (`mimo-v2.5-tts` / `mimo-v2.5-asr`), copy the template (`config/mimo_tts.env` is gitignored):
+
+```bash
+cp config/mimo_tts.env.example config/mimo_tts.env
+chmod 600 config/mimo_tts.env
+# Fill in MIMO_SPEECH_API_KEY inside config/mimo_tts.env
+```
+
+> Without a MiMo key, the plugin automatically falls back to zero-config **Microsoft Edge TTS** (`zh-CN-YunxiNeural`).
+
+### 4. Start Creating in Antigravity
+
+Simply prompt Antigravity in natural language:
+- *"Create an 800-word Chinese narration video for `/path/to/movie.mp4` with 30% original sound ratio."*
+- *"Audit and calibrate subtitle sync & FPS drift across `/path/to/series_dir` before starting Episode 1."*
+- *"Transcribe `/path/to/ep1.mp4`, generate plot analysis and title/cover packaging first, then render and export a Jianying draft after my review."*
+- *"Show my current TTS voice config, switch to Doubao TTS or local IndexTTS voice cloning, and generate a preview clip."*
+
+---
+
+## 🎙️ 12 Supported TTS Engines
+
+Custom voice profiles are persisted independently in `~/.gemini/config/narratoai-film-narration/voice_config.toml` (`chmod 600`):
+
+| Category | Engine ID | Notes |
+| :--- | :--- | :--- |
+| **Cloud** | `mimo_tts` | Xiaomi MiMo TTS (`mimo-v2.5-tts`, auto-enabled when `config/mimo_tts.env` is present) |
+| **Cloud** | `edge_tts` | Microsoft Edge TTS (**zero-config default fallback**) |
+| **Cloud** | `doubaotts` | Volcengine Doubao TTS (supports API key and legacy AppID/Token) |
+| **Cloud** | `qwen3_tts` | Alibaba Cloud Qwen3 TTS (`qwen3-tts-flash`) |
+| **Cloud** | `azure_speech` | Azure Speech Services (direct REST API, no heavy C++ SDK) |
+| **Cloud** | `soulvoice` | SoulVoice (CosyVoice2 custom voice URI) |
+| **Local Clone** | `indextts` / `indextts_macos` / `indextts2` | IndexTTS-1.5 / macOS MLX / IndexTTS-2 (zero-shot cloning & emotion blending) |
+| **Local Clone** | `omnivoice` | OmniVoice (`auto` / `voice_design` / `voice_clone`) |
+| **Local Clone** | `voxcpm_05b` / `voxcpm_2b` | VoxCPM-0.5B / 2B local services (`design` / `clone`, 48kHz support) |
+
+See [`skills/film-tv-narration/references/voice-config.md`](./skills/film-tv-narration/references/voice-config.md) for full options:
+
+```bash
+film-narration voice-config show              # Inspect active config (secrets redacted)
+film-narration voice-config list-engines      # List all 12 supported engines
+film-narration test-tts --text "Voice preview test." --output /tmp/preview.mp3
+```
+
+---
+
+## 🛠️ CLI Toolchain & Repository Structure
+
+<details>
+<summary><strong>Click to expand: 28+ Bundled Deterministic CLI Subcommands</strong></summary>
+
+| Stage | Subcommands | Purpose |
+| :--- | :--- | :--- |
+| **Stage 1 Prep & Sync** | `audit-subtitles`, `calibrate-subtitles`, `detect-srt-offset`, `stage1-prep`, `probe`, `transcribe`, `prepare-subtitles`, `detect-scenes`, `extract-frames`, `extract-sheets`, `compress-images` | Batch encoding/offset/FPS-drift/mid-cut sync calibration, parallel prep, hardware scene detection, frame & sheet extraction |
+| **Stage 2.5–3 Packaging & Copy** | `lint-packaging`, `audit-copy` | Deterministic title/cover/spoiler/hook scoring and narration copy redline audit |
+| **Stage 4 Sharding & Visual QA** | `split-episode`, `merge-scripts`, `validate-script`, `verify-frames`, `slice-verify`, `plan-recheck`, `batch-recheck-sheets`, `apply-patches`, `assemble-vf-report` | 2/4-shard semantic alignment, script merging, dual-CPS anti-freeze validation, visual verification slicing, adaptive micro-window patching with `id_remap.json` |
+| **Stage 5 Render & Delivery** | `render`, `stage5-qa`, `export-jianying` | Concurrent TTS + hardware render, auto subtitle-mask gate, `sync_audit`, post-render visual QA, Jianying draft export |
+| **State & Config** | `voice-config`, `test-tts`, `series-profile`, `run-state`, `emit-worker-tools` | Voice management, multi-episode profile continuity, Phase A → B handoff state, sandbox helper sync |
+
+</details>
+
+<details>
+<summary><strong>Click to expand: Repository Layout</strong></summary>
+
+```text
+narratoai-film-narration/
+├── plugin.json                         # Antigravity plugin manifest (v2.5.0)
+├── pyproject.toml & uv.lock            # Standalone Python 3.11+ dependencies
+├── LICENSE                             # PolyForm Noncommercial License 1.0.0
+├── bin/film-narration                  # Short-prefix CLI launcher
+├── assets/logo.svg                     # Plugin vector logo
+├── config/mimo_tts.env.example         # MiMo voice env template (real keys gitignored)
+├── rules/AGENTS.md                     # Hard rules (routing, QA gates, context hygiene)
+├── agents/                             # Specialized subagent definitions
+│   ├── film-plot-analyst.md            #   Plot analyst
+│   ├── film-packager.md                #   Packaging strategist (Stage 2.5)
+│   ├── film-copywriter.md              #   Narration copywriter
+│   └── film-script-matcher.md          #   Script matcher & repair specialist
+├── skills/film-tv-narration/
+│   ├── SKILL.md                        # 6-stage end-to-end SOP
+│   ├── references/                     # Routing, packaging methodology, prompt templates, voice & troubleshooting
+│   └── scripts/                        # Pure Python + FFmpeg core engines & CLI
+└── tests/                              # Regression & quality-gate test suite (pytest)
+```
+
+</details>
+
+---
+
+## 📈 Release Highlights
+
+| Release | Key Milestones |
+| :--- | :--- |
+| **`v2.5`** | **Cross-Model Visual Judge**: Upgraded all Evaluation & QA visual workers to **Claude Sonnet 5.5** with difficulty-adaptive `Low`/`Medium`/`High` thinking levels driven by `slice-verify` and `plan-recheck`. |
+| **`v2.4`** | **Subtitle Sync Audit & FPS Drift Calibration**: Added `audit-subtitles`, `calibrate-subtitles`, and `detect-srt-offset` (300–3000 Hz speech-band FFT) to fix `1.001x` FPS drift, platform cuts, and `UTF-16/GBK` encodings. |
+| **`v2.1`–`v2.3`** | **P0/P1/P2 Speedup & Quality Gate Packs**: Silent Batch Convergence, sandbox-tiered `_worker_tools.py`, single-pass parallel subtitle burn-in, hardcoded-subtitle auto-mask, `series_profile.json` continuity, dual-CPS anti-freeze gate, and `id_remap.json` patch safety. |
+| **`v2.0`** | **Packaging-First (Stage 2.5)**: Introduced `film-packager`, packaging methodology, `lint-packaging` deterministic scoring, and cover base-frame extraction merged into Checkpoint 1. |
+| **`v1.3`–`v1.5`** | **Long-Episode Stability & Smart Alignment**: Anti-stall governance, Phase A → B dual-session handoff (`run_state.json`), IDF semantic-anchor 2/4 sharding, and LPT visual shard bin-packing. |
+| **`v1.0`–`v1.2`** | **Standalone Foundation**: Pure FFmpeg media pipeline, Stage 4 visual scene verification & micro-window repair loop, and Stage 5 `sync_audit` + `render-qa`. |
+
+---
+
+## 🤝 Contributing & Support
+
+Issues, feature proposals, new TTS adapters, and platform packaging templates are warmly welcome!
+
+Run the test suite locally:
+
+```bash
+uv run pytest
+```
+
+If this plugin helps your video creation workflow, please consider giving it a **Star ⭐**!
+
+[![Star History Chart](https://api.star-history.com/svg?repos=CaiJichang212/film-tv-narration&type=Date)](https://star-history.com/#CaiJichang212/film-tv-narration&Date)
+
+---
+
+## 📄 License
+
+This project is licensed under the [**PolyForm Noncommercial License 1.0.0**](./LICENSE) (`PolyForm-Noncommercial-1.0.0`):
+
+- ✅ **Permitted**: Free use, modification, and distribution for personal, educational, research, and non-commercial purposes.
+- 🚫 **Restricted**: Any direct or indirect commercial use is prohibited without prior written authorization from the author. Please open an issue or contact the repository owner for commercial licensing inquiries.
