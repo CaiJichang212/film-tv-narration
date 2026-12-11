@@ -2182,8 +2182,11 @@ def test_plan_recheck_ffd_packing_and_adjustable_neighbors(tmp_path: Path) -> No
     )
     assert code == 0
     assert res["window_count"] == 10
-    # FFD + --max-workers 4 caps shards at <= 4 instead of 10!
-    assert res["shard_count"] <= 4
+    # v2.6.0 LPT wave-packing keeps every shard <= max_sheets_per_shard (8) and waves <= 4 instead of 10!
+    assert res["shard_count"] <= 5
+    assert all(sh["sheet_count"] <= 8 for sh in res["shards"])
+    assert all(len(sh["clip_ids"]) <= 5 for sh in res["shards"])
+    assert all(len(wave) <= 4 for wave in res["recommended_waves"])
     # Verify high-density 0.5s window auto-tightened pad to 8.0s (40-8=32 .. 42+8=50)
     w0 = res["windows"][0]
     assert w0["interval"] == 0.5

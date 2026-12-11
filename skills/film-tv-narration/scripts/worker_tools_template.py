@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-WORKER_TOOLS_VERSION = "2.6.0"
+WORKER_TOOLS_VERSION = "2.7.0"
 _EXPECTED_CPS_AT_1_2X = 5.65
 _P10_SAFE_CPS_AT_1_2X = 4.85
 _P10_FREEZE_RATIO_LIMIT = 1.50
@@ -60,12 +60,75 @@ _PLOT_TS_RANGE_RE = re.compile(
     r"(\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)\s*[-–—~至到]\s*(\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)"
 )
 CAMEO_CREDIT_RE = re.compile(r"(感谢.{0,12}客串|特别出演|友情出演|友情客串|下集预告|本剧纯属虚构)")
+_HARDCODED_SUBTITLES_RE = re.compile(r"(?:\*\*)?Hardcoded\s+Subtitles(?:\*\*)?\s*[:：]\s*([^\n]+)", re.IGNORECASE)
+_EXCLUSION_HINT_RE = re.compile(
+    r"(?:\*\*)?(?:Hard\s+Exclusion\s+Ranges?|Exclusion\s+Hints?|Exclude\s+Ranges?|硬排除(?:区间)?|片头(?:排除)?|片尾(?:排除)?)(?:\*\*)?\s*[:：]\s*([^\n]+)",
+    re.IGNORECASE,
+)
+_SECRET_KEY_SUBSTRS = ("key", "secret", "token", "password", "auth")
+_SUB_VIDEO_HDR_RE = re.compile(r"^#\s*视频\s*(\d+)(?:\s*[:：]\s*(.+?))?\s*$")
 
 
 def _emit(payload: Dict[str, Any], exit_code: int = 0) -> None:
     print(json.dumps(payload, ensure_ascii=False, indent=2))
     if exit_code != 0:
         sys.exit(exit_code)
+
+
+def _normalize_hardcoded_subtitles(raw: Optional[str]) -> Optional[str]:
+    if raw is None:
+        return None
+    cleaned = str(raw).strip().strip("*`_ \t\r").lower()
+    if not cleaned:
+        return None
+    if re.match(r"^(?:yes|true|1|有|是)(?:\b|$|[\s(（,:：])", cleaned):
+        return "yes"
+    if re.match(r"^(?:no|false|0|无|否)(?:\b|$|[\s(（,:：])", cleaned):
+        return "no"
+    return "unknown"
+
+
+def _extract_hardcoded_subtitles(text: str) -> Optional[str]:
+    first_match: Optional[str] = None
+    for m in _HARDCODED_SUBTITLES_RE.finditer(text or ""):
+        norm = _normalize_hardcoded_subtitles(m.group(1))
+        if norm in ("yes", "no"):
+            return norm
+        if first_match is None and norm is not None:
+            first_match = norm
+    return first_match
+
+
+def _merge_hardcoded_subtitles(current: Optional[str], incoming: Optional[str]) -> Optional[str]:
+    cur = _normalize_hardcoded_subtitles(current) if current else None
+    inc = _normalize_hardcoded_subtitles(incoming) if incoming else None
+    if inc in ("yes", "no"):
+        return "yes" if cur == "yes" else inc
+    if cur in ("yes", "no"):
+        return cur
+    return inc or cur
+
+
+def _mask_secret_str(val: str) -> str:
+    if not val:
+        return val
+    if len(val) <= 6:
+        return "***"
+    return f"{val[:3]}***{val[-3:]}"
+
+
+def _redact_recursive(obj: Any, *, force_mask: bool = False) -> Any:
+    if isinstance(obj, dict):
+        out: Dict[str, Any] = {}
+        for k, v in obj.items():
+            is_sec = force_mask or any(s in str(k).lower() for s in _SECRET_KEY_SUBSTRS)
+            out[k] = _redact_recursive(v, force_mask=is_sec)
+        return out
+    if isinstance(obj, list):
+        return [_redact_recursive(item, force_mask=force_mask) for item in obj]
+    if force_mask and isinstance(obj, str) and obj:
+        return _mask_secret_str(obj)
+    return obj
 
 
 def _flatten_term_args(raw: Any) -> List[str]:
@@ -571,13 +634,22 @@ def _validate_script_stdlib(
     eff_expected_cps, eff_p10_cps = _resolve_cps_pair(voice_rate, expected_cps=expected_cps, p10_safe_cps=p10_safe_cps)
     errors: List[str] = []
     warnings: List[str] = []
+    if not isinstance(items, list) or not items:
+        errors.append("Script items must be a non-empty list")
+        items = []
     ex_ranges = _parse_exclude_ranges(exclude_ranges_raw)
 
     cameo_ranges: List[Dict[str, Any]] = []
+    sub_video_ids: Set[int] = set()
     if subtitles_path and Path(subtitles_path).expanduser().exists():
-        sub_txt = Path(subtitles_path).expanduser().read_text(encoding="utf-8")
+        sub_txt = _read_text_auto_encoding(Path(subtitles_path).expanduser())
         cameo_ranges = _detect_cameo_soft_exclude_ranges(sub_txt)
+        for ln in sub_txt.splitlines():
+            mv = _SUB_VIDEO_HDR_RE.match(ln.strip())
+            if mv:
+                sub_video_ids.add(int(mv.group(1)))
 
+    expect_video_name = bool(sub_video_ids) or any(isinstance(x, dict) and "video_name" in x for x in items)
     ranges_by_vid: Dict[int, List[Tuple[int, int, int]]] = {}
     ost0_ms = 0
     ost1_ms = 0
@@ -587,15 +659,51 @@ def _validate_script_stdlib(
     seen_ids: Set[int] = set()
 
     for idx, it in enumerate(items, start=1):
-        cid = int(it.get("_id", idx))
+        if not isinstance(it, dict):
+            errors.append(f"item #{idx}: must be an object")
+            continue
+        try:
+            cid = int(it.get("_id", idx))
+            if cid <= 0:
+                raise ValueError()
+        except (TypeError, ValueError):
+            errors.append(f"item #{idx}: invalid _id")
+            cid = idx
         if cid in seen_ids:
             errors.append(f"_id={cid}: duplicate _id")
         seen_ids.add(cid)
-        vid = int(it.get("video_id", 1) or 1)
-        ost = int(it.get("OST", 0))
+
+        try:
+            vid = int(it.get("video_id", 1))
+            if vid <= 0:
+                raise ValueError()
+        except (TypeError, ValueError):
+            errors.append(f"_id={cid}: invalid video_id")
+            vid = 1
+        if sub_video_ids and vid not in sub_video_ids:
+            errors.append(f"_id={cid}: video_id={vid} not in subtitle videos {sorted(sub_video_ids)}")
+
+        if ("video_name" in it or expect_video_name) and not str(it.get("video_name") or "").strip():
+            errors.append(f"_id={cid}: missing required field 'video_name'")
+        if not str(it.get("picture") or "").strip():
+            errors.append(f"_id={cid}: missing required field 'picture'")
+
+        ost_raw = it.get("OST")
+        try:
+            if ost_raw is None:
+                raise ValueError()
+            ost = int(ost_raw)
+            if ost not in (0, 1):
+                raise ValueError()
+        except (TypeError, ValueError):
+            errors.append(f"_id={cid}: OST must be 0 or 1")
+            ost = 0
         if idx == 1 and ost == 1:
             errors.append("_id=1: first clip must be OST=0 opening hook")
+
         nar = str(it.get("narration") or "").strip()
+        if not nar:
+            errors.append(f"_id={cid}: missing required field 'narration'")
         try:
             s_ms, e_ms = _parse_script_range_ms(it.get("timestamp", ""))
         except ValueError as exc:
@@ -790,6 +898,8 @@ def cmd_merge_scripts(args: argparse.Namespace) -> None:
             strict_copy=bool(args.strict_copy),
             exclude_ranges_raw=args.exclude_ranges or "",
             voice_rate=float(args.voice_rate or 1.2),
+            expected_cps=float(getattr(args, "expected_cps", 0.0) or 0.0),
+            p10_safe_cps=float(getattr(args, "p10_safe_cps", 0.0) or 0.0),
             output_path=args.validated_output or "",
         )
     _emit(payload)
@@ -1088,9 +1198,11 @@ def cmd_slice_verify(args: argparse.Namespace) -> None:
 
     manifest_path = sheets_dir / "verify_manifest.json"
     sheet_entries: List[Tuple[str, List[int]]] = []
+    manifest_partial = False
     if manifest_path.exists():
         try:
             mdata = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest_partial = bool(mdata.get("partial", False))
             for sh in mdata.get("sheets") or []:
                 sp = str(sh.get("sheet_path") or "").strip()
                 if not sp:
@@ -1106,6 +1218,7 @@ def cmd_slice_verify(args: argparse.Namespace) -> None:
         except Exception:
             sheet_entries = []
 
+    allow_partial = bool(getattr(args, "allow_partial", False)) or manifest_partial
     shards: List[Dict[str, Any]] = []
     if sheet_entries:
         total_sheets = len(sheet_entries)
@@ -1132,9 +1245,21 @@ def cmd_slice_verify(args: argparse.Namespace) -> None:
             shards.append({"shard_id": shard_idx, "slice_json": str(slice_path), "clip_count": len(shard_clips), "clip_ids": shard_cids, "sheet_count": len(sheet_paths_str), "sheets": sheet_paths_str, **diff_meta})
             cursor += count
         missing_ids = sorted(set(by_id.keys()) - covered_ids)
-        if missing_ids:
+        if missing_ids and not allow_partial:
             _emit({"status": "error", "message": f"verify_manifest.json missed {len(missing_ids)} script clips (IDs: {missing_ids[:10]})"}, exit_code=1)
-        _emit({"status": "ok", "script": str(script_path), "total_clips": len(script_items), "total_sheets": total_sheets, "shard_count": len(shards), "manifest_driven": True, "shards": shards})
+        out_payload: Dict[str, Any] = {
+            "status": "ok",
+            "script": str(script_path),
+            "total_clips": len(script_items),
+            "total_sheets": total_sheets,
+            "shard_count": len(shards),
+            "manifest_driven": True,
+            "shards": shards,
+        }
+        if allow_partial:
+            out_payload["partial"] = True
+            out_payload["covered_clips"] = len(covered_ids)
+        _emit(out_payload)
         return
 
     sheet_files = sorted(list(sheets_dir.glob("verify_sheet_*.jpg")) + list(sheets_dir.glob("verify_sheet_*.png")))
@@ -1156,79 +1281,159 @@ def cmd_slice_verify(args: argparse.Namespace) -> None:
         slice_path.write_text(json.dumps({"shard_id": shard_idx, "sheet_paths": sheet_paths_str, "clip_ids": [int(c.get("_id", 0)) for c in shard_clips], **diff_meta, "clips": shard_clips}, ensure_ascii=False, indent=2), encoding="utf-8")
         shards.append({"shard_id": shard_idx, "slice_json": str(slice_path), "clip_count": len(shard_clips), "clip_ids": [int(c.get("_id", 0)) for c in shard_clips], "sheet_count": len(shard_sheets), "sheets": sheet_paths_str, **diff_meta})
         cursor += count
-    _emit({"status": "ok", "script": str(script_path), "total_clips": len(script_items), "total_sheets": total_sheets, "shard_count": len(shards), "manifest_driven": False, "shards": shards})
+    fallback_payload: Dict[str, Any] = {"status": "ok", "script": str(script_path), "total_clips": len(script_items), "total_sheets": total_sheets, "shard_count": len(shards), "manifest_driven": False, "shards": shards}
+    if allow_partial:
+        fallback_payload["partial"] = True
+    _emit(fallback_payload)
 
 
-def _parse_vf_markdown_rows(text: str) -> Tuple[Dict[int, Dict[str, str]], Optional[str]]:
+class _VfTableParseError(Exception):
+    def __init__(self, message: str, *, line: str = "", source: str = "") -> None:
+        super().__init__(message)
+        self.line = line
+        self.source = source
+
+
+_VF_STATUS_TOKEN_RE = re.compile(r"(?<![A-Z])(?:PASS(?:ED)?|OK|MISMATCH(?:ED)?|FAIL(?:ED)?|SKIP(?:PED)?)(?![A-Z])")
+_VF_MISMATCH_TOKEN_RE = re.compile(r"(?<![A-Z])(?:MISMATCH(?:ED)?|FAIL(?:ED)?)(?![A-Z])")
+_VF_SKIP_TOKEN_RE = re.compile(r"(?<![A-Z])SKIP(?:PED)?(?![A-Z])")
+
+
+def _parse_vf_markdown_rows(text: str, *, source: str = "") -> Tuple[Dict[int, Dict[str, str]], Optional[str]]:
     rows: Dict[int, Dict[str, str]] = {}
-    hardcoded: Optional[str] = None
-    m_hc = re.search(r"Hardcoded\s+Subtitles\s*:\s*([^\n]+)", text, re.IGNORECASE)
-    if m_hc:
-        hardcoded = m_hc.group(1).strip()
+    hardcoded = _extract_hardcoded_subtitles(text)
+    col_map: Optional[Dict[str, Optional[int]]] = None
+
     for line in text.splitlines():
         s = line.strip()
-        if not s.startswith("|") or s.startswith("|---") or s.startswith("| ---"):
+        if not s.startswith("|"):
             continue
         cells = [c.strip() for c in s.strip("|").split("|")]
-        if len(cells) < 4 or cells[0].lower() in {"_id", "id", "clip"} or set(cells[0]) <= {"-", ":"}:
+        if len(cells) < 3:
             continue
-        m_id = re.search(r"\d+", cells[0])
+        if all(not c or set(c) <= {"-", ":", " "} for c in cells):
+            continue
+
+        hdr_norm = [re.sub(r"[*`_]", "", c).strip().lower() for c in cells]
+        id_idx = next((i for i, h in enumerate(hdr_norm) if h in {"_id", "id", "clip", "clip_id", "片段", "序号"} or "_id" in h), None)
+        st_idx = next((i for i, h in enumerate(hdr_norm) if any(k in h for k in ("status", "result", "verdict", "visual match", "match", "状态", "结论", "结果", "核验"))), None)
+        if id_idx is not None and (st_idx is not None or hdr_norm[0] in {"_id", "id", "clip"}):
+            ost_idx = next((i for i, h in enumerate(hdr_norm) if "ost" in h or "原声" in h), None)
+            obs_idx = next((i for i, h in enumerate(hdr_norm) if any(k in h for k in ("observed", "scene", "visual", "画面", "观察", "描述")) and i != st_idx), None)
+            act_idx = next((i for i, h in enumerate(hdr_norm) if any(k in h for k in ("action", "issue", "suggest", "note", "处理", "建议", "问题", "备注"))), None)
+            if st_idx is None:
+                st_idx = 1 if len(cells) == 3 else 2
+            col_map = {"id": id_idx, "ost": ost_idx, "status": st_idx, "observed": obs_idx, "action": act_idx}
+            continue
+
+        eff = col_map
+        if eff is None:
+            if len(cells) == 3:
+                eff = {"id": 0, "ost": None, "status": 1, "observed": 2, "action": None}
+            else:
+                eff = {"id": 0, "ost": 1, "status": 2, "observed": 3, "action": 4 if len(cells) > 4 else None}
+
+        c_id_i = eff["id"]
+        c_st_i = eff["status"]
+        if c_id_i is None or c_id_i >= len(cells):
+            continue
+        m_id = re.search(r"\d+", cells[c_id_i])
         if not m_id:
             continue
         cid = int(m_id.group(0))
-        status_raw = cells[2].upper()
-        status = "MISMATCH" if "MISMATCH" in status_raw or "FAIL" in status_raw else "PASS"
-        rows[cid] = {"_id": str(cid), "ost": cells[1], "status": status, "observed": cells[3] if len(cells) > 3 else "", "action": cells[4] if len(cells) > 4 else ""}
+
+        if c_st_i is None or c_st_i >= len(cells):
+            raise _VfTableParseError(
+                f"VF table row for _id={cid} missing status column (expected col {c_st_i}, got {len(cells)} cols)",
+                line=s,
+                source=source,
+            )
+        status_clean = re.sub(r"[*`_]", "", cells[c_st_i]).strip().upper()
+        if not _VF_STATUS_TOKEN_RE.search(status_clean):
+            raise _VfTableParseError(
+                f"Unrecognized VF status cell {cells[c_st_i]!r} for _id={cid} (expected PASS/OK/MISMATCH/FAIL/SKIP)",
+                line=s,
+                source=source,
+            )
+        if _VF_MISMATCH_TOKEN_RE.search(status_clean):
+            status = "MISMATCH"
+        elif _VF_SKIP_TOKEN_RE.search(status_clean):
+            status = "SKIP"
+        else:
+            status = "PASS"
+
+        ost_i = eff["ost"]
+        obs_i = eff["observed"]
+        act_i = eff["action"]
+        rows[cid] = {
+            "_id": str(cid),
+            "ost": cells[ost_i] if (ost_i is not None and ost_i < len(cells)) else "",
+            "status": status,
+            "observed": cells[obs_i] if (obs_i is not None and obs_i < len(cells)) else "",
+            "action": cells[act_i] if (act_i is not None and act_i < len(cells)) else "",
+        }
     return rows, hardcoded
 
 
 def cmd_assemble_vf_report(args: argparse.Namespace) -> None:
     base_rows: Dict[int, Dict[str, str]] = {}
     hardcoded_obs: Optional[str] = None
-    if args.prev_report:
-        pr = Path(args.prev_report).expanduser().resolve()
-        if not pr.exists():
-            _emit({"status": "error", "message": f"Previous report not found: {args.prev_report}"}, exit_code=1)
-        prev_rows, hc = _parse_vf_markdown_rows(pr.read_text(encoding="utf-8"))
-        base_rows.update(prev_rows)
-        hardcoded_obs = hardcoded_obs or hc
-    for p_str in (args.parts or []):
-        p = Path(p_str).expanduser().resolve()
-        if not p.exists():
-            _emit({"status": "error", "message": f"Part report not found: {p_str}"}, exit_code=1)
-        part_rows, hc = _parse_vf_markdown_rows(p.read_text(encoding="utf-8"))
-        base_rows.update(part_rows)
-        hardcoded_obs = hardcoded_obs or hc
+    try:
+        if args.prev_report:
+            pr = Path(args.prev_report).expanduser().resolve()
+            if not pr.exists():
+                _emit({"status": "error", "message": f"Previous report not found: {args.prev_report}"}, exit_code=1)
+            prev_rows, hc = _parse_vf_markdown_rows(pr.read_text(encoding="utf-8"), source=str(pr))
+            base_rows.update(prev_rows)
+            hardcoded_obs = _merge_hardcoded_subtitles(hardcoded_obs, hc)
+        for p_str in (args.parts or []):
+            p = Path(p_str).expanduser().resolve()
+            if not p.exists():
+                _emit({"status": "error", "message": f"Part report not found: {p_str}"}, exit_code=1)
+            part_rows, hc = _parse_vf_markdown_rows(p.read_text(encoding="utf-8"), source=str(p))
+            base_rows.update(part_rows)
+            hardcoded_obs = _merge_hardcoded_subtitles(hardcoded_obs, hc)
 
-    id_map_used = False
-    merged_rows: Dict[int, Dict[str, str]] = {}
-    if args.id_map:
-        mp = Path(args.id_map).expanduser().resolve()
-        if not mp.exists():
-            _emit({"status": "error", "message": f"ID remap file not found: {args.id_map}"}, exit_code=1)
-        id_map_data = json.loads(mp.read_text(encoding="utf-8"))
-        old_to_new = id_map_data.get("old_to_new") or {}
-        mod_old = {int(x) for x in (id_map_data.get("modified_old_ids") or [])}
-        for old_id_int, row in base_rows.items():
-            if old_id_int in mod_old:
-                continue
-            mapped = old_to_new.get(str(old_id_int))
-            if isinstance(mapped, list) and len(mapped) == 1:
-                new_cid = int(mapped[0])
-                remapped = dict(row)
-                remapped["_id"] = str(new_cid)
-                merged_rows[new_cid] = remapped
-        id_map_used = True
-    else:
-        merged_rows = dict(base_rows)
+        id_map_used = False
+        merged_rows: Dict[int, Dict[str, str]] = {}
+        if args.id_map:
+            mp = Path(args.id_map).expanduser().resolve()
+            if not mp.exists():
+                _emit({"status": "error", "message": f"ID remap file not found: {args.id_map}"}, exit_code=1)
+            id_map_data = json.loads(mp.read_text(encoding="utf-8"))
+            old_to_new = id_map_data.get("old_to_new") or {}
+            mod_old = {int(x) for x in (id_map_data.get("modified_old_ids") or [])}
+            for old_id_int, row in base_rows.items():
+                if old_id_int in mod_old:
+                    continue
+                mapped = old_to_new.get(str(old_id_int))
+                if isinstance(mapped, list) and len(mapped) == 1:
+                    new_cid = int(mapped[0])
+                    remapped = dict(row)
+                    remapped["_id"] = str(new_cid)
+                    merged_rows[new_cid] = remapped
+            id_map_used = True
+        else:
+            merged_rows = dict(base_rows)
 
-    for r_str in (args.recheck or []):
-        rp = Path(r_str).expanduser().resolve()
-        if not rp.exists():
-            _emit({"status": "error", "message": f"Recheck report not found: {r_str}"}, exit_code=1)
-        rec_rows, hc = _parse_vf_markdown_rows(rp.read_text(encoding="utf-8"))
-        merged_rows.update(rec_rows)
-        hardcoded_obs = hardcoded_obs or hc
+        for r_str in (args.recheck or []):
+            rp = Path(r_str).expanduser().resolve()
+            if not rp.exists():
+                _emit({"status": "error", "message": f"Recheck report not found: {r_str}"}, exit_code=1)
+            rec_rows, hc = _parse_vf_markdown_rows(rp.read_text(encoding="utf-8"), source=str(rp))
+            merged_rows.update(rec_rows)
+            hardcoded_obs = _merge_hardcoded_subtitles(hardcoded_obs, hc)
+    except _VfTableParseError as exc:
+        _emit(
+            {
+                "status": "error",
+                "error_code": "VF_TABLE_PARSE_ERROR",
+                "message": str(exc),
+                "source": exc.source,
+                "line": exc.line,
+            },
+            exit_code=1,
+        )
 
     count_shift_warning = ""
     if args.script:
@@ -1248,7 +1453,7 @@ def cmd_assemble_vf_report(args: argparse.Namespace) -> None:
         merged_rows = {k: v for k, v in merged_rows.items() if k in valid_ids}
 
     sorted_ids = sorted(merged_rows.keys())
-    mismatched_ids = [cid for cid in sorted_ids if merged_rows[cid]["status"] != "PASS"]
+    mismatched_ids = [cid for cid in sorted_ids if merged_rows[cid]["status"] not in ("PASS", "SKIP")]
     passed_count = len(sorted_ids) - len(mismatched_ids)
     lines = [
         "# Visual Scene Verification Report",
@@ -2116,6 +2321,8 @@ def main() -> None:
     p_ms.add_argument("--strict-copy", action="store_true")
     p_ms.add_argument("--exclude-ranges", default="")
     p_ms.add_argument("--voice-rate", type=float, default=1.2)
+    p_ms.add_argument("--expected-cps", type=float, default=0.0)
+    p_ms.add_argument("--p10-safe-cps", type=float, default=0.0)
     p_ms.add_argument("--validated-output", default="")
     p_ms.add_argument("--json-only", action="store_true", default=True)
     p_ms.set_defaults(func=cmd_merge_scripts)
@@ -2171,7 +2378,7 @@ def main() -> None:
     p_se.add_argument("--scene-cuts", default="")
     p_se.add_argument("--plot-analysis", default="")
     p_se.add_argument("--packaging", default="")
-    p_se.add_argument("--read-buffer", type=float, default=15.0)
+    p_se.add_argument("--read-buffer", type=float, default=45.0)
     p_se.add_argument("--apply-offset", type=float, default=None)
     p_se.add_argument("--apply-scale", type=float, default=None)
     p_se.add_argument("--ignore-offset-check", action="store_true")
@@ -2185,6 +2392,7 @@ def main() -> None:
     p_sv.add_argument("--max-workers", type=int, default=6)
     p_sv.add_argument("--soft-max-sheets", type=int, default=8)
     p_sv.add_argument("--clips-per-sheet", type=int, default=6)
+    p_sv.add_argument("--allow-partial", action="store_true")
     p_sv.set_defaults(func=cmd_slice_verify)
 
     p_av = sub.add_parser("assemble-vf-report")

@@ -607,8 +607,11 @@ def extract_script_verification_sheets(
     tile_w = max(160, int(round(int(tile_width) / 2)) * 2)
     fmt, q = _normalize_sheet_format(image_format, jpeg_quality)
     allowed_ids = {int(cid) for cid in clip_ids} if clip_ids else None
+    requested_clip_ids = sorted(allowed_ids) if allowed_ids else []
 
-    video_durations: Dict[str, float] = {vp: float(probe_video(vp)["duration_seconds"]) for vp in resolved_videos}
+    video_metas: Dict[str, Dict[str, Any]] = {vp: probe_video(vp) for vp in resolved_videos}
+    video_durations: Dict[str, float] = {vp: float(m["duration_seconds"]) for vp, m in video_metas.items()}
+    video_widths: Dict[str, int] = {vp: int(m.get("width") or 0) for vp, m in video_metas.items()}
 
     sample_specs: List[Dict[str, Any]] = []
     verified_clip_ids: List[int] = []
@@ -664,10 +667,16 @@ def extract_script_verification_sheets(
             )
 
     if not sample_specs:
-        return {"clip_count": 0, "sheet_count": 0, "sheets": []}
+        empty_res: Dict[str, Any] = {"clip_count": 0, "sheet_count": 0, "sheets": []}
+        if requested_clip_ids:
+            empty_res["partial"] = True
+            empty_res["requested_clip_ids"] = requested_clip_ids
+        return empty_res
 
     cjk_font = _find_cjk_font_file()
     font_opt = f"fontfile='{_escape_ffmpeg_filter_path(str(cjk_font))}':" if cjk_font else ""
+    tile_ext = "jpg" if fmt == "jpg" else "png"
+    tile_codec = ["-c:v", "mjpeg", "-q:v", "2"] if fmt == "jpg" else ["-c:v", "png"]
 
     per_sheet = cols * rows
     with tempfile.TemporaryDirectory() as tmp_dir_str:
@@ -780,11 +789,15 @@ def extract_script_verification_sheets(
             with ThreadPoolExecutor(max_workers=sheet_workers) as pool:
                 sheets = list(pool.map(_assemble_verify_sheet, sheet_jobs))
 
-    return {
+    result_payload: Dict[str, Any] = {
         "clip_count": len(verified_clip_ids),
         "sheet_count": len(sheets),
         "sheets": sheets,
     }
+    if requested_clip_ids:
+        result_payload["partial"] = True
+        result_payload["requested_clip_ids"] = requested_clip_ids
+    return result_payload
 
 
 _SHOWINFO_PTS_RE = re.compile(r"pts_time:\s*([0-9]+(?:\.[0-9]+)?)")
