@@ -46,10 +46,12 @@ from subtitle_engine import (  # noqa: E402
     NARRATION_CHARS_PER_SECOND,
     NARRATION_DURATION_TOLERANCE_SECONDS,
     PACING_FREEZE_RATIO_LIMIT,
+    PACING_P10_FREEZE_RATIO_LIMIT,
     build_subtitle_index,
     combine_subtitles,
     effective_narration_cps,
     ms_to_timestamp,
+    p10_safe_narration_cps,
     parse_exclude_ranges,
     parse_script_timestamp_range,
     shift_srt_timestamps,
@@ -363,6 +365,38 @@ def _detect_cameo_soft_exclude_ranges(subtitle_text: str, pad_ms: int = 2000) ->
     return merged
 
 
+def _resolve_validation_cps_pair(
+    voice_rate: float,
+    *,
+    expected_cps: float = 0.0,
+    p10_safe_cps: float = 0.0,
+) -> Tuple[float, float]:
+    """Resolve (expected_cps, p10_safe_cps) from explicit args -> voice_config.toml -> calibrated defaults."""
+    exp = float(expected_cps or 0.0)
+    p10 = float(p10_safe_cps or 0.0)
+    if exp <= 0 or p10 <= 0:
+        try:
+            prof = load_voice_profile(DEFAULT_PROFILE_PATH)
+            active = prof.get("active") or {}
+            eng = str(active.get("engine") or "")
+            eng_cfg = (prof.get("engines") or {}).get(eng) or {}
+            if exp <= 0:
+                raw_exp = active.get("expected_cps") or eng_cfg.get("expected_cps") or 0.0
+                if float(raw_exp) > 0:
+                    exp = float(raw_exp)
+            if p10 <= 0:
+                raw_p10 = active.get("p10_safe_cps") or eng_cfg.get("p10_safe_cps") or 0.0
+                if float(raw_p10) > 0:
+                    p10 = float(raw_p10)
+        except Exception:
+            pass
+    if exp <= 0:
+        exp = effective_narration_cps(voice_rate)
+    if p10 <= 0:
+        p10 = p10_safe_narration_cps(voice_rate, expected_cps=exp if (expected_cps and expected_cps > 0) else 0.0)
+    return round(exp, 3), round(p10, 3)
+
+
 def _validate_and_save_script(
     items: List[Dict[str, Any]],
     *,
@@ -373,6 +407,8 @@ def _validate_and_save_script(
     strict_copy: bool = False,
     exclude_ranges_raw: str = "",
     voice_rate: float = 0.0,
+    expected_cps: float = 0.0,
+    p10_safe_cps: float = 0.0,
 ) -> Dict[str, Any]:
     subtitle_text = Path(subtitles_path).expanduser().resolve().read_text(encoding="utf-8")
     video_paths = [str(Path(v).expanduser().resolve()) for v in (videos or [])]
@@ -380,6 +416,11 @@ def _validate_and_save_script(
     exclude_ranges = parse_exclude_ranges(exclude_ranges_raw) if exclude_ranges_raw else []
     video_durations_ms = _probe_existing_video_durations_ms(video_paths)
     eff_rate = _resolve_validation_voice_rate(voice_rate)
+    eff_expected_cps, eff_p10_cps = _resolve_validation_cps_pair(
+        eff_rate,
+        expected_cps=expected_cps,
+        p10_safe_cps=p10_safe_cps,
+    )
     result = validate_narration_script_items(
         items,
         subtitle_index,
@@ -387,19 +428,33 @@ def _validate_and_save_script(
         exclude_ranges=exclude_ranges,
         video_durations_ms=video_durations_ms or None,
         voice_rate=eff_rate,
+        expected_cps=eff_expected_cps,
+        p10_safe_cps=eff_p10_cps,
     )
 
     total_ms = 0
     ost1_ms = 0
+    eff_ost0_sec = 0.0
+    eff_ost1_sec = 0.0
     for item in result.items:
         try:
             start_ms, end_ms, _ = parse_script_timestamp_range(item.get("timestamp", ""))
             dur = max(0, end_ms - start_ms)
+            dur_s = dur / 1000.0
             total_ms += dur
             if int(item.get("OST", 0)) == 1:
                 ost1_ms += dur
+                eff_ost1_sec += dur_s
+            else:
+                nar_chars = len(re.sub(r"\s+", "", str(item.get("narration") or "")))
+                est_tts_s = nar_chars / max(0.1, eff_expected_cps)
+                eff_ost0_sec += min(dur_s, est_tts_s)
         except Exception:
             pass
+
+    eff_total_sec = eff_ost0_sec + eff_ost1_sec
+    eff_ost_ratio_pct = round((eff_ost1_sec / eff_total_sec) * 100.0, 1) if eff_total_sec > 0 else 0.0
+    raw_ost_ratio_pct = round((ost1_ms / total_ms) * 100.0, 1) if total_ms > 0 else 0.0
 
     is_valid = bool(result.valid)
     errors = list(result.errors)
@@ -457,13 +512,19 @@ def _validate_and_save_script(
         out_path.write_text(json.dumps(result.items, ensure_ascii=False, indent=2), encoding="utf-8")
         saved_output = str(out_path)
 
+    overlong_trim_count = sum(1 for w in warnings if str(w).startswith("OVERLONG_SOURCE_TRIM:"))
     payload: Dict[str, Any] = {
         "valid": is_valid,
         "errors": errors,
         "warnings": warnings,
         "item_count": len(result.items),
+        "expected_cps": eff_expected_cps,
+        "p10_safe_cps": eff_p10_cps,
         "estimated_total_seconds": round(total_ms / 1000.0, 2),
-        "estimated_ost_ratio_percent": round((ost1_ms / total_ms) * 100.0, 1) if total_ms > 0 else 0.0,
+        "estimated_rendered_seconds": round(eff_total_sec, 2),
+        "estimated_ost_ratio_percent": eff_ost_ratio_pct,
+        "raw_ost_ratio_percent": raw_ost_ratio_pct,
+        "overlong_source_trim_count": overlong_trim_count,
         "soft_exclude_ranges": cameo_ranges,
         "output": saved_output,
         "_normalized_items": result.items,
@@ -519,6 +580,8 @@ def cmd_validate_script(args: argparse.Namespace) -> None:
         strict_copy=bool(getattr(args, "strict_copy", False)),
         exclude_ranges_raw=getattr(args, "exclude_ranges", "") or "",
         voice_rate=float(getattr(args, "voice_rate", 0.0) or 0.0),
+        expected_cps=float(getattr(args, "expected_cps", 0.0) or 0.0),
+        p10_safe_cps=float(getattr(args, "p10_safe_cps", 0.0) or 0.0),
     )
     payload.pop("_normalized_items", None)
     _emit({"status": "ok", **payload})
@@ -949,6 +1012,63 @@ def _align_copy_shards_to_subtitles(
     return cut_points_sec, opening_hook_hint
 
 
+_CALIBRATED_HEADER_RE = re.compile(r"^#\s*(?:Calibrated\s+offset|Offset\s+applied)\s*:", re.IGNORECASE | re.MULTILINE)
+
+
+def _detect_unapplied_subtitle_offset(
+    sub_path: Path,
+    raw_sub: str,
+    out_dir: Path,
+) -> Optional[Tuple[float, Path]]:
+    """Return (offset_seconds, source_meta_path) if calibration metadata reports |offset| > 0.5s unapplied."""
+    if "_calibrated" in sub_path.stem.lower() or _CALIBRATED_HEADER_RE.search(raw_sub or ""):
+        return None
+    search_dirs: List[Path] = []
+    for d in (sub_path.parent, out_dir, out_dir.parent):
+        try:
+            rd = d.resolve()
+        except Exception:
+            rd = d
+        if rd not in search_dirs:
+            search_dirs.append(rd)
+
+    for d in search_dirs:
+        cal_p = d / "calibration_report.json"
+        if cal_p.exists():
+            try:
+                cdata = json.loads(cal_p.read_text(encoding="utf-8"))
+                if bool(cdata.get("applied", False)):
+                    return None
+                raw_off = (
+                    cdata.get("offset_sec")
+                    if cdata.get("offset_sec") is not None
+                    else cdata.get("offset_seconds")
+                    if cdata.get("offset_seconds") is not None
+                    else cdata.get("estimated_offset_seconds")
+                )
+                if raw_off is not None and abs(float(raw_off)) > 0.5:
+                    return float(raw_off), cal_p
+            except Exception:
+                pass
+
+    for d in search_dirs:
+        prep_p = d / "stage1_prep_manifest.json"
+        if prep_p.exists():
+            try:
+                pdata = json.loads(prep_p.read_text(encoding="utf-8"))
+                if bool(pdata.get("srt_offset_applied", False)) or bool(pdata.get("auto_aligned_srt", False)):
+                    return None
+                if abs(float(pdata.get("applied_offset_seconds") or 0.0)) > 0.01:
+                    return None
+                est = pdata.get("srt_offset_estimate") or {}
+                raw_off = est.get("offset_seconds")
+                if raw_off is not None and abs(float(raw_off)) > 0.5:
+                    return float(raw_off), prep_p
+            except Exception:
+                pass
+    return None
+
+
 def cmd_split_episode(args: argparse.Namespace) -> None:
     sub_path = Path(args.subtitles).expanduser().resolve()
     if not sub_path.exists():
@@ -957,6 +1077,45 @@ def cmd_split_episode(args: argparse.Namespace) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     raw_sub = sub_path.read_text(encoding="utf-8")
+    apply_offset = getattr(args, "apply_offset", None)
+    ignore_offset_check = bool(getattr(args, "ignore_offset_check", False))
+    calibrated_sub_path = ""
+    applied_offset_sec: Optional[float] = None
+
+    if apply_offset is not None and abs(float(apply_offset)) > 1e-6:
+        applied_offset_sec = round(float(apply_offset), 3)
+        shifted_sub = shift_srt_timestamps(raw_sub, applied_offset_sec)
+        cal_header = f"# Calibrated offset: {applied_offset_sec:+.2f}s (source: {sub_path.name})\n"
+        raw_sub = cal_header + shifted_sub
+        target_cal = sub_path.parent / "combined_subtitles_calibrated.txt"
+        try:
+            target_cal.write_text(raw_sub, encoding="utf-8")
+        except OSError:
+            target_cal = out_dir / "combined_subtitles_calibrated.txt"
+            target_cal.write_text(raw_sub, encoding="utf-8")
+        calibrated_sub_path = str(target_cal)
+    elif not ignore_offset_check:
+        detected = _detect_unapplied_subtitle_offset(sub_path, raw_sub, out_dir)
+        if detected is not None:
+            det_off, meta_p = detected
+            _emit(
+                {
+                    "status": "error",
+                    "code": "SUBTITLE_OFFSET_UNAPPLIED",
+                    "detected_offset_seconds": round(det_off, 3),
+                    "calibration_source": str(meta_p),
+                    "message": (
+                        f"Detected unapplied subtitle offset {det_off:+.2f}s in {meta_p.name} "
+                        f"(|offset| > 0.5s), but {sub_path.name} is not calibrated."
+                    ),
+                    "hint": (
+                        f"Re-run split-episode with --apply-offset {det_off:+.2f} to generate "
+                        "combined_subtitles_calibrated.txt automatically (or pass --ignore-offset-check if already calibrated)."
+                    ),
+                },
+                exit_code=1,
+            )
+
     header_lines, parsed_blocks = _parse_subtitle_header_and_blocks(raw_sub)
     soft_exclude_ranges = _detect_cameo_soft_exclude_ranges(raw_sub)
     _emit_worker_tools(out_dir)
@@ -1128,6 +1287,9 @@ def cmd_split_episode(args: argparse.Namespace) -> None:
         "soft_exclude_ranges": soft_exclude_ranges,
         "shards": shards_meta,
     }
+    if calibrated_sub_path:
+        payload["calibrated_subtitles_path"] = calibrated_sub_path
+        payload["applied_offset_seconds"] = applied_offset_sec
     if shard_count == 2:
         payload.update(
             {
@@ -2860,6 +3022,143 @@ def cmd_test_tts(args: argparse.Namespace) -> None:
     )
 
 
+_PROTECTED_PROFILE_BOOL_KEYS = frozenset({"subtitle_mask_enabled", "no_upscale", "subtitle_enabled"})
+_VF_HARDCODED_RE = re.compile(r"(?:\*\*)?Hardcoded\s+Subtitles(?:\*\*)?\s*:\s*([^\n]+)", re.IGNORECASE)
+
+
+def _parse_hardcoded_subtitles_from_vf(vf_path: Optional[Path]) -> Optional[bool]:
+    if not vf_path or not vf_path.exists():
+        return None
+    try:
+        text = vf_path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    m = _VF_HARDCODED_RE.search(text)
+    if not m:
+        return None
+    val = m.group(1).strip().strip("*`").lower()
+    if re.match(r"^(yes|true|1|有|是)\b", val):
+        return True
+    if re.match(r"^(no|false|0|无|否)\b", val):
+        return False
+    return None
+
+
+def _resolve_effective_subtitle_mask(
+    args: argparse.Namespace,
+    script_path: Path,
+    work_dir: Path,
+) -> Dict[str, Any]:
+    """Resolve tri-state subtitle_mask with hardcoded-subtitle auto-gating and series_profile inheritance."""
+    cli_mask = getattr(args, "subtitle_mask", None)
+    allow_no_mask = bool(getattr(args, "allow_no_subtitle_mask", False))
+
+    vf_path: Optional[Path] = None
+    explicit_vf = getattr(args, "visual_verification", "") or ""
+    if explicit_vf:
+        cand = Path(explicit_vf).expanduser().resolve()
+        if cand.exists():
+            vf_path = cand
+    else:
+        for cand in (
+            script_path.parent / "visual_verification.md",
+            work_dir / "visual_verification.md",
+            work_dir.parent / "visual_verification.md",
+        ):
+            if cand.exists():
+                vf_path = cand
+                break
+
+    hardcoded_detected = _parse_hardcoded_subtitles_from_vf(vf_path)
+
+    profile_mask: Optional[bool] = None
+    sp_arg = getattr(args, "series_profile", "") or getattr(args, "save_series_profile", "") or ""
+    if sp_arg:
+        sp_p = Path(sp_arg).expanduser().resolve()
+        if sp_p.exists():
+            try:
+                pdata = json.loads(sp_p.read_text(encoding="utf-8"))
+                raw_pm = (pdata.get("render_options") or {}).get("subtitle_mask_enabled")
+                if isinstance(raw_pm, bool):
+                    profile_mask = raw_pm
+            except Exception:
+                pass
+
+    auto_enabled = False
+    inherited = False
+    explicit = cli_mask is not None
+    if cli_mask is True:
+        effective = True
+        reason = "explicit_cli"
+    elif cli_mask is False:
+        if hardcoded_detected is True and not allow_no_mask:
+            effective = True
+            auto_enabled = True
+            reason = "auto_hardcoded_subtitles"
+            print(
+                "[AUTO-MASK] Detected hardcoded subtitles in visual_verification.md; enabling --subtitle-mask",
+                file=sys.stderr,
+            )
+        else:
+            effective = False
+            reason = "explicit_no_mask"
+    else:
+        if hardcoded_detected is True and not allow_no_mask:
+            effective = True
+            auto_enabled = True
+            reason = "auto_hardcoded_subtitles"
+            print(
+                "[AUTO-MASK] Detected hardcoded subtitles in visual_verification.md; enabling --subtitle-mask",
+                file=sys.stderr,
+            )
+        elif profile_mask is True and not allow_no_mask:
+            effective = True
+            inherited = True
+            reason = "inherited_series_profile"
+        else:
+            effective = False
+            reason = "default_off"
+
+    return {
+        "enabled": effective,
+        "explicit": explicit,
+        "auto_enabled": auto_enabled,
+        "inherited_from_profile": inherited,
+        "hardcoded_detected": hardcoded_detected,
+        "vf_path": str(vf_path) if vf_path else "",
+        "reason": reason,
+    }
+
+
+def _safe_merge_series_profile(
+    existing: Dict[str, Any],
+    incoming_render_options: Optional[Dict[str, Any]] = None,
+    *,
+    explicit_bool_keys: Optional[Sequence[str]] = None,
+    episode_label: str = "",
+) -> Dict[str, Any]:
+    """Incrementally merge render_options into series_profile without clobbering confirmed booleans."""
+    merged = dict(existing or {})
+    cur_ropts = dict(merged.get("render_options") or {})
+    explicit_set = set(explicit_bool_keys or ())
+    incoming = dict(incoming_render_options or {})
+
+    for k, v in incoming.items():
+        if v is None:
+            continue
+        if k in _PROTECTED_PROFILE_BOOL_KEYS and k in cur_ropts and k not in explicit_set:
+            if k == "subtitle_mask_enabled" and v is True and incoming.get("subtitle_mask_auto_enabled") is True:
+                cur_ropts[k] = True
+            continue
+        cur_ropts[k] = v
+
+    if cur_ropts:
+        merged["render_options"] = cur_ropts
+    if episode_label:
+        merged["updated_by_episode"] = str(episode_label)
+    return merged
+
+
 def _run_render_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
     profile_path = Path(args.profile).expanduser().resolve() if args.profile else DEFAULT_PROFILE_PATH
     profile = load_voice_profile(profile_path)
@@ -2926,6 +3225,7 @@ def _run_render_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                     if old_text and old_mp3.exists() and old_mp3.stat().st_size > 0:
                         reuse_tts_map[old_text] = old_mp3
 
+    mask_info = _resolve_effective_subtitle_mask(args, script_path, work_dir)
     use_single_pass = not bool(getattr(args, "two_pass", False))
     result = render_narration_video(
         script_items=script_items,
@@ -2940,7 +3240,7 @@ def _run_render_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
         bgm_file=getattr(args, "bgm_file", ""),
         bgm_volume=float(getattr(args, "bgm_volume", 0.2)),
         subtitle_enabled=not bool(getattr(args, "no_subtitles", False)),
-        subtitle_mask_enabled=bool(getattr(args, "subtitle_mask", False)),
+        subtitle_mask_enabled=bool(mask_info["enabled"]),
         font_name=getattr(args, "font_name", "Hiragino Sans GB"),
         font_size=int(getattr(args, "font_size", 0)),
         threads=int(getattr(args, "threads", 0)),
@@ -2959,11 +3259,14 @@ def _run_render_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             "voice_name": voice_name,
             "voice_rate": rate,
             "voice_pitch": pitch,
+            "subtitle_mask_explicit": bool(mask_info["explicit"]),
+            "subtitle_mask_auto_enabled": bool(mask_info["auto_enabled"]),
         },
     )
     result["tts_engine"] = engine_id
     result["voice_name"] = voice_name
     result["work_dir"] = str(work_dir)
+    result["subtitle_mask_gate"] = mask_info
 
     save_prof_path = getattr(args, "save_series_profile", "") or ""
     if save_prof_path and result.get("manifest_path"):
@@ -2974,8 +3277,20 @@ def _run_render_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 existing_prof = json.loads(prof_path.read_text(encoding="utf-8"))
             except Exception:
                 existing_prof = {}
-        if result.get("render_options"):
-            existing_prof.setdefault("render_options", {}).update(result["render_options"])
+        explicit_bools: List[str] = []
+        if mask_info["explicit"]:
+            explicit_bools.append("subtitle_mask_enabled")
+        if bool(getattr(args, "no_subtitles", False)):
+            explicit_bools.append("subtitle_enabled")
+        if bool(getattr(args, "no_upscale", False)):
+            explicit_bools.append("no_upscale")
+        ep_label = getattr(args, "episode_label", "") or script_path.parent.name
+        existing_prof = _safe_merge_series_profile(
+            existing_prof,
+            result.get("render_options") or {},
+            explicit_bool_keys=explicit_bools,
+            episode_label=ep_label,
+        )
         if result.get("summary"):
             existing_prof["last_episode_summary"] = result["summary"]
         prof_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3085,10 +3400,27 @@ def cmd_series_profile(args: argparse.Namespace) -> None:
         mdata = json.loads(mp.read_text(encoding="utf-8"))
         ropts = mdata.get("render_options") or {}
         if ropts:
-            existing.setdefault("render_options", {}).update(ropts)
+            manifest_explicit: List[str] = []
+            if bool(ropts.get("subtitle_mask_explicit", False)):
+                manifest_explicit.append("subtitle_mask_enabled")
+            existing = _safe_merge_series_profile(
+                existing,
+                ropts,
+                explicit_bool_keys=manifest_explicit,
+                episode_label=getattr(args, "episode", "") or mp.parent.name,
+            )
         summary = mdata.get("summary") or {}
         if summary:
             existing["last_episode_summary"] = summary
+
+    cli_mask = getattr(args, "subtitle_mask", None)
+    if cli_mask is not None:
+        existing = _safe_merge_series_profile(
+            existing,
+            {"subtitle_mask_enabled": bool(cli_mask)},
+            explicit_bool_keys=["subtitle_mask_enabled"],
+            episode_label=getattr(args, "episode", "") or "",
+        )
 
     kv = _parse_kv_options(args.set_kv)
     for k, v in kv.items():
@@ -3096,6 +3428,9 @@ def cmd_series_profile(args: argparse.Namespace) -> None:
             existing.setdefault("render_options", {})[k.split(".", 1)[1]] = v
         else:
             existing[k] = v
+
+    if getattr(args, "episode", ""):
+        existing["updated_by_episode"] = args.episode
 
     prof_path.parent.mkdir(parents=True, exist_ok=True)
     prof_path.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -3319,6 +3654,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.add_argument("--strict-copy", action="store_true", help="Fail validation if normalized OST=0 narration coverage falls outside 98%%-102%% of --narration-copy")
     p_val.add_argument("--exclude-ranges", default="", help="Optional comma-separated hard exclusion ranges (e.g. 00:00:00-00:00:08,00:49:19-00:51:51)")
     p_val.add_argument("--voice-rate", type=float, default=0.0, help="TTS voice rate for freeze-frame pacing validation (0 = auto from active voice profile or 1.2)")
+    p_val.add_argument("--expected-cps", type=float, default=0.0, help="Override expected mean chars/sec for duration & trimmed OST estimation (0 = auto ~5.65@1.2x)")
+    p_val.add_argument("--p10-safe-cps", type=float, default=0.0, help="Override slow-tail p10 safety floor chars/sec for freeze-frame error gating (0 = auto ~4.85@1.2x)")
     p_val.set_defaults(func=cmd_validate_script)
 
     p_scenes = sub.add_parser("detect-scenes", help="Detect visual scene-cut timestamps via FFmpeg for Stage 4A alignment")
@@ -3343,6 +3680,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_split.add_argument("--scene-cuts", default="", help="Optional scene_cuts.txt/.json path to slice per shard")
     p_split.add_argument("--plot-analysis", default="", help="Optional plot_analysis.md path to boost semantic anchor-aligned cut points")
     p_split.add_argument("--read-buffer", type=float, default=15.0, help="Read-only subtitle context buffer in seconds on each side of shard write_range (default 15.0)")
+    p_split.add_argument("--apply-offset", type=float, default=None, help="Shift all subtitle timestamps by offset seconds and write combined_subtitles_calibrated.txt before splitting")
+    p_split.add_argument("--ignore-offset-check", action="store_true", help="Bypass unapplied calibration_report.json / stage1_prep_manifest.json offset gate")
     p_split.set_defaults(func=cmd_split_episode)
 
     p_merge = sub.add_parser("merge-scripts", help="Merge sharded script JSONs, renumber _id/OST=1, validate, and optionally extract+slice verify sheets")
@@ -3538,7 +3877,12 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--bgm-file", default="")
         p.add_argument("--bgm-volume", type=float, default=0.2)
         p.add_argument("--no-subtitles", action="store_true")
-        p.add_argument("--subtitle-mask", action="store_true")
+        p.add_argument("--subtitle-mask", dest="subtitle_mask", action="store_true", default=None, help="Enable bottom black subtitle mask (auto-enabled if visual_verification.md reports Hardcoded Subtitles: yes)")
+        p.add_argument("--no-subtitle-mask", dest="subtitle_mask", action="store_false", help="Explicitly disable bottom subtitle mask (use with --allow-no-subtitle-mask if hardcoded subtitles exist)")
+        p.add_argument("--allow-no-subtitle-mask", action="store_true", help="Allow rendering without subtitle mask even when visual_verification.md reports Hardcoded Subtitles: yes")
+        p.add_argument("--visual-verification", default="", help="Optional path to visual_verification.md for hardcoded-subtitle auto-mask gate")
+        p.add_argument("--series-profile", default="", help="Optional existing series_profile.json to inherit confirmed defaults such as subtitle_mask_enabled")
+        p.add_argument("--episode-label", default="", help="Optional episode identifier recorded as updated_by_episode in series_profile.json")
         p.add_argument("--font-name", default="Hiragino Sans GB")
         p.add_argument(
             "--font-size",
@@ -3600,6 +3944,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_sprof.add_argument("action", choices=["show", "save"])
     p_sprof.add_argument("--path", required=True, help="Path to <drama>_series_profile.json")
     p_sprof.add_argument("--from-manifest", default="", help="Import render_options & summary from a prior render_manifest.json")
+    p_sprof.add_argument("--subtitle-mask", dest="subtitle_mask", action="store_true", default=None, help="Explicitly set render_options.subtitle_mask_enabled=true")
+    p_sprof.add_argument("--no-subtitle-mask", dest="subtitle_mask", action="store_false", help="Explicitly set render_options.subtitle_mask_enabled=false")
+    p_sprof.add_argument("--episode", default="", help="Episode identifier recorded as updated_by_episode")
     p_sprof.add_argument("--set", dest="set_kv", action="append", default=[], help="Set key=value (supports render_options.key=val)")
     p_sprof.set_defaults(func=cmd_series_profile)
 

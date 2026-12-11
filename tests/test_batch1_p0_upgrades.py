@@ -240,10 +240,10 @@ def test_p0_1_worker_tools_version_sync_and_phase_b_handoff(tmp_path: Path):
     stale = work_dir / "_worker_tools.py"
     stale.write_text('# stale old worker tools\nWORKER_TOOLS_VERSION = "1.0.0"\n', encoding="utf-8")
 
-    # Calling _emit_worker_tools should auto-upgrade to 2.2.0
+    # Calling _emit_worker_tools should auto-upgrade to the template's current version
     synced = cli_mod._emit_worker_tools(work_dir)
     assert Path(synced) == stale
-    assert cli_mod._read_worker_tools_version(stale) == "2.2.0"
+    assert cli_mod._read_worker_tools_version(stale) == cli_mod._read_worker_tools_version(WORKER_TOOLS)
 
     # run-state save via workspace-local _worker_tools.py auto-generates phase_b_handoff.md
     state_p = work_dir / "run_state.json"

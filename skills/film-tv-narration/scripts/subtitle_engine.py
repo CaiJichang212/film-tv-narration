@@ -24,10 +24,15 @@ SRT_RANGE_RE = re.compile(
 VIDEO_HEADER_RE = re.compile(r"^#\s*视频\s*(?P<video_id>\d+)(?:\s*[:：]\s*(?P<video_name>.+?))?\s*$")
 
 NARRATION_CHARS_PER_SECOND = 4.6
+EXPECTED_CPS_AT_DEFAULT_RATE = 5.65
+P10_SAFE_CPS_AT_DEFAULT_RATE = 4.85
 DEFAULT_VALIDATION_VOICE_RATE = 1.2
 NARRATION_DURATION_TOLERANCE_SECONDS = 0.5
 PACING_FREEZE_RATIO_LIMIT = 1.55
+PACING_P10_FREEZE_RATIO_LIMIT = 1.50
 PACING_WARN_RATIO_LIMIT = 1.30
+OVERLONG_SOURCE_TRIM_RATIO = 1.35
+OVERLONG_SOURCE_TRIM_MIN_SEC = 6.0
 PUBLIC_SCRIPT_FIELDS = ["_id", "video_id", "video_name", "timestamp", "picture", "narration", "OST"]
 _HTML_TAG_RE = re.compile(r"</?[a-zA-Z][^>]*>")
 _ASS_OVERRIDE_RE = re.compile(r"\{\\[^}]*\}")
@@ -371,22 +376,46 @@ def _count_narration_chars(text: str) -> int:
 
 
 def effective_narration_cps(voice_rate: float = DEFAULT_VALIDATION_VOICE_RATE) -> float:
-    """Effective spoken CJK chars/sec calibrated for TTS voice_rate (~5.52 chars/s at 1.2x)."""
+    """Expected mean spoken CJK chars/sec calibrated for TTS voice_rate (~5.65 chars/s at 1.2x)."""
     rate = max(0.5, min(2.5, float(voice_rate or DEFAULT_VALIDATION_VOICE_RATE)))
-    return NARRATION_CHARS_PER_SECOND * rate
+    return round(EXPECTED_CPS_AT_DEFAULT_RATE * (rate / DEFAULT_VALIDATION_VOICE_RATE), 3)
 
 
-def _max_narration_chars(start_ms: int, end_ms: int, voice_rate: float = DEFAULT_VALIDATION_VOICE_RATE) -> int:
-    """Hard ceiling preventing >1.55x slowdown / tpad freeze-frames during rendering."""
+def p10_safe_narration_cps(
+    voice_rate: float = DEFAULT_VALIDATION_VOICE_RATE,
+    *,
+    expected_cps: float = 0.0,
+) -> float:
+    """Slow-tail p10 safety floor CPS (~4.85 chars/s at 1.2x, or 0.85x expected_cps) to prevent tpad freeze-frames."""
+    if expected_cps and float(expected_cps) > 0:
+        return round(float(expected_cps) * 0.85, 3)
+    rate = max(0.5, min(2.5, float(voice_rate or DEFAULT_VALIDATION_VOICE_RATE)))
+    return round(P10_SAFE_CPS_AT_DEFAULT_RATE * (rate / DEFAULT_VALIDATION_VOICE_RATE), 3)
+
+
+def _max_narration_chars(
+    start_ms: int,
+    end_ms: int,
+    voice_rate: float = DEFAULT_VALIDATION_VOICE_RATE,
+    *,
+    p10_safe_cps: float = 0.0,
+) -> int:
+    """Hard ceiling using slow-tail p10_safe_cps preventing >1.50x slowdown / tpad freeze-frames."""
     duration_sec = max(0.0, (end_ms - start_ms) / 1000.0)
-    cps = effective_narration_cps(voice_rate)
-    return max(6, int(duration_sec * cps * PACING_FREEZE_RATIO_LIMIT))
+    cps = float(p10_safe_cps) if (p10_safe_cps and float(p10_safe_cps) > 0) else p10_safe_narration_cps(voice_rate)
+    return max(6, int(duration_sec * cps * PACING_P10_FREEZE_RATIO_LIMIT))
 
 
-def _warn_narration_chars(start_ms: int, end_ms: int, voice_rate: float = DEFAULT_VALIDATION_VOICE_RATE) -> int:
-    """Soft warning ceiling (~1.30x slowdown) to keep visual pacing smooth."""
+def _warn_narration_chars(
+    start_ms: int,
+    end_ms: int,
+    voice_rate: float = DEFAULT_VALIDATION_VOICE_RATE,
+    *,
+    expected_cps: float = 0.0,
+) -> int:
+    """Soft warning ceiling (~1.30x slowdown against expected_cps) to keep visual pacing smooth."""
     duration_sec = max(0.0, (end_ms - start_ms) / 1000.0)
-    cps = effective_narration_cps(voice_rate)
+    cps = float(expected_cps) if (expected_cps and float(expected_cps) > 0) else effective_narration_cps(voice_rate)
     return max(5, int(duration_sec * cps * PACING_WARN_RATIO_LIMIT))
 
 
@@ -424,6 +453,8 @@ def validate_narration_script_items(
     video_durations_ms: Optional[Dict[int, int]] = None,
     long_clip_warn_chars: int = 45,
     voice_rate: float = DEFAULT_VALIDATION_VOICE_RATE,
+    expected_cps: float = 0.0,
+    p10_safe_cps: float = 0.0,
 ) -> ScriptValidationResult:
     """Validate Film & TV narration clip JSON against timestamps, overlaps, exclusions, OST, and pacing rules."""
     errors: List[str] = []
@@ -519,22 +550,47 @@ def validate_narration_script_items(
 
                 if ost == 0:
                     clip_dur_sec = max(0.01, (end_ms - start_ms) / 1000.0)
-                    max_chars = _max_narration_chars(start_ms, end_ms, voice_rate=voice_rate)
-                    warn_chars = _warn_narration_chars(start_ms, end_ms, voice_rate=voice_rate)
+                    eff_expected_cps = (
+                        float(expected_cps)
+                        if (expected_cps and float(expected_cps) > 0)
+                        else effective_narration_cps(voice_rate)
+                    )
+                    eff_p10_cps = (
+                        float(p10_safe_cps)
+                        if (p10_safe_cps and float(p10_safe_cps) > 0)
+                        else p10_safe_narration_cps(voice_rate, expected_cps=expected_cps)
+                    )
+                    max_chars = _max_narration_chars(start_ms, end_ms, voice_rate=voice_rate, p10_safe_cps=eff_p10_cps)
+                    warn_chars = _warn_narration_chars(start_ms, end_ms, voice_rate=voice_rate, expected_cps=eff_expected_cps)
                     actual_chars = _count_narration_chars(narration_text)
-                    est_tts_sec = actual_chars / effective_narration_cps(voice_rate)
+                    est_tts_sec = actual_chars / eff_expected_cps
                     est_ratio = est_tts_sec / clip_dur_sec
-                    if actual_chars > max_chars:
+                    p10_tts_sec = actual_chars / eff_p10_cps
+                    p10_ratio = p10_tts_sec / clip_dur_sec
+                    if p10_ratio > PACING_P10_FREEZE_RATIO_LIMIT and actual_chars > max_chars:
                         errors.append(
-                            f"片段 _id={item_id} 解说字数过密，将触发减速定格 ({actual_chars} 字 > 允许上限 {max_chars} 字，窗口 {clip_dur_sec:.1f}s，预估 {voice_rate:.2g}x 配音 {est_tts_sec:.1f}s ≈ {est_ratio:.2f}x)"
+                            f"片段 _id={item_id} 解说字数触发慢尾静帧红线，将触发减速定格 ({actual_chars} 字 > p10安全上限 {max_chars} 字，"
+                            f"窗口 {clip_dur_sec:.1f}s，均速 {eff_expected_cps:.2f}字/s 预估 {est_ratio:.2f}x，"
+                            f"p10底速 {eff_p10_cps:.2f}字/s 预估 {p10_ratio:.2f}x > {PACING_P10_FREEZE_RATIO_LIMIT:.2f}x)"
                         )
                     elif actual_chars > warn_chars:
                         warnings.append(
-                            f"片段 _id={item_id} 预估语速偏紧 ({actual_chars} 字 / {clip_dur_sec:.1f}s，预估 {est_ratio:.2f}x > {PACING_WARN_RATIO_LIMIT:.2f}x)，建议适度扩窗或拆句以防轻微减速"
+                            f"片段 _id={item_id} 预估语速偏紧 ({actual_chars} 字 / {clip_dur_sec:.1f}s，"
+                            f"均速预估 {est_ratio:.2f}x > {PACING_WARN_RATIO_LIMIT:.2f}x，p10预估 {p10_ratio:.2f}x)，"
+                            f"建议适度扩窗或拆句以防轻微减速"
                         )
                     elif long_clip_warn_chars > 0 and actual_chars > long_clip_warn_chars:
                         warnings.append(
                             f"片段 _id={item_id} 解说字数较长 ({actual_chars} 字 > {long_clip_warn_chars} 字)，建议按句号/逗号拆分以提升音画节奏"
+                        )
+                    if (
+                        est_tts_sec > 0.01
+                        and clip_dur_sec > OVERLONG_SOURCE_TRIM_MIN_SEC
+                        and (clip_dur_sec / est_tts_sec) > OVERLONG_SOURCE_TRIM_RATIO
+                    ):
+                        warnings.append(
+                            f"OVERLONG_SOURCE_TRIM: 片段 _id={item_id} 画面窗口过长 ({clip_dur_sec:.1f}s vs 预估配音 {est_tts_sec:.1f}s，"
+                            f"src/tts={clip_dur_sec / est_tts_sec:.2f}x > {OVERLONG_SOURCE_TRIM_RATIO:.2f}x)，建议收紧窗口减少 heavy_trim"
                         )
         except ValueError as exc:
             errors.append(f"片段 _id={item_id} 时间戳无效: {exc}")
