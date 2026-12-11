@@ -4376,27 +4376,43 @@ def _render_phase_b_handoff_markdown(state: Dict[str, Any], state_path: Path) ->
     work_dir = state.get("work_dir") or str(state_path.parent)
     videos = state.get("videos") or []
     videos_str = ", ".join(str(v) for v in videos) if videos else "<video_path>"
+
+    vn_path_str = str(state.get("visual_notes") or "").strip()
+    vn_hardcoded = _parse_hardcoded_subtitles_from_vf(Path(vn_path_str).expanduser()) if vn_path_str else None
+
     profile_info = ""
+    override_warning = ""
     sp_path = state.get("series_profile") or ""
+    ropts: Dict[str, Any] = {}
     if sp_path and Path(sp_path).exists():
         try:
             pdata = json.loads(Path(sp_path).read_text(encoding="utf-8"))
             ropts = pdata.get("render_options") or {}
-            if ropts:
-                profile_info = (
-                    f"- **Series Profile Defaults**: engine=`{ropts.get('tts_engine', 'auto')}`, "
-                    f"voice=`{ropts.get('voice_name', 'auto')}`, rate=`{ropts.get('voice_rate', 'auto')}`, "
-                    f"subtitle_mask=`{ropts.get('subtitle_mask_enabled', 'unset')}`, "
-                    f"quality=`{ropts.get('quality', '1080p')}`\n"
-                )
         except Exception:
-            pass
+            ropts = {}
 
-    lines = [
-        "# Phase B (Stage 4–5) Fresh-Session Handoff",
-        "",
-        "## Copy-Ready Startup Prompt",
-        "```text",
+    sp_mask_val = ropts.get("subtitle_mask_enabled", "unset")
+    mask_override = bool(vn_hardcoded is True and sp_mask_val is False)
+    mask_display = (
+        "True (override series_profile=False per visual_notes.md)"
+        if mask_override
+        else str(sp_mask_val)
+    )
+    if mask_override:
+        override_warning = (
+            "- ⚠️ **Hardcoded Subtitle Override**: `visual_notes.md` reports `Hardcoded Subtitles: yes`, "
+            "overriding `series_profile.json` (`subtitle_mask_enabled: false`) -> "
+            "`subtitle_mask=True (override series_profile=False per visual_notes.md)`."
+        )
+    if ropts:
+        profile_info = (
+            f"- **Series Profile Defaults**: engine=`{ropts.get('tts_engine', 'auto')}`, "
+            f"voice=`{ropts.get('voice_name', 'auto')}`, rate=`{ropts.get('voice_rate', 'auto')}`, "
+            f"subtitle_mask=`{mask_display}`, "
+            f"quality=`{ropts.get('quality', '1080p')}`\n"
+        )
+
+    prompt_lines = [
         "请继续执行影视解说工作流 Phase B（Stage 4 剪辑匹配/视觉核验 + Stage 5 渲染与 QA）。",
         f"请直接读取状态文件：{state_path}",
         f"工作目录：{work_dir}",
@@ -4404,7 +4420,27 @@ def _render_phase_b_handoff_markdown(state: Dict[str, Any], state_path: Path) ->
         f"已确认文案：{state.get('narration_copy', '<narration_copy.txt>')}",
         f"合并字幕：{state.get('combined_subtitles', '<combined_subtitles.txt>')}",
         f"硬排除区间：{state.get('exclude_ranges', '无')}",
-        f"优先使用沙箱内零审批工具 python3 {work_dir}/_worker_tools.py 执行纯文本/JSON 子命令，重型媒体命令统一使用裸前缀 film-narration <subcmd>。",
+    ]
+    if state.get("ost_ratio"):
+        prompt_lines.append(f"原声比例目标：{state['ost_ratio']}")
+    if state.get("quality"):
+        prompt_lines.append(f"输出画质：{state['quality']}")
+    if state.get("voice_summary"):
+        prompt_lines.append(f"配音方案：{state['voice_summary']}")
+    if state.get("render_notes"):
+        prompt_lines.append(f"渲染备注：{state['render_notes']}")
+    if mask_override:
+        prompt_lines.append("字幕遮罩：subtitle_mask=True (override series_profile=False per visual_notes.md)")
+    prompt_lines.append(
+        f"优先使用沙箱内零审批工具 python3 {work_dir}/_worker_tools.py 执行纯文本/JSON 子命令，重型媒体命令统一使用裸前缀 film-narration <subcmd>。"
+    )
+
+    lines = [
+        "# Phase B (Stage 4–5) Fresh-Session Handoff",
+        "",
+        "## Copy-Ready Startup Prompt",
+        "```text",
+        *prompt_lines,
         "```",
         "",
         "## Key Artifacts",
@@ -4421,8 +4457,18 @@ def _render_phase_b_handoff_markdown(state: Dict[str, Any], state_path: Path) ->
         f"- **Exclude Ranges**: `{state.get('exclude_ranges', '')}`",
         f"- **Series Profile**: `{sp_path}`",
     ]
+    if state.get("ost_ratio"):
+        lines.append(f"- **Target OST Ratio**: `{state['ost_ratio']}`")
+    if state.get("quality"):
+        lines.append(f"- **Target Quality**: `{state['quality']}`")
+    if state.get("voice_summary"):
+        lines.append(f"- **Voice Summary**: `{state['voice_summary']}`")
+    if state.get("render_notes"):
+        lines.append(f"- **Render Notes**: `{state['render_notes']}`")
     if profile_info:
         lines.append(profile_info.rstrip("\n"))
+    if override_warning:
+        lines.append(override_warning)
     return "\n".join(lines) + "\n"
 
 
@@ -4470,6 +4516,14 @@ def cmd_run_state(args: argparse.Namespace) -> None:
         state["exclude_ranges"] = args.exclude_ranges
     if args.series_profile:
         state["series_profile"] = str(Path(args.series_profile).expanduser().resolve())
+    if getattr(args, "ost_ratio", ""):
+        state["ost_ratio"] = args.ost_ratio
+    if getattr(args, "quality", ""):
+        state["quality"] = args.quality
+    if getattr(args, "render_notes", ""):
+        state["render_notes"] = args.render_notes
+    if getattr(args, "voice_summary", ""):
+        state["voice_summary"] = args.voice_summary
     kv = _parse_kv_options(args.set_kv)
     state.update(kv)
 
@@ -4964,6 +5018,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_rstate.add_argument("--scene-cuts", default="")
     p_rstate.add_argument("--exclude-ranges", default="")
     p_rstate.add_argument("--series-profile", default="")
+    p_rstate.add_argument("--ost-ratio", default="", help="Target OST ratio note (e.g. 25-35%%)")
+    p_rstate.add_argument("--quality", default="", help="Target output quality (e.g. 1080p, 720p)")
+    p_rstate.add_argument("--render-notes", default="", help="Custom render instructions/notes for Phase B")
+    p_rstate.add_argument("--voice-summary", default="", help="Confirmed TTS voice/rate summary for Phase B")
     p_rstate.add_argument("--set", dest="set_kv", action="append", default=[], help="Extra key=value metadata")
     p_rstate.set_defaults(func=cmd_run_state)
 

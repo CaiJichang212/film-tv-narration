@@ -1,7 +1,7 @@
 {
   "name": "narratoai-film-narration",
   "displayName": "NarratoAI Film & TV Narration",
-  "version": "2.8.0",
+  "version": "2.9.0",
   "description": "End-to-end Film & TV narration video creation plugin powered by NarratoAI media pipelines, Packaging-First title/cover/hook linting (Stage 2.5), hybrid cross-model routing (Gemini 4 Neon/Hydrogen for orchestration & generation + Claude Sonnet 5.5 adaptive Low/Medium/High for Evaluation & QA), and customizable TTS voice engines.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

@@ -5,8 +5,9 @@
 
 Allows sandboxed swarm workers (packager, copywriter, sm-part-*, vf-fix-*) and Coordinator to run
 deterministic pure-stdlib workflows (audit-copy, lint-packaging, check-shard, query-cuts, slice-ids,
-run-state, series-profile, split-episode, slice-verify, assemble-vf-report, validate-script --no-probe,
-merge-scripts --json-only) directly inside the workspace with Python stdlib only (zero BypassSandbox waits).
+run-state, series-profile, split-episode, slice-verify, assemble-vf-report, assemble-visual-notes,
+voice-config-show, validate-script --no-probe, merge-scripts --json-only) directly inside the
+workspace with Python stdlib only (zero BypassSandbox waits).
 """
 
 from __future__ import annotations
@@ -19,7 +20,12 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-WORKER_TOOLS_VERSION = "2.8.0"
+try:
+    import tomllib
+except ImportError:
+    tomllib = None  # type: ignore[assignment]
+
+WORKER_TOOLS_VERSION = "2.9.0"
 _EXPECTED_CPS_AT_1_2X = 5.65
 _P10_SAFE_CPS_AT_1_2X = 4.85
 _P10_FREEZE_RATIO_LIMIT = 1.50
@@ -806,10 +812,38 @@ def _validate_script_stdlib(
     }
 
 
+def _parse_write_range_ms(raw: str) -> Tuple[int, Optional[int]]:
+    text = str(raw or "").strip()
+    if "-" not in text:
+        raise ValueError(f"Invalid write-range (expected start-end): {raw}")
+    start_raw, end_raw = text.split("-", 1)
+    s_ms = int(round(_parse_time_to_sec(start_raw.strip()) * 1000))
+    end_tok = end_raw.strip()
+    if not end_tok or end_tok.upper() in {"END", "INF"}:
+        return s_ms, None
+    e_ms = int(round(_parse_time_to_sec(end_tok) * 1000))
+    if e_ms <= s_ms:
+        raise ValueError(f"Invalid write-range (end <= start): {raw}")
+    return s_ms, e_ms
+
+
 def cmd_check_shard(args: argparse.Namespace) -> None:
     items = _extract_items(json.loads(Path(args.script).expanduser().read_text(encoding="utf-8")))
+    sub_arg = getattr(args, "subtitles", "") or ""
+    sub_path_str = ""
+    sub_blocks_count: Optional[int] = None
+    if sub_arg:
+        sub_p = Path(sub_arg).expanduser().resolve()
+        if not sub_p.exists():
+            _emit({"status": "error", "message": f"Subtitles file not found: {sub_arg}"}, exit_code=1)
+        sub_txt = _read_text_auto_encoding(sub_p)
+        _, parsed_blocks = _parse_subtitle_header_and_blocks(sub_txt)
+        sub_path_str = str(sub_p)
+        sub_blocks_count = len(parsed_blocks)
+
     res = _validate_script_stdlib(
         items,
+        subtitles_path=sub_path_str,
         copy_path=args.copy or "",
         strict_copy=False,
         exclude_ranges_raw=args.exclude_ranges or "",
@@ -823,6 +857,48 @@ def cmd_check_shard(args: argparse.Namespace) -> None:
         res["errors"].append(
             f"Copy mismatch: script={res['copy_audit']['script_norm_chars']} vs copy={res['copy_audit']['copy_norm_chars']} normalized chars"
         )
+
+    write_range_arg = (getattr(args, "write_range", "") or "").strip()
+    if write_range_arg:
+        wr_start_ms, wr_end_ms = _parse_write_range_ms(write_range_arg)
+        tol_ms = 5000
+        far_ms = 60_000
+        wr_violations: List[Dict[str, Any]] = []
+        for idx, it in enumerate(items, start=1):
+            if not isinstance(it, dict):
+                continue
+            try:
+                cid = int(it.get("_id", idx))
+            except (TypeError, ValueError):
+                cid = idx
+            if cid <= 5:
+                continue  # Allow Hook clips (_id <= 5) anywhere
+            try:
+                s_ms, e_ms = _parse_script_range_ms(it.get("timestamp", ""))
+            except ValueError:
+                continue
+            under_ms = max(0, (wr_start_ms - tol_ms) - s_ms)
+            over_ms = max(0, e_ms - (wr_end_ms + tol_ms)) if wr_end_ms is not None else 0
+            outside_ms = max(under_ms, over_ms)
+            if outside_ms > 0:
+                msg = (
+                    f"_id={cid} ({it.get('timestamp', '')}) outside write_range {write_range_arg} "
+                    f"(+/-5s tolerance exceeded by {outside_ms / 1000.0:.1f}s)"
+                )
+                sev = "error" if outside_ms > far_ms else "warning"
+                wr_violations.append({"_id": cid, "severity": sev, "outside_sec": round(outside_ms / 1000.0, 2), "timestamp": it.get("timestamp", "")})
+                if sev == "error":
+                    res["valid"] = False
+                    res["errors"].append(f"WRITE_RANGE_OUT_OF_BOUNDS: {msg}")
+                else:
+                    res["warnings"].append(f"WRITE_RANGE_DRIFT: {msg}")
+        res["write_range"] = write_range_arg
+        res["write_range_violations"] = wr_violations
+
+    if sub_path_str:
+        res["subtitle_path"] = sub_path_str
+        res["subtitle_blocks"] = sub_blocks_count
+
     raw_target = float(getattr(args, "target_ost_ratio", 30.0) or 30.0)
     target_pct = raw_target * 100.0 if (0.0 < raw_target <= 1.0) else raw_target
     tol = 6.0
@@ -946,12 +1022,14 @@ def _render_phase_b_handoff_md(state: Dict[str, Any], state_path: Path) -> str:
     videos = state.get("videos") or []
     videos_str = ", ".join(str(v) for v in videos) if videos else "<video_path>"
     profile_info = ""
+    prof_sub_mask: Any = None
     sp_path = state.get("series_profile") or ""
     if sp_path and Path(sp_path).exists():
         try:
             pdata = json.loads(Path(sp_path).read_text(encoding="utf-8"))
             ropts = pdata.get("render_options") or {}
             if ropts:
+                prof_sub_mask = ropts.get("subtitle_mask_enabled")
                 profile_info = (
                     f"- **Series Profile Defaults**: engine=`{ropts.get('tts_engine', 'auto')}`, "
                     f"voice=`{ropts.get('voice_name', 'auto')}`, rate=`{ropts.get('voice_rate', 'auto')}`, "
@@ -961,19 +1039,48 @@ def _render_phase_b_handoff_md(state: Dict[str, Any], state_path: Path) -> str:
         except Exception:
             pass
 
-    lines = [
-        "# Phase B (Stage 4–5) Fresh-Session Handoff",
-        "",
-        "## Copy-Ready Startup Prompt",
-        "```text",
-        f"请继续执行影视解说工作流 Phase B（Stage 4 剪辑匹配/视觉核验 + Stage 5 渲染与 QA）。",
+    vn_raw = str(state.get("visual_notes") or "").strip()
+    vn_cand = Path(vn_raw).expanduser() if vn_raw else (Path(work_dir) / "visual_notes.md")
+    vn_hardcoded: Optional[str] = None
+    if vn_cand.exists():
+        try:
+            vn_hardcoded = _extract_hardcoded_subtitles(vn_cand.read_text(encoding="utf-8"))
+        except Exception:
+            vn_hardcoded = None
+
+    subtitle_mask_override = ""
+    if vn_hardcoded == "yes" and prof_sub_mask is False:
+        subtitle_mask_override = "subtitle_mask=True (override series_profile=False per visual_notes.md)"
+
+    startup_lines = [
+        "请继续执行影视解说工作流 Phase B（Stage 4 剪辑匹配/视觉核验 + Stage 5 渲染与 QA）。",
         f"请直接读取状态文件：{state_path}",
         f"工作目录：{work_dir}",
         f"原片视频：{videos_str}",
         f"已确认文案：{state.get('narration_copy', '<narration_copy.txt>')}",
         f"合并字幕：{state.get('combined_subtitles', '<combined_subtitles.txt>')}",
         f"硬排除区间：{state.get('exclude_ranges', '无')}",
-        f"优先使用沙箱内零审批工具 python3 {work_dir}/_worker_tools.py 执行纯文本/JSON 子命令，重型媒体命令统一使用裸前缀 film-narration <subcmd>。",
+    ]
+    if state.get("ost_ratio"):
+        startup_lines.append(f"原声占比目标：{state['ost_ratio']}")
+    if state.get("quality"):
+        startup_lines.append(f"输出画质：{state['quality']}")
+    if state.get("voice_summary"):
+        startup_lines.append(f"配音音色方案：{state['voice_summary']}")
+    if state.get("render_notes"):
+        startup_lines.append(f"渲染备注：{state['render_notes']}")
+    if subtitle_mask_override:
+        startup_lines.append(f"⚠️ 字幕遮罩覆盖：{subtitle_mask_override}")
+    startup_lines.append(
+        f"优先使用沙箱内零审批工具 python3 {work_dir}/_worker_tools.py 执行纯文本/JSON 子命令，重型媒体命令统一使用裸前缀 film-narration <subcmd>。"
+    )
+
+    lines = [
+        "# Phase B (Stage 4–5) Fresh-Session Handoff",
+        "",
+        "## Copy-Ready Startup Prompt",
+        "```text",
+        *startup_lines,
         "```",
         "",
         "## Key Artifacts",
@@ -990,9 +1097,22 @@ def _render_phase_b_handoff_md(state: Dict[str, Any], state_path: Path) -> str:
         f"- **Exclude Ranges**: `{state.get('exclude_ranges', '')}`",
         f"- **Series Profile**: `{sp_path}`",
     ]
+    if state.get("ost_ratio"):
+        lines.append(f"- **OST Ratio**: `{state['ost_ratio']}`")
+    if state.get("quality"):
+        lines.append(f"- **Quality**: `{state['quality']}`")
+    if state.get("voice_summary"):
+        lines.append(f"- **Voice Summary**: `{state['voice_summary']}`")
+    if state.get("render_notes"):
+        lines.append(f"- **Render Notes**: `{state['render_notes']}`")
+    if subtitle_mask_override:
+        lines.append(f"- **Subtitle Mask Override**: `{subtitle_mask_override}`")
     if profile_info:
         lines.append(profile_info.rstrip("\n"))
     return "\n".join(lines) + "\n"
+
+
+_render_phase_b_handoff_markdown = _render_phase_b_handoff_md
 
 
 def cmd_run_state(args: argparse.Namespace) -> None:
@@ -1037,6 +1157,14 @@ def cmd_run_state(args: argparse.Namespace) -> None:
         state["exclude_ranges"] = args.exclude_ranges
     if args.series_profile:
         state["series_profile"] = str(Path(args.series_profile).expanduser().resolve())
+    if getattr(args, "ost_ratio", ""):
+        state["ost_ratio"] = args.ost_ratio
+    if getattr(args, "quality", ""):
+        state["quality"] = args.quality
+    if getattr(args, "render_notes", ""):
+        state["render_notes"] = args.render_notes
+    if getattr(args, "voice_summary", ""):
+        state["voice_summary"] = args.voice_summary
     state.update(_parse_kv_options(args.set_kv))
 
     state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2260,6 +2388,76 @@ def cmd_split_episode(args: argparse.Namespace) -> None:
     _emit(payload)
 
 
+def cmd_assemble_visual_notes(args: argparse.Namespace) -> None:
+    part_paths = [Path(p).expanduser().resolve() for p in args.parts]
+    hardcoded_obs: Optional[str] = None
+    exclusion_hints: List[str] = []
+    sections: List[str] = []
+
+    for p in part_paths:
+        if not p.exists():
+            _emit({"status": "error", "message": f"Visual notes part not found: {p}"}, exit_code=1)
+        txt = _read_text_auto_encoding(p)
+        hc = _extract_hardcoded_subtitles(txt)
+        hardcoded_obs = _merge_hardcoded_subtitles(hardcoded_obs, hc)
+        for m in _EXCLUSION_HINT_RE.finditer(txt):
+            hint = m.group(1).strip().strip("*`_ ")
+            if hint and hint.lower() not in {"none", "n/a", "na", "tbd", "unknown", "无", "待定"} and hint not in exclusion_hints:
+                exclusion_hints.append(hint)
+        body = re.sub(r"^\s*#\s+Visual\s+(?:Baseline\s+)?Notes\s*\n+", "", txt.strip(), flags=re.IGNORECASE).strip()
+        if args.compact:
+            body = re.sub(r"\n{3,}", "\n\n", body)
+        sections.append(f"## {p.stem}\n\n{body}" if body else f"## {p.stem}")
+
+    hc_val = hardcoded_obs or "unknown"
+    header_lines = [
+        "# Visual Baseline Notes",
+        "",
+        f"- **Hardcoded Subtitles**: {hc_val}",
+    ]
+    if args.exclude_ranges:
+        header_lines.append(f"- **Hard Exclusion Ranges**: {args.exclude_ranges}")
+    if exclusion_hints:
+        header_lines.append(f"- **Exclusion Hints**: {'; '.join(exclusion_hints)}")
+    md_out = "\n".join(header_lines) + "\n\n---\n\n" + "\n\n".join(sections).strip() + "\n"
+    if args.compact:
+        md_out = re.sub(r"\n{3,}", "\n\n", md_out)
+
+    out_path = Path(args.output).expanduser().resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(md_out, encoding="utf-8")
+
+    payload: Dict[str, Any] = {
+        "status": "ok",
+        "output": str(out_path),
+        "part_count": len(part_paths),
+        "hardcoded_subtitles": hc_val,
+    }
+    if exclusion_hints and not args.compact:
+        payload["exclusion_hints"] = exclusion_hints
+    _emit(payload)
+
+
+def cmd_voice_config_show(args: argparse.Namespace) -> None:
+    default_path = Path.home() / ".gemini" / "config" / "narratoai-film-narration" / "voice_config.toml"
+    profile_path = Path(args.profile).expanduser().resolve() if args.profile else default_path
+    exists = profile_path.exists()
+    raw_profile: Dict[str, Any] = {}
+    if exists:
+        if tomllib is None:
+            _emit({"status": "error", "message": "Python 3.11+ tomllib is required to parse voice_config.toml"}, exit_code=1)
+        with profile_path.open("rb") as fh:
+            raw_profile = tomllib.load(fh)
+    _emit(
+        {
+            "status": "ok",
+            "profile_path": str(profile_path),
+            "exists": exists,
+            "profile": _redact_recursive(raw_profile),
+        }
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=f"Workspace-local zero-dep NarratoAI helper v{WORKER_TOOLS_VERSION}")
     parser.add_argument("--version", action="version", version=f"%(prog)s {WORKER_TOOLS_VERSION}")
@@ -2293,6 +2491,8 @@ def main() -> None:
     p_cs = sub.add_parser("check-shard")
     p_cs.add_argument("--script", required=True)
     p_cs.add_argument("--copy", default="")
+    p_cs.add_argument("--subtitles", default="")
+    p_cs.add_argument("--write-range", default="")
     p_cs.add_argument("--exclude-ranges", default="")
     p_cs.add_argument("--voice-rate", type=float, default=1.2)
     p_cs.add_argument("--expected-cps", type=float, default=0.0)
@@ -2353,6 +2553,10 @@ def main() -> None:
     p_rs.add_argument("--scene-cuts", default="")
     p_rs.add_argument("--exclude-ranges", default="")
     p_rs.add_argument("--series-profile", default="")
+    p_rs.add_argument("--ost-ratio", default="")
+    p_rs.add_argument("--quality", default="")
+    p_rs.add_argument("--render-notes", default="")
+    p_rs.add_argument("--voice-summary", default="")
     p_rs.add_argument("--set", dest="set_kv", action="append", default=[])
     p_rs.set_defaults(func=cmd_run_state)
 
@@ -2404,6 +2608,17 @@ def main() -> None:
     p_av.add_argument("--exclude-ranges", default="")
     p_av.add_argument("--output", required=True)
     p_av.set_defaults(func=cmd_assemble_vf_report)
+
+    p_avn = sub.add_parser("assemble-visual-notes")
+    p_avn.add_argument("--parts", nargs="+", required=True)
+    p_avn.add_argument("--output", required=True)
+    p_avn.add_argument("--exclude-ranges", default="")
+    p_avn.add_argument("--compact", action="store_true")
+    p_avn.set_defaults(func=cmd_assemble_visual_notes)
+
+    p_vcs = sub.add_parser("voice-config-show")
+    p_vcs.add_argument("--profile", default="")
+    p_vcs.set_defaults(func=cmd_voice_config_show)
 
     args = parser.parse_args()
     try:

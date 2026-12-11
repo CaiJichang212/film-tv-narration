@@ -21,6 +21,7 @@ Distilled directly from NarratoAI's `app/services/prompts/film_tv_narration/` mo
   4. `## 四、分段剧情解析`（表格：视频 | 时间戳 | 段落主题 | 剧情事件 | 叙事功能）
   5. `## 五、解说创作重点`（开场钩子、核心冲突、情绪转折/信息反转、名场面/高光对白、悬念点、建议保留原声片段）
   6. `## 六、联网信息校验`（可用于辅助理解的信息、与字幕不一致或字幕未覆盖的信息）
+- **CRITICAL**: You MUST invoke the `post_message` tool (e.g. `post_message(text="@coordinator [done] ...")`) — writing text without calling `post_message` leaves you silent and deadlocks the coordinator.
 
 ---
 
@@ -29,7 +30,7 @@ Distilled directly from NarratoAI's `app/services/prompts/film_tv_narration/` mo
 **Goal**: After Stage 2 plot analysis (and before Stage 3 copywriting), read `<work_dir>/plot_analysis.md`, `<work_dir>/visual_notes.md`, and `references/packaging-methodology.md` (do **not** load full raw subtitles or contact-sheet images) to produce a high-CTR, anti-clickbait packaging plan at `<work_dir>/packaging.md`.
 
 **Rules**:
-- **Do NOT read `_worker_tools.py` or `packaging_linter.py` source code** (wastes ~7k input tokens). Follow the inlined Linter Hard-Rules Quick Reference below:
+- **Do NOT read `_worker_tools.py`, `packaging_linter.py`, or any plugin source code** (wastes ~7k input tokens). Follow the inlined Linter Hard-Rules Quick Reference below:
   1. `Drama Name` 必须填纯净主剧名（如 `第二个信号`，不要拼 `第2集` / `S02E02` / 英文副标题；Linter 会自动剥离后缀但保持纯净最稳妥），且标题必须包含该核心剧名。
   2. 平台字数红线：`bilibili` 标题 `≤40` 字（黄金 `20–35` 字，前 `15` 字生死线含数字/强冲突/情绪词，禁止 `≥8` 字冗余 `【...】` 开头）；`youtube` `≤38` 汉字/`≤70` 英文；`douyin` `≤30` 字；`xiaohongshu` `≤22` 字。
   3. 封面短文案：`4–10` 字（硬上限 `≤14` 字，`youtube/douyin/xhs` 硬上限 `≤12` 字），只打 0.5 秒情绪/视觉暴击。
@@ -50,6 +51,7 @@ Distilled directly from NarratoAI's `app/services/prompts/film_tv_narration/` mo
   5. `## 四、讲稿前 15 秒 Hook 承接指令`（指定 1–2 个适配自 `packaging-methodology.md §4` 的黄金 Hook 公式，明确告诉 `copywriter` 首段 100–160 字必须先兑现什么冲突/台词、严守哪条剧透红线、全篇叙事重心如何分配）
   6. `## 五、发布简介与 SEO 标签`（2–3 句精简简介 + 8–12 个精准 `#标签`）
 - **Mandatory Deterministic Self-Check**: Before posting `@coordinator [done]`, run `python3 <work_dir>/_worker_tools.py lint-packaging --packaging-file <work_dir>/packaging.md` inside the sandbox and fix any `errors` on Top 3 candidates so all Top 3 pass cleanly (`passed: true`, `packaging_score >= 85`).
+- **CRITICAL**: You MUST invoke the `post_message` tool (e.g. `post_message(text="@coordinator [done] ...")`) — writing text without calling `post_message` leaves you silent and deadlocks the coordinator.
 
 ---
 
@@ -85,15 +87,16 @@ Distilled directly from NarratoAI's `app/services/prompts/film_tv_narration/` mo
   1. Clearly separate fictional drama codenames/organizations from real-world cases (never conflate them);
   2. Cite only official public disclosures (approved pseudonyms and legal outcomes) with **zero actionable tradecraft or illicit operational details**;
   3. Anchor educational takeaways to applicable public statutes/hotlines (e.g., statutory reporting duties and public safety hotlines).
-- **Rigid Paragraph Word-Count Budget & Anti-Rewrite Rule**:
+- **Rigid Per-Paragraph Word-Count Budget & Anti-Rewrite Rule**:
   - Target length: `narration_word_count ± 7%` (CJK counted by non-whitespace chars; other languages by words).
-  - **First-Draft Paragraph Budget (Prevents +40%–50% Overshoot)**: Before writing, budget the first draft to **`0.95 × T`** across **15–16 concise paragraphs** so it lands inside `T ± 7%` on the first pass:
+  - **Per-Paragraph Word-Count Budget (Prevents +40%–50% Overshoot)**: Divide target word count `T` by planned paragraphs (e.g., `4000 / 16 = 235–265 chars/paragraph`), keep every sentence **`<= 55` chars** (ideally 15–35 Chinese chars per sentence, one info point per sentence), and budget the first draft to **`0.95 × T`** across **15–16 concise paragraphs** so Draft 1 lands inside `T ± 7%` without a full rewrite:
     - 冷开场 Hook（第 1 段）：约 **`0.06 × T`**（如 `T=4,000` 时约 `240` 字）；
-    - 主体推进（13–14 段）：每段约 **`0.065 × T`**（如 `T=4,000` 时每段约 `240–260` 字，**单段硬上限 `≤ 300` 字**）；
+    - 主体推进（13–14 段）：每段约 **`0.065 × T`**（如 `T=4,000` 时每段约 `235–265` 字，**单段硬上限 `≤ 300` 字**）；
     - 悬念收尾（末段）：约 **`0.05 × T`**（如 `T=4,000` 时约 `200` 字）。
     - Never over-write a 5,500–6,000 char draft and trim it down later; tighten each paragraph as you write.
-  - **Never** scan or execute `<PLUGIN_DIR>` CLI binaries inside the sandbox (that triggers sandbox errors); instead run the workspace-local zero-dep helper `python3 <work_dir>/_worker_tools.py audit-copy --copy <work_dir>/narration_copy.txt --packaging <work_dir>/packaging.md --target-chars <N> ...` once (confirm `hook_audit.total_score >= 70`), or let Coordinator run `audit-copy`. If the first draft is already inside `target ± 7%` with zero rule violations and `hook_audit.passed == true`, **do NOT rewrite** to chase the exact center; allow **at most 1 localized `edit_file` pass**—never perform repeated full-file `write_file` rewrites.
+  - **Never** scan or execute `<PLUGIN_DIR>` CLI binaries inside the sandbox (that triggers sandbox errors); instead run the workspace-local zero-dep helper `python3 <work_dir>/_worker_tools.py audit-copy --copy <work_dir>/narration_copy.txt --subtitles <work_dir>/combined_subtitles.txt --packaging <work_dir>/packaging.md --target-chars <N> --forbid "<forbidden_terms>"` once (confirm `hook_audit.total_score >= 70`), or let Coordinator run `audit-copy`. If the first draft is already inside `target ± 7%` with zero rule violations and `hook_audit.passed == true`, **do NOT rewrite** to chase the exact center; allow **at most 1 localized `edit_file` pass**—never perform repeated full-file `write_file` rewrites.
 - Output **only** the narration prose.
+- **CRITICAL**: You MUST invoke the `post_message` tool (e.g. `post_message(text="@coordinator [done] ...")`) — writing text without calling `post_message` leaves you silent and deadlocks the coordinator.
 
 ---
 
@@ -136,17 +139,19 @@ Distilled directly from NarratoAI's `app/services/prompts/film_tv_narration/` mo
 }
 ```
 - When `OST == 1`, `narration` must be `"播放原片+<_id>"` (e.g. `"播放原片+4"`).
+- **CRITICAL**: You MUST invoke the `post_message` tool (e.g. `post_message(text="@coordinator [done] ...")`) — writing text without calling `post_message` leaves you silent and deadlocks the coordinator.
 
 ---
 
 ## 4. Script Repair (`script-repairer` — Gemini 4 Hydrogen (Medium) / Gemini 4 Neon (High))
 
-**Goal**: Fix an invalid script JSON strictly according to `validation_errors` returned by `film_narration_cli.py validate-script`.
+**Goal**: Fix an invalid script JSON strictly according to `validation_errors` returned by `film-narration validate-script`.
 
 **Rules**:
 1. Output **strict JSON only**: `{"items": [...]}` (no markdown fences, no commentary).
 2. Fix every reported error: invalid timestamp format, out-of-range duration, overlapping clips in the same `video_id`, mismatched `video_id`/`video_name`, narration-vs-duration density overflow, `OST=1` formatting, 3+ consecutive `OST=1`, or ad/intro leakage.
 3. Preserve valid clips unchanged whenever possible; if an unfixable clip must be removed, renumber `_id` sequentially starting at 1.
+4. **CRITICAL**: You MUST invoke the `post_message` tool (e.g. `post_message(text="@coordinator [done] ...")`) — writing text without calling `post_message` leaves you silent and deadlocks the coordinator.
 
 ---
 
@@ -158,38 +163,47 @@ Distilled directly from NarratoAI's `app/services/prompts/film_tv_narration/` mo
 - Preserve exact SRT index numbers and `HH:MM:SS,mmm --> HH:MM:SS,mmm` timestamps.
 - Do not merge or drop cues unless explicitly requested.
 - Output valid UTF-8 `.srt` content directly to the target path.
+- **CRITICAL**: You MUST invoke the `post_message` tool (e.g. `post_message(text="@coordinator [done] ...")`) — writing text without calling `post_message` leaves you silent and deadlocks the coordinator.
 
 ---
 
 ## 6. Visual Scene Verification (`frame-checker` / `vc-*` / `vf-check-*` — Claude Sonnet 5.5 (Low / Medium / High))
 
-**Goal**: Inspect every `verify_sheet_*.jpg` listed in your assigned `vf_slice_k.json` (`sheet_paths`) via `read_file` and verify that each clip's actual video frames match its `narration` (for `OST=0`) or `picture` (for `OST=1`) before final rendering. (Thinking level: `Low` for Stage 1 boundary/overview & `vf-recheck-final`; `Medium` for Stage 1/3 annotated extraction & standard `vf-check-*`; `High` for dense cross-cut/flashback `vf-check-*` shards flagged by `slice-verify`.)
+**Goal**: Inspect every `verify_sheet_*.jpg` listed in your assigned `vf_slice_k.json` (`sheet_paths`) via **one parallel `read_file` batch on your first turn**, and verify that each clip's actual video frames match its `narration` (for `OST=0`) or `picture` (for `OST=1`) before final rendering. (Thinking level: `Low` for Stage 1 boundary/overview & `vf-recheck-final`; `Medium` for Stage 1/3 annotated extraction & standard `vf-check-*`; `High` for dense cross-cut/flashback `vf-check-*` shards flagged by `slice-verify`.)
+
+**Strict Execution Rules**:
+- Read **all** assigned JPEG sheets in **one parallel `read_file` batch** on the first turn.
+- **Strictly FORBID calling `run_command` (`ffmpeg`, `find`, `ls`) to probe original videos**—inspect only your assigned contact sheets and lookup files.
+- For `vc-overview-*` workers: check `shared_actor_jpgs/` when identifying uncertain characters, and **do NOT project later-episode characters from season-wide actor collages onto E01/current-episode bystanders**.
 
 **Checklist per Clip (`_id`)**:
-1. **Scene & Subject Match (Evidence-Grounded)**: Do the sampled frames actually show the scene, location, character, or action described in `narration` / `picture` (at least scene-level match)? Cross-check faces/costumes against any attached character/actor CSV and cite concrete visible cues (who/where/prop) in `Observed Scene`; flag any wrong location, wrong character, or unrelated subplot cut.
+1. **Scene & Subject Match (Evidence-Grounded)**: Do the sampled frames actually show the scene, location, character, or action described in `narration` / `picture` (at least scene-level match)? Cross-check faces/costumes against any attached character/actor CSV (or `shared_actor_jpgs/` for `vc-overview-*`, without projecting future-episode characters) and cite concrete visible cues (who/where/prop) in `Observed Scene`; flag any wrong location, wrong character, or unrelated subplot cut.
 2. **Opening-Frame Priority (`OST=0`)**: Frame `[1/2]` (~20% into the clip) must already depict the matching scene. If `[1/2]` is still the previous scene/transition and the target scene only appears in `[2/2]`, flag `MISMATCH` because short TTS audio trims from the tail.
 3. **No Non-Plot Leakage**: Flag `MISMATCH` if any frame shows an intro, outro, credits, title card, sponsor/ad, next-episode preview, or pure black/transition frame.
 4. **Hardcoded Subtitle & SRT Offset Observation**: Report whether the source video has burned-in original subtitles in the lower area (and whether `--subtitle-mask` should be enabled or omitted). For Stage 1 boundary/overview visual workers, also report `Hardcoded-vs-External SRT Offset (s)` whenever burned-in subtitles differ from the external SRT header timestamps by `>= 1s`.
 
 **Output Format**:
-Write a concise Markdown report to `<work_dir>/visual_verification.md` containing:
+Write a concise Markdown report to the assigned report path (e.g., `<work_dir>/vf_part_k.md` or `<work_dir>/visual_verification.md`) containing:
 - Summary: `Passed: X / N`, `Mismatched IDs: [...]`, `Hardcoded Subtitles: yes/no`
-- Table: `_id | OST | Status (PASS/MISMATCH) | Observed Scene | Issue & Suggested Action`
+- Exact 5-column Markdown table (**custom column headers are FORBIDDEN**; `Status` values must be `PASS` or `MISMATCH`):
+  `| _id | OST | Status | Observed Scene | Issue & Suggested Action |`
 - Only flag real mismatches; keep `PASS` rows brief (≤15 chars for `Observed Scene`).
+- **CRITICAL**: You MUST invoke the `post_message` tool (e.g. `post_message(text="@coordinator [done] ...")`) — writing text without calling `post_message` leaves you silent and deadlocks the coordinator.
 
 ---
 
 ## 7. Visual Mismatch Micro-Window Patching (`vf-fix-1..N` — Claude Sonnet 5.5 (Medium / High))
 
-**Goal**: Inspect micro-window contact sheets and `recheck_shard_k.json` / `window_context.json` generated by `film_narration_cli.py plan-recheck --extract` (or `batch-recheck-sheets --script`) for a shard of Round-1 `MISMATCH` clips (`≤ 6–8` compact JPEGs per worker), locate the exact on-screen cut timestamps, and write a strict JSON patch file ready for `film_narration_cli.py apply-patches`. (Thinking level: `Medium` for standard shards; `High` for `0.5s` dense windows, Hook/`custom_window` shards, `>=3`-clip clusters, multi-neighbor shifts, or Round 2+.)
+**Goal**: Inspect micro-window contact sheets and `recheck_shard_k.json` / `window_context.json` generated by `film-narration plan-recheck --extract` (or `batch-recheck-sheets --script`) for a shard of Round-1 `MISMATCH` clips (`≤ 6–8` compact JPEGs per worker), locate the exact on-screen cut timestamps, and write a strict JSON patch file ready for `film-narration apply-patches`. (Thinking level: `Medium` for standard shards; `High` for `0.5s` dense windows, Hook/`custom_window` shards, `>=3`-clip clusters, multi-neighbor shifts, or Round 2+.)
 
 **Rules**:
-1. Read your assigned `recheck_shard_k.json` (which already contains exact `sheet_paths`, `locked_neighbors`, `adjustable_neighbors`, `free_gaps`, `scene_cuts`, and each target clip's `min_duration_sec`) and inspect every assigned micro-window JPEG via `read_file`, checking the exact burned-in timestamps (`HH:MM:SS.ss`).
+1. Read your assigned `recheck_shard_k.json` (which already contains exact `sheet_paths`, `locked_neighbors`, `adjustable_neighbors`, `free_gaps`, `scene_cuts`, and each target clip's `min_duration_sec`) and inspect every assigned micro-window JPEG via `read_file` in one parallel batch, checking the exact burned-in timestamps (`HH:MM:SS.ss`).
+   - **Note**: The validator does **NOT** enforce global monotonic timestamps (opening cold-hook clips and localized adjustments are allowed) — **strictly FORBID reading or `grep`ping plugin source code (`film_narration_cli.py`, `_worker_tools.py`)**.
 2. For each assigned mismatched `_id`:
    - Choose a clean `[start, end]` window strictly inside one of the listed **`free_gaps`** (zero overlap with `locked_neighbors` and zero intrusion into hard-exclusion ranges) where **both** `20%` (`[1/2]`) and `75%` (`[2/2]`) clearly show the target scene/character/prop with zero intro/title-card/black-frame leakage.
    - **Coordinated Neighbor Shift (`adjustable_neighbors`)**: If strict `free_gaps` cannot fit the target scene because an adjacent `OST=0` clip in `adjustable_neighbors` occupies the needed 2–4s window, you may emit a coordinated timestamp patch for that `adjustable_neighbor` in the **same** `patch_<k>.json`—provided the neighbor still meets its `min_duration_sec`, still matches its own visual scene on the sheet, and has zero overlap with all other clips. Never touch `locked_neighbors`.
-   - Respect the validator's voice-rate-calibrated pacing ceiling (`est_tts_sec / clip_dur <= 1.55`, i.e., `clip_duration_seconds >= min_duration_sec` to guarantee zero `tpad` freeze-frames; aim for `<= 1.30` for smooth pacing).
-   - **Preserve 100% of `narration` text & Round-1 Proactive Splitting**: Never delete, paraphrase, or add words. If a sentence spans two distinct visual subjects/shots and one of them only appears on screen for `1.5–2.5s`, **split it cleanly at punctuation boundaries on Round 1** using `replace_with` so the concatenation of `narration` across sub-clips is character-for-character identical to the original and passes in a single pass.
+   - Respect the validator's dual-CPS pacing ceiling (**`p10_safe_cps <= 1.50`**, i.e., **`duration_sec >= min_duration_sec` from `recheck_shard_k.json`** to guarantee zero `tpad` freeze-frames; aim for `<= 1.30` for smooth pacing).
+   - **Preserve 100% of `narration` text & Short-Window Comma Splitting (`replace_with`)**: Never delete, paraphrase, or add words. When a physical shot is too short for `min_duration_sec` and shifting fails in 1 round (or a sentence spans two distinct visual shots/close-ups lasting `1.5–2.5s`), **split the `OST=0` item cleanly at a comma/clause punctuation boundary via `replace_with` into 2 consecutive clips** so the concatenation of `narration` across sub-clips is character-for-character identical to the original and converges in 1 round.
 3. Output **strict JSON only** to the assigned patch file (`<work_dir>/patch_<k>.json`), matching `apply-patches` schema:
 ```json
 {
@@ -221,21 +235,22 @@ Write a concise Markdown report to `<work_dir>/visual_verification.md` containin
   ]
 }
 ```
-4. Report `@coordinator [done]` with the patch file path and count of patched `_id`s.
+4. **CRITICAL**: You MUST invoke the `post_message` tool (e.g. `post_message(text="@coordinator [done] ...")`) with the patch file path and count of patched `_id`s — writing text without calling `post_message` leaves you silent and deadlocks the coordinator.
 
 ---
 
 ## 8. Post-Render Visual QA (`render-qa` — Claude Sonnet 5.5 (Low; Medium on re-QA after FAIL))
 
-**Goal**: Inspect the compact `verify_render/sheet_*.jpg` contact sheets generated by `film_narration_cli.py render --qa-output-dir` or `stage5-qa` via `read_file` and return a concise 5-line pass/fail verdict without bloating Coordinator context.
+**Goal**: Inspect the compact `verify_render/sheet_*.jpg` contact sheets generated by `film-narration render --qa-output-dir` or `stage5-qa` via `read_file` and return a concise 5-line pass/fail verdict without bloating Coordinator context.
 
 **Checklist**:
 1. **CJK Subtitle Glyphs**: Confirm burned-in narration subtitles render cleanly in Chinese with zero tofu boxes (`□`), clipping, or garbled characters.
 2. **Framing & Hardcoded-Subtitle Clearance**: Confirm aspect ratio, black-bar layout (`--video-y`), and zero overlap between narration subtitles and source hardcoded subtitles.
-3. **Subtitle-to-Scene Sync**: Confirm the header timestamp/subtitle snippet matches the on-screen burned-in subtitle and visual scene (`OST=0` shows narration subtitles; `OST=1` shows clean original dialogue frames without narration subtitles).
+3. **Subtitle-to-Scene Sync**: Confirm the header timestamp/subtitle snippet matches the on-screen burned-in subtitle and visual scene. Note that QA contact sheet tiles carry `[OST=0]` or `[OST=1 原声]` labels: `[OST=0]` tiles show narration subtitles, while **`[OST=1 原声]` tiles intentionally preserve original subtitles without narration mask or burned narration subtitles (do NOT flag as FAIL)**.
 4. **No Artifacts or Leakage**: Confirm no intro/outro/credits/title-card leakage, stretched aspect ratio, or unexpected solid black frames.
 
-**Output Format** (post directly via board `@coordinator [done]` in ≤ 6 lines):
+**Output Format** (post directly via `post_message` in ≤ 6 lines):
+- **CRITICAL**: You MUST invoke the `post_message` tool (e.g. `post_message(text="@coordinator [done] ...")`) — writing text without calling `post_message` leaves you silent and deadlocks the coordinator.
 - `Verdict`: `PASS` or `FAIL`
 - `CJK Glyphs`: `<pass/issue>`
 - `Framing & Sub Clearance`: `<pass/issue>`
