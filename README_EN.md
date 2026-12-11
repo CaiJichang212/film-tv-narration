@@ -56,25 +56,12 @@
 A **6-stage pipeline with 3 interactive Human Checkpoints** ensures plot fidelity, strong packaging, and frame-accurate narration before final rendering:
 
 ```mermaid
-flowchart TD
-    S0["Stage 0: Parameter Setup & Voice Profile Check"] --> S1["Stage 1: Probe / Subtitle Sync Calibration / Scene Cuts & Visual Baseline"]
-    S1 --> S2["Stage 2: Deep Plot Analysis + Native search_web Context"]
-    S2 --> S25["Stage 2.5: Packaging-First (Titles / Cover Frames / Spoiler Redlines / 15s Hook)"]
-    S25 --> CP1{"Checkpoint 1: Lock Plot & Packaging Direction"}
-    CP1 --> S3["Stage 3: Narration Copywriting + audit-copy Hook & Redline Gate"]
-    S3 --> CP2{"Checkpoint 2: Approve Copy & Phase A→B Handoff"}
-
-    subgraph S4 ["Stage 4: Sharded Matching · Deterministic Validation · Cross-Model Visual QA"]
-        S4A["4A: 2/4-Shard Matching (split-episode & merge-scripts)"] --> VAL["Deterministic Validation (100% Copy Preservation / Dual-CPS Anti-Freeze)"]
-        VAL --> S4B["4B: Full Visual Scene Verification (verify-frames + Claude Sonnet 5.5)"]
-        S4B -->|Mismatches Found| S4C["4C: Adaptive Micro-Window Patching (plan-recheck + apply-patches + Recheck)"]
-        S4C --> S4B
-    end
-
-    CP2 --> S4A
-    S4B -->|100% PASS| CP3{"Checkpoint 3: Confirm Clip Script & Voice Preview"}
-    CP3 --> S5["Stage 5: Concurrent TTS + Hardware Render + Auto-Mask + sync_audit & render-qa"]
-    S5 --> OUT["Deliver Final MP4 / Optional Jianying Draft / Update series_profile.json"]
+flowchart LR
+    S1["Stage 1 Prep\nSync Calibration · Baseline"] --> S2["Stage 2-2.5 Strategy\nPlot Analysis · Packaging"]
+    S2 -->|Checkpoint 1| S3["Stage 3 Copywriting\nScript · Hook Audit"]
+    S3 -->|Checkpoint 2| S4["Stage 4 Match & QA\nSharded Clips · Visual Judge"]
+    S4 -.->|Micro-Patch| S4
+    S4 -->|Checkpoint 3| S5["Stage 5 Render\nMP4 · QA · Jianying Draft"]
 ```
 
 ---

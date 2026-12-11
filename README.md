@@ -59,25 +59,12 @@
 插件采用 **6 阶段流水线 + 3 个可交互人工检查点（Human Checkpoints）**，确保剧情准确、包装吸睛、画面与解说逐帧吻合后再出片：
 
 ```mermaid
-flowchart TD
-    S0["Stage 0: 参数收集 & 语音配置检查"] --> S1["Stage 1: 媒体探针 / 字幕同步校准 / 场景转场 & 视觉基线"]
-    S1 --> S2["Stage 2: 深度剧情理解 + 原生 search_web 背景整合"]
-    S2 --> S25["Stage 2.5: 包装前置 (标题 / 封面底帧 / 剧透红线 / 15s Hook)"]
-    S25 --> CP1{"人工检查点 1: 锁定剧情 + 包装方向"}
-    CP1 --> S3["Stage 3: 影视解说文案创作 + audit-copy 钩子与红线校验"]
-    S3 --> CP2{"人工检查点 2: 文案定稿 & Phase A→B 交接"}
-
-    subgraph S4 ["Stage 4: 分片打点 · 确定性校验 · 跨模型视觉质检闭环"]
-        S4A["4A: 2/4 分片打点 (split-episode & merge-scripts)"] --> VAL["确定性校验 (validate-script: 100% 原文保留 / 双 CPS 防定格)"]
-        VAL --> S4B["4B: 全量抽帧核验 (verify-frames + Claude Sonnet 5.5)"]
-        S4B -->|发现错配| S4C["4C: 微窗聚类精修 (plan-recheck + apply-patches + 复检)"]
-        S4C --> S4B
-    end
-
-    CP2 --> S4A
-    S4B -->|100% PASS| CP3{"人工检查点 3: 确认分镜脚本 & 试听音色"}
-    CP3 --> S5["Stage 5: 并发 TTS + 硬件渲染 + 硬字幕自动遮罩 + sync_audit & render-qa"]
-    S5 --> OUT["交付成片 MP4 / 可选剪映草稿 / 更新 series_profile.json"]
+flowchart LR
+    S1["Stage 1 预处理\n字幕校准 · 视觉基线"] --> S2["Stage 2-2.5 策划\n剧情解析 · 包装前置"]
+    S2 -->|检查点 1| S3["Stage 3 创作\n解说文案 · 钩子审计"]
+    S3 -->|检查点 2| S4["Stage 4 打点质检\n分片匹配 · 跨模型视觉核验"]
+    S4 -.->|错配精修| S4
+    S4 -->|检查点 3| S5["Stage 5 渲染交付\n并发成片 · 质检 · 剪映草稿"]
 ```
 
 ---
