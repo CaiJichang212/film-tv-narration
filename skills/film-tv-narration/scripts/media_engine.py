@@ -5,8 +5,10 @@
 
 from __future__ import annotations
 
+import array
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -22,6 +24,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from subtitle_engine import (
     build_subtitle_index,
+    detect_subtitle_encoding,
     ms_to_timestamp,
     parse_script_timestamp_range,
     read_subtitle_text,
@@ -727,24 +730,232 @@ def detect_scene_cuts(
 _SILENCE_START_RE = re.compile(r"silence_start:\s*([0-9]+(?:\.[0-9]+)?)")
 _SILENCE_END_RE = re.compile(r"silence_end:\s*([0-9]+(?:\.[0-9]+)?)")
 
+_STANDARD_FPS_SCALES: Tuple[Tuple[float, str], ...] = (
+    (1.0, "none"),
+    (1001.0 / 1000.0, "24fps_to_23.976fps"),
+    (1000.0 / 1001.0, "23.976fps_to_24fps"),
+    (25.0 / (24000.0 / 1001.0), "25fps_to_23.976fps"),
+    ((24000.0 / 1001.0) / 25.0, "23.976fps_to_25fps"),
+    (25.0 / 24.0, "25fps_to_24fps"),
+    (24.0 / 25.0, "24fps_to_25fps"),
+)
+_SUB_WATERMARK_RE = re.compile(
+    r"(人人影视|YYSubs|字幕组|翻译|时间轴|校对|压制|后期|总监|前情提要)",
+    re.IGNORECASE,
+)
+
+
+def _fft_radix2(values: List[complex], *, invert: bool = False) -> List[complex]:
+    """Iterative in-place radix-2 Cooley-Tukey FFT in pure Python stdlib (zero numpy)."""
+    n = len(values)
+    j = 0
+    for i in range(1, n):
+        bit = n >> 1
+        while j & bit:
+            j ^= bit
+            bit >>= 1
+        j ^= bit
+        if i < j:
+            values[i], values[j] = values[j], values[i]
+    length = 2
+    ang_sign = 2.0 * math.pi if invert else -2.0 * math.pi
+    while length <= n:
+        ang = ang_sign / length
+        wlen = complex(math.cos(ang), math.sin(ang))
+        half_l = length >> 1
+        for i in range(0, n, length):
+            w = 1.0 + 0.0j
+            for k in range(half_l):
+                u = values[i + k]
+                v = values[i + k + half_l] * w
+                values[i + k] = u + v
+                values[i + k + half_l] = u - v
+                w *= wlen
+        length <<= 1
+    if invert:
+        inv_n = 1.0 / n
+        for i in range(n):
+            values[i] *= inv_n
+    return values
+
+
+def _extract_speech_envelope_ffmpeg(
+    video_path: str,
+    *,
+    scan_seconds: float = 0.0,
+    fs_out: int = 10,
+) -> List[float]:
+    """Extract locally detrended 300-3000 Hz speech-band log-envelope via pure FFmpeg C filtergraph."""
+    cmd = ["ffmpeg", "-hide_banner", "-v", "error"]
+    if scan_seconds and float(scan_seconds) > 0:
+        cmd.extend(["-t", f"{float(scan_seconds):.2f}"])
+    af = (
+        f"aformat=channel_layouts=mono,aresample=8000,"
+        f"highpass=f=300,lowpass=f=3000,"
+        f"aeval=abs(val(0)),lowpass=f={max(2, fs_out // 2)},aresample={fs_out}"
+    )
+    cmd.extend(["-i", str(video_path), "-vn", "-af", af, "-f", "f32le", "-"])
+    proc = subprocess.run(cmd, capture_output=True, check=False)
+    if proc.returncode != 0 or not proc.stdout:
+        return []
+    raw = proc.stdout
+    usable = (len(raw) // 4) * 4
+    if usable < 40:
+        return []
+    env = array.array("f")
+    env.frombytes(raw[:usable])
+    if sys.byteorder != "little":
+        env.byteswap()
+
+    n = len(env)
+    log_e = [math.log10(max(0.0, float(v)) + 1e-5) for v in env]
+    win = max(20, min(20 * fs_out, n // 3))
+    half = win // 2
+    pref = [0.0] * (n + 1)
+    acc = 0.0
+    for i, val in enumerate(log_e):
+        acc += val
+        pref[i + 1] = acc
+
+    vad: List[float] = [0.0] * n
+    for i in range(n):
+        lo = 0 if i < half else i - half
+        hi = n if i + half > n else i + half
+        diff = log_e[i] - (pref[hi] - pref[lo]) / max(1, hi - lo)
+        if diff < -0.5:
+            diff = -0.5
+        elif diff > 0.8:
+            diff = 0.8
+        vad[i] = diff
+    return vad
+
+
+def _build_sub_activity_bins(
+    cues: Sequence[Any],
+    n_bins: int,
+    *,
+    fs_out: int = 10,
+    scale: float = 1.0,
+    offset_seconds: float = 0.0,
+    max_cue_dur_sec: float = 18.0,
+) -> List[float]:
+    sig = [0.0] * n_bins
+    sc = float(scale)
+    off = float(offset_seconds)
+    for c in cues:
+        s_sec = c.start_ms / 1000.0
+        e_sec = c.end_ms / 1000.0
+        if e_sec <= s_sec or (e_sec - s_sec) > max_cue_dur_sec:
+            continue
+        if _SUB_WATERMARK_RE.search(getattr(c, "text", "") or ""):
+            continue
+        i0 = max(0, min(n_bins, int(round((s_sec * sc + off) * fs_out))))
+        i1 = max(i0, min(n_bins, int(round((e_sec * sc + off) * fs_out))))
+        for idx in range(i0, i1):
+            sig[idx] = 1.0
+    return sig
+
+
+def _prepare_audio_fft(audio_seg: Sequence[float]) -> Optional[Tuple[List[complex], int, int]]:
+    n = len(audio_seg)
+    if n < 20:
+        return None
+    ma = sum(audio_seg) / float(n)
+    aa = [v - ma for v in audio_seg]
+    na = math.sqrt(sum(v * v for v in aa))
+    if na < 1e-6:
+        return None
+    nfft = 1
+    while nfft < 2 * n:
+        nfft <<= 1
+    inv_na = 1.0 / na
+    fa = _fft_radix2([complex(v * inv_na, 0.0) for v in aa] + [0.0j] * (nfft - n))
+    return fa, n, nfft
+
+
+def _xcorr_peak_with_precomputed_audio(
+    audio_fft: Tuple[List[complex], int, int],
+    sub_seg: Sequence[float],
+    max_lag_bins: int,
+    *,
+    fs_out: int = 10,
+) -> Dict[str, float]:
+    """Compute normalized cross-correlation peak between pre-FFT'd audio and subtitle activity."""
+    fa, n, nfft = audio_fft
+    if len(sub_seg) != n:
+        return {"shift_sec": 0.0, "peak_score": 0.0, "zero_score": 0.0, "peak_z": 0.0, "median_score": 0.0}
+    ms = sum(sub_seg) / float(n)
+    ss = [v - ms for v in sub_seg]
+    ns = math.sqrt(sum(v * v for v in ss))
+    if ns < 1e-6:
+        return {"shift_sec": 0.0, "peak_score": 0.0, "zero_score": 0.0, "peak_z": 0.0, "median_score": 0.0}
+
+    inv_ns = 1.0 / ns
+    fs = _fft_radix2([complex(v * inv_ns, 0.0) for v in ss] + [0.0j] * (nfft - n))
+    prod = [fa[i] * fs[i].conjugate() for i in range(nfft)]
+    cc = _fft_radix2(prod, invert=True)
+
+    ml = max(1, min(int(max_lag_bins), n // 2))
+    best_k = 0
+    best_v = -1e9
+    zero_v = float(cc[0].real)
+    vals: List[Tuple[int, float]] = []
+    for k in range(-ml, ml + 1):
+        overlap = max(1, n - abs(k))
+        # Mild overlap compensation capped at 1.25x to avoid edge-lag blowup
+        edge_factor = min(1.25, n / float(overlap))
+        v = float(cc[k % nfft].real) * edge_factor
+        vals.append((k, v))
+        if v > best_v:
+            best_v = v
+            best_k = k
+
+    sorted_v = sorted(v for _, v in vals)
+    median_v = sorted_v[len(sorted_v) // 2]
+    excl = 2 * fs_out
+    bg = [v for k, v in vals if abs(k - best_k) > excl]
+    if len(bg) >= 10:
+        m_bg = sum(bg) / float(len(bg))
+        s_bg = math.sqrt(sum((v - m_bg) ** 2 for v in bg) / float(len(bg))) + 1e-6
+        peak_z = (best_v - m_bg) / s_bg
+    else:
+        peak_z = 0.0
+    return {
+        "shift_sec": round(best_k / float(fs_out), 2),
+        "peak_score": best_v,
+        "zero_score": zero_v,
+        "peak_z": peak_z,
+        "median_score": median_v,
+    }
+
 
 def detect_srt_audio_offset(
     video_path: str,
     subtitles_path: str,
     *,
-    scan_seconds: float = 600.0,
-    max_offset_seconds: float = 12.0,
+    scan_seconds: float = 0.0,
+    max_offset_seconds: float = 15.0,
     step_seconds: float = 0.1,
-    noise_db: float = -30.0,
-    min_silence_sec: float = 0.35,
+    check_scale: bool = True,
+    check_mid_cuts: bool = True,
+    window_seconds: float = 240.0,
+    max_cut_search_seconds: float = 60.0,
+    noise_db: float = -30.0,  # kept for backward API compatibility
+    min_silence_sec: float = 0.35,  # kept for backward API compatibility
 ) -> Dict[str, Any]:
-    """Estimate systematic SRT-vs-audio time offset via FFmpeg silencedetect + 100ms cross-correlation.
+    """Full-episode speech-band audio-vs-subtitle sync audit (constant offset + FPS drift + mid-episode cuts).
+
+    Uses pure FFmpeg 300-3000Hz speech-envelope extraction and pure-Python radix-2 FFT cross-correlation
+    (zero numpy dependency).
 
     Sign convention:
-      recommended_offset_seconds is the shift to APPLY to SRT timestamps to align with video audio.
-      Example: if SRT lags video audio by 5.3s (SRT shows 00:00:45.3 when speech occurs at 00:00:40.0),
-      recommended_offset_seconds is -5.3 (matching `prepare-subtitles --offset-seconds -5.3`).
+      recommended_offset_seconds & recommended_scale map subtitle timestamps to video audio via:
+        t_aligned = t_subtitle * recommended_scale + recommended_offset_seconds
+      Example:
+        - If SRT lags video audio by 5.3s -> recommended_offset_seconds = -5.3, recommended_scale = 1.0
+        - If SRT is 24.000fps while video runs at 23.976fps speed -> recommended_scale = 1.001, drift ~+2.5s at 42m.
     """
+    _ = (noise_db, min_silence_sec)
     src = Path(video_path).expanduser().resolve()
     sub = Path(subtitles_path).expanduser().resolve()
     if not src.exists():
@@ -753,17 +964,33 @@ def detect_srt_audio_offset(
         raise FileNotFoundError(f"Subtitles not found: {subtitles_path}")
 
     meta = probe_video(str(src))
+    sub_encoding = detect_subtitle_encoding(sub)
+    needs_utf8 = sub_encoding not in ("utf-8", "utf-8-sig")
+
     if not meta.get("has_audio", True):
         return {
             "status": "skipped",
             "reason": "video has no audio stream",
+            "video": str(src),
+            "subtitles": str(sub),
+            "encoding": sub_encoding,
+            "needs_utf8_conversion": needs_utf8,
             "recommended_offset_seconds": 0.0,
+            "recommended_scale": 1.0,
+            "drift_type": "none",
+            "drift_seconds_at_end": 0.0,
+            "has_mid_cut": False,
+            "suspected_cuts": [],
             "confidence": 0.0,
             "needs_calibration": False,
+            "auto_align_safe": True,
         }
 
     vid_dur = float(meta.get("duration_seconds") or 0.0)
-    effective_scan = min(vid_dur, float(scan_seconds)) if vid_dur > 0 else float(scan_seconds)
+    if scan_seconds and float(scan_seconds) > 0:
+        effective_scan = min(vid_dur, float(scan_seconds)) if vid_dur > 0 else float(scan_seconds)
+    else:
+        effective_scan = vid_dur if vid_dur > 0 else 600.0
     effective_scan = max(10.0, effective_scan)
 
     cues = build_subtitle_index(read_subtitle_text(sub), [str(src)])
@@ -774,130 +1001,329 @@ def detect_srt_audio_offset(
         return {
             "status": "skipped",
             "reason": f"too few subtitle cues in scan window ({len(in_window_cues)} < 5)",
+            "video": str(src),
+            "subtitles": str(sub),
+            "encoding": sub_encoding,
+            "needs_utf8_conversion": needs_utf8,
             "recommended_offset_seconds": 0.0,
+            "recommended_scale": 1.0,
+            "drift_type": "none",
+            "drift_seconds_at_end": 0.0,
+            "has_mid_cut": False,
+            "suspected_cuts": [],
             "confidence": 0.0,
             "needs_calibration": False,
-            "scanned_seconds": round(effective_scan, 1),
-        }
-
-    proc = subprocess.run(
-        [
-            "ffmpeg",
-            "-hide_banner",
-            "-v",
-            "info",
-            "-t",
-            f"{effective_scan:.2f}",
-            "-i",
-            str(src),
-            "-vn",
-            "-af",
-            f"silencedetect=noise={float(noise_db):.1f}dB:d={float(min_silence_sec):.2f}",
-            "-f",
-            "null",
-            "-",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    stderr_text = proc.stderr or ""
-
-    silences: List[Tuple[float, float]] = []
-    cur_start: Optional[float] = None
-    for line in stderr_text.splitlines():
-        m_s = _SILENCE_START_RE.search(line)
-        if m_s:
-            cur_start = float(m_s.group(1))
-            continue
-        m_e = _SILENCE_END_RE.search(line)
-        if m_e:
-            end_v = float(m_e.group(1))
-            s_v = cur_start if cur_start is not None else 0.0
-            silences.append((max(0.0, s_v), min(effective_scan, end_v)))
-            cur_start = None
-    if cur_start is not None:
-        silences.append((max(0.0, cur_start), effective_scan))
-
-    step = max(0.05, float(step_seconds))
-    n_bins = max(10, int(round(effective_scan / step)))
-    audio_active = bytearray([1] * n_bins)
-    for s_sec, e_sec in silences:
-        i0 = max(0, min(n_bins, int(round(s_sec / step))))
-        i1 = max(i0, min(n_bins, int(round(e_sec / step))))
-        for idx in range(i0, i1):
-            audio_active[idx] = 0
-
-    sub_active = bytearray(n_bins)
-    for c in in_window_cues:
-        i0 = max(0, min(n_bins, int(round((c.start_ms / 1000.0) / step))))
-        i1 = max(i0, min(n_bins, int(round((c.end_ms / 1000.0) / step))))
-        for idx in range(i0, i1):
-            sub_active[idx] = 1
-
-    audio_sum = sum(audio_active)
-    sub_sum = sum(sub_active)
-    if audio_sum == 0 or audio_sum == n_bins or sub_sum == 0 or sub_sum == n_bins:
-        return {
-            "status": "skipped",
-            "reason": "degenerate audio or subtitle activity mask (no silence/speech contrast)",
-            "recommended_offset_seconds": 0.0,
-            "confidence": 0.0,
-            "needs_calibration": False,
+            "auto_align_safe": True,
             "scanned_seconds": round(effective_scan, 1),
             "cues_analyzed": len(in_window_cues),
         }
 
-    # Mean-centered normalized cross-correlation:
-    # Applying shift `offset_bins` to SRT maps sub_active[j] -> j + offset_bins,
-    # so we correlate sub_active[j] with audio_active[j + offset_bins].
-    a_mean = audio_sum / float(n_bins)
-    s_mean = sub_sum / float(n_bins)
-    a_vals = [1.0 - a_mean if v else -a_mean for v in audio_active]
-    s_vals = [1.0 - s_mean if v else -s_mean for v in sub_active]
-    a_norm = sum(v * v for v in a_vals) ** 0.5
-    s_norm = sum(v * v for v in s_vals) ** 0.5
-    denom = max(1e-9, a_norm * s_norm)
-
-    max_shift_bins = max(1, int(round(float(max_offset_seconds) / step)))
-    scores: List[Tuple[int, float]] = []
-    zero_score = 0.0
-    for shift_bins in range(-max_shift_bins, max_shift_bins + 1):
-        if shift_bins >= 0:
-            dot = sum(s_vals[j] * a_vals[j + shift_bins] for j in range(n_bins - shift_bins))
-            overlap = max(1, n_bins - shift_bins)
-        else:
-            k = -shift_bins
-            dot = sum(s_vals[j + k] * a_vals[j] for j in range(n_bins - k))
-            overlap = max(1, n_bins - k)
-        # Scale by n_bins/overlap to avoid edge bias
-        corr = (dot / denom) * (n_bins / float(overlap))
-        scores.append((shift_bins, corr))
-        if shift_bins == 0:
-            zero_score = corr
-
-    best_shift_bins, best_score = max(scores, key=lambda x: x[1])
-    sorted_corrs = sorted(c for _, c in scores)
-    median_corr = sorted_corrs[len(sorted_corrs) // 2]
-    recommended_offset = round(best_shift_bins * step, 2)
-    confidence = round(max(0.0, best_score - median_corr), 4)
-    improvement = round(best_score - zero_score, 4)
-    needs_calibration = bool(
-        abs(recommended_offset) >= 0.8 and confidence >= 0.08 and best_score >= 0.15 and improvement >= 0.04
+    fs_out = max(5, min(20, int(round(1.0 / max(0.05, float(step_seconds))))))
+    vad = _extract_speech_envelope_ffmpeg(
+        str(src),
+        scan_seconds=float(scan_seconds) if (scan_seconds and float(scan_seconds) > 0) else 0.0,
+        fs_out=fs_out,
     )
+    if not vad:
+        return {
+            "status": "skipped",
+            "reason": "failed to extract speech-band audio envelope via FFmpeg",
+            "video": str(src),
+            "subtitles": str(sub),
+            "encoding": sub_encoding,
+            "needs_utf8_conversion": needs_utf8,
+            "recommended_offset_seconds": 0.0,
+            "recommended_scale": 1.0,
+            "drift_type": "none",
+            "drift_seconds_at_end": 0.0,
+            "has_mid_cut": False,
+            "suspected_cuts": [],
+            "confidence": 0.0,
+            "needs_calibration": False,
+            "auto_align_safe": True,
+        }
+
+    n_bins = len(vad)
+    effective_scan = n_bins / float(fs_out)
+    audio_fft = _prepare_audio_fft(vad)
+    if audio_fft is None:
+        return {
+            "status": "skipped",
+            "reason": "degenerate audio energy envelope (silent audio track)",
+            "video": str(src),
+            "subtitles": str(sub),
+            "encoding": sub_encoding,
+            "needs_utf8_conversion": needs_utf8,
+            "recommended_offset_seconds": 0.0,
+            "recommended_scale": 1.0,
+            "drift_type": "none",
+            "drift_seconds_at_end": 0.0,
+            "has_mid_cut": False,
+            "suspected_cuts": [],
+            "confidence": 0.0,
+            "needs_calibration": False,
+            "auto_align_safe": True,
+            "scanned_seconds": round(effective_scan, 1),
+            "cues_analyzed": len(in_window_cues),
+        }
+
+    max_lag_bins = max(1, int(round(float(max_offset_seconds) * fs_out)))
+    last_cue_sec = max((c.end_ms / 1000.0 for c in in_window_cues), default=0.0)
+
+    # 1. Baseline evaluation at scale=1.0
+    sub_1x = _build_sub_activity_bins(in_window_cues, n_bins, fs_out=fs_out, scale=1.0)
+    if sum(sub_1x) <= 0.0:
+        return {
+            "status": "skipped",
+            "reason": "degenerate subtitle activity mask",
+            "video": str(src),
+            "subtitles": str(sub),
+            "encoding": sub_encoding,
+            "needs_utf8_conversion": needs_utf8,
+            "recommended_offset_seconds": 0.0,
+            "recommended_scale": 1.0,
+            "drift_type": "none",
+            "drift_seconds_at_end": 0.0,
+            "has_mid_cut": False,
+            "suspected_cuts": [],
+            "confidence": 0.0,
+            "needs_calibration": False,
+            "auto_align_safe": True,
+            "scanned_seconds": round(effective_scan, 1),
+            "cues_analyzed": len(in_window_cues),
+        }
+
+    base_res = _xcorr_peak_with_precomputed_audio(audio_fft, sub_1x, max_lag_bins, fs_out=fs_out)
+    best_scale = 1.0
+    best_drift_type = "none"
+    best_res = dict(base_res)
+
+    # 2. Evaluate standard cinema/broadcast FPS scale ratios when span >= 300s
+    if check_scale and last_cue_sec >= 300.0:
+        for cand_scale, cand_label in _STANDARD_FPS_SCALES[1:]:
+            end_drift = abs(last_cue_sec * (cand_scale - 1.0))
+            if end_drift < 0.8:
+                continue
+            sub_cand = _build_sub_activity_bins(in_window_cues, n_bins, fs_out=fs_out, scale=cand_scale)
+            if sum(sub_cand) <= 0.0:
+                continue
+            cand_res = _xcorr_peak_with_precomputed_audio(audio_fft, sub_cand, max_lag_bins, fs_out=fs_out)
+            if (
+                cand_res["peak_score"] > best_res["peak_score"]
+                and cand_res["peak_score"] >= base_res["peak_score"] + 0.035
+                and cand_res["peak_score"] >= base_res["peak_score"] * 1.15
+                and cand_res["peak_z"] >= 6.0
+            ):
+                best_scale = cand_scale
+                best_drift_type = cand_label
+                best_res = dict(cand_res)
+
+    raw_shift = float(best_res["shift_sec"])
+    # Avoid injecting noisy +-0.1..0.4s constant lead/lag when pure FPS scaling already aligns cleanly
+    if best_scale != 1.0 and abs(raw_shift) < 0.6:
+        rec_offset = 0.0
+    else:
+        rec_offset = round(raw_shift, 2)
+
+    drift_at_end = round(last_cue_sec * (best_scale - 1.0), 2)
+    confidence = round(max(0.0, best_res["peak_score"] - best_res["median_score"]), 4)
+    improvement = round(best_res["peak_score"] - base_res["zero_score"], 4)
+
+    # 3. Windowed mid-episode cut / platform-censorship jump detection
+    window_reports: List[Dict[str, Any]] = []
+    suspected_cuts: List[Dict[str, Any]] = []
+    valid_shifts: List[float] = []
+
+    if check_mid_cuts and last_cue_sec >= max(360.0, float(window_seconds) * 1.5):
+        aligned_sub = _build_sub_activity_bins(
+            in_window_cues,
+            n_bins,
+            fs_out=fs_out,
+            scale=best_scale,
+            offset_seconds=rec_offset,
+        )
+        win_bins = max(60 * fs_out, int(round(float(window_seconds) * fs_out)))
+        cut_lag_bins = max(1, int(round(float(max_cut_search_seconds) * fs_out)))
+        prev_valid: Optional[Dict[str, Any]] = None
+
+        for start_bin in range(0, min(n_bins, int(round(last_cue_sec * best_scale * fs_out))), win_bins):
+            end_bin = min(n_bins, start_bin + win_bins)
+            if end_bin - start_bin < 60 * fs_out:
+                continue
+            s_slice = aligned_sub[start_bin:end_bin]
+            sub_cov = sum(s_slice) / float(len(s_slice))
+            if sub_cov < 0.04:
+                continue
+            w_fft = _prepare_audio_fft(vad[start_bin:end_bin])
+            if w_fft is None:
+                continue
+            w_res = _xcorr_peak_with_precomputed_audio(w_fft, s_slice, cut_lag_bins, fs_out=fs_out)
+            is_confident = w_res["peak_z"] >= 4.2 and w_res["peak_score"] >= 0.14
+            w_entry = {
+                "start_sec": round(start_bin / float(fs_out), 1),
+                "end_sec": round(end_bin / float(fs_out), 1),
+                "start_hms": ms_to_timestamp(int(round((start_bin / float(fs_out)) * 1000))).split(",")[0],
+                "end_hms": ms_to_timestamp(int(round((end_bin / float(fs_out)) * 1000))).split(",")[0],
+                "residual_shift_sec": round(w_res["shift_sec"], 2),
+                "peak_score": round(w_res["peak_score"], 3),
+                "peak_z": round(w_res["peak_z"], 1),
+                "sub_coverage": round(sub_cov, 2),
+                "confident": is_confident,
+            }
+            window_reports.append(w_entry)
+            if is_confident:
+                valid_shifts.append(w_entry["residual_shift_sec"])
+                if prev_valid is not None:
+                    delta = round(w_entry["residual_shift_sec"] - prev_valid["residual_shift_sec"], 2)
+                    if abs(delta) >= 1.5:
+                        suspected_cuts.append(
+                            {
+                                "between_hms": f"{prev_valid['start_hms']}..{w_entry['end_hms']}",
+                                "prev_shift_sec": prev_valid["residual_shift_sec"],
+                                "curr_shift_sec": w_entry["residual_shift_sec"],
+                                "jump_seconds": delta,
+                            }
+                        )
+                prev_valid = w_entry
+
+    has_mid_cut = len(suspected_cuts) > 0
+    max_win_dev = round(max((abs(s - raw_shift if rec_offset == 0.0 else s) for s in valid_shifts), default=0.0), 2)
+    if valid_shifts:
+        med_ws = sorted(valid_shifts)[len(valid_shifts) // 2]
+        max_win_dev = round(max(abs(s - med_ws) for s in valid_shifts), 2)
+
+    scale_needs_cal = bool(abs(best_scale - 1.0) > 0.0004 and abs(drift_at_end) >= 0.8)
+    offset_needs_cal = bool(
+        abs(rec_offset) >= 0.8
+        and confidence >= 0.08
+        and best_res["peak_score"] >= 0.14
+        and (improvement >= 0.04 or best_res["peak_z"] >= 5.0)
+    )
+    needs_calibration = bool(scale_needs_cal or offset_needs_cal or has_mid_cut)
+    auto_align_safe = not has_mid_cut
 
     return {
         "status": "ok",
         "video": str(src),
         "subtitles": str(sub),
+        "video_fps": meta.get("fps"),
+        "video_duration_seconds": round(vid_dur, 1),
+        "encoding": sub_encoding,
+        "needs_utf8_conversion": needs_utf8,
         "scanned_seconds": round(effective_scan, 1),
         "cues_analyzed": len(in_window_cues),
-        "recommended_offset_seconds": recommended_offset,
-        "zero_lag_score": round(zero_score, 4),
-        "peak_score": round(best_score, 4),
+        "recommended_scale": round(best_scale, 6),
+        "drift_type": best_drift_type,
+        "drift_seconds_at_end": drift_at_end,
+        "recommended_offset_seconds": rec_offset,
+        "raw_residual_offset_seconds": round(raw_shift, 2),
+        "baseline_1x_offset_seconds": round(float(base_res["shift_sec"]), 2),
+        "baseline_1x_score": round(float(base_res["peak_score"]), 4),
+        "zero_lag_score": round(float(base_res["zero_score"]), 4),
+        "peak_score": round(float(best_res["peak_score"]), 4),
+        "peak_z": round(float(best_res["peak_z"]), 1),
         "confidence": confidence,
         "improvement_over_zero": improvement,
+        "valid_windows": len(valid_shifts),
+        "max_window_deviation_seconds": max_win_dev,
+        "has_mid_cut": has_mid_cut,
+        "suspected_cuts": suspected_cuts,
+        "windows": window_reports,
         "needs_calibration": needs_calibration,
+        "auto_align_safe": auto_align_safe,
+    }
+
+
+_VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".avi", ".flv", ".m4v", ".mpeg", ".mpg", ".webm"}
+_SUB_EXTS = (".ass", ".ssa", ".srt")
+
+
+def _natural_sort_key(text: str) -> List[Any]:
+    return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", str(text))]
+
+
+def discover_video_subtitle_pairs(directory: str | Path) -> List[Tuple[Path, Path]]:
+    """Auto-discover same-stem (video, subtitle) pairs inside a directory (naturally sorted)."""
+    root = Path(directory).expanduser().resolve()
+    if not root.is_dir():
+        raise NotADirectoryError(f"Directory not found: {directory}")
+    videos = sorted(
+        (p for p in root.iterdir() if p.is_file() and p.suffix.lower() in _VIDEO_EXTS),
+        key=lambda p: _natural_sort_key(p.name),
+    )
+    pairs: List[Tuple[Path, Path]] = []
+    for vp in videos:
+        matched: Optional[Path] = None
+        for ext in _SUB_EXTS:
+            cand = vp.with_suffix(ext)
+            if cand.exists() and cand.is_file():
+                matched = cand
+                break
+        if matched is not None:
+            pairs.append((vp, matched))
+    return pairs
+
+
+def audit_subtitle_sync_batch(
+    pairs: Sequence[Tuple[str | Path, str | Path]],
+    *,
+    scan_seconds: float = 0.0,
+    max_offset_seconds: float = 15.0,
+    max_workers: int = 4,
+    compact: bool = False,
+) -> Dict[str, Any]:
+    """Run parallel full-episode speech-band sync audits across one or more (video, subtitle) pairs."""
+    norm_pairs = [(Path(v).expanduser().resolve(), Path(s).expanduser().resolve()) for v, s in pairs]
+    if not norm_pairs:
+        return {"status": "ok", "count": 0, "needs_calibration_count": 0, "has_mid_cut_count": 0, "needs_utf8_count": 0, "items": []}
+
+    results: List[Optional[Dict[str, Any]]] = [None] * len(norm_pairs)
+    workers = max(1, min(int(max_workers or 4), len(norm_pairs)))
+
+    def _run_one(idx: int, vp: Path, sp: Path) -> Tuple[int, Dict[str, Any]]:
+        try:
+            res = detect_srt_audio_offset(
+                str(vp),
+                str(sp),
+                scan_seconds=scan_seconds,
+                max_offset_seconds=max_offset_seconds,
+            )
+        except Exception as exc:
+            res = {
+                "status": "error",
+                "video": str(vp),
+                "subtitles": str(sp),
+                "message": str(exc),
+                "needs_calibration": False,
+                "has_mid_cut": False,
+                "needs_utf8_conversion": False,
+            }
+        if compact and "windows" in res:
+            res = {k: v for k, v in res.items() if k != "windows"}
+        return idx, res
+
+    if workers == 1:
+        for idx, (vp, sp) in enumerate(norm_pairs):
+            _, r = _run_one(idx, vp, sp)
+            results[idx] = r
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(_run_one, idx, vp, sp) for idx, (vp, sp) in enumerate(norm_pairs)]
+            for fut in as_completed(futs):
+                idx, r = fut.result()
+                results[idx] = r
+
+    items = [r for r in results if r is not None]
+    needs_cal = sum(1 for r in items if r.get("needs_calibration"))
+    has_cut = sum(1 for r in items if r.get("has_mid_cut"))
+    needs_utf8 = sum(1 for r in items if r.get("needs_utf8_conversion"))
+    return {
+        "status": "ok",
+        "count": len(items),
+        "needs_calibration_count": needs_cal,
+        "has_mid_cut_count": has_cut,
+        "needs_utf8_count": needs_utf8,
+        "items": items,
     }
 
 

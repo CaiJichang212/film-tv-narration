@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-WORKER_TOOLS_VERSION = "2.3.0"
+WORKER_TOOLS_VERSION = "2.4.0"
 _EXPECTED_CPS_AT_1_2X = 5.65
 _P10_SAFE_CPS_AT_1_2X = 4.85
 _P10_FREEZE_RATIO_LIMIT = 1.50
@@ -27,7 +27,7 @@ _WARN_RATIO_LIMIT = 1.30
 _OVERLONG_TRIM_RATIO = 1.35
 _OVERLONG_TRIM_MIN_SEC = 6.0
 _PROTECTED_PROFILE_BOOL_KEYS = frozenset({"subtitle_mask_enabled", "no_upscale", "subtitle_enabled"})
-_CALIBRATED_HEADER_RE = re.compile(r"^#\s*(?:Calibrated\s+offset|Offset\s+applied)\s*:", re.IGNORECASE | re.MULTILINE)
+_CALIBRATED_HEADER_RE = re.compile(r"^#\s*(?:Calibrated\s+(?:offset|scale)|Offset\s+applied)\s*:", re.IGNORECASE | re.MULTILINE)
 _SRT_ARROW_RE = re.compile(r"(?P<start>\d{2}:\d{2}:\d{2}[,.]\d{3})\s*-->\s*(?P<end>\d{2}:\d{2}:\d{2}[,.]\d{3})")
 
 _PLATFORM_RULES: Dict[str, Dict[str, int]] = {
@@ -1470,17 +1470,34 @@ def _align_copy_shards_to_subtitles(copy_parts: Sequence[str], parsed_blocks: Se
     return cuts, opening_hook_hint
 
 
-def _shift_srt_timestamps(content: str, offset_seconds: float) -> str:
-    offset_ms = int(round(float(offset_seconds or 0.0) * 1000))
-    if offset_ms == 0:
-        return content
+def _read_text_auto_encoding(path: Path) -> str:
+    raw = path.read_bytes()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig", errors="replace")
+    if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
+        return raw.decode("utf-16", errors="replace")
+    for enc in ("utf-8", "gb18030", "gbk", "utf-16"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def _transform_srt_timestamps(content: str, *, scale: float = 1.0, offset_seconds: float = 0.0) -> str:
+    sc = float(scale if scale is not None else 1.0)
+    if sc <= 0.0:
+        raise ValueError(f"Subtitle time scale must be > 0, got {sc}")
+    offset_ms = float(offset_seconds or 0.0) * 1000.0
+    if abs(sc - 1.0) <= 1e-7 and abs(offset_ms) <= 1e-3:
+        return str(content or "")
 
     def _rep(m: re.Match[str]) -> str:
         s_ms = int(round(_parse_time_to_sec(m.group("start")) * 1000))
         e_ms = int(round(_parse_time_to_sec(m.group("end")) * 1000))
-        dur = max(100, e_ms - s_ms)
-        ns = max(0, s_ms + offset_ms)
-        ne = max(ns + min(dur, 100), e_ms + offset_ms)
+        dur = max(100, int(round((e_ms - s_ms) * sc)))
+        ns = max(0, int(round(s_ms * sc + offset_ms)))
+        ne = max(ns + min(dur, 100), int(round(e_ms * sc + offset_ms)))
         if ne <= ns:
             ne = ns + 100
         return f"{_ms_to_timestamp(ns)} --> {_ms_to_timestamp(ne)}"
@@ -1488,7 +1505,11 @@ def _shift_srt_timestamps(content: str, offset_seconds: float) -> str:
     return _SRT_ARROW_RE.sub(_rep, str(content or ""))
 
 
-def _detect_unapplied_subtitle_offset(sub_path: Path, raw_sub: str, out_dir: Path) -> Optional[Tuple[float, Path]]:
+def _shift_srt_timestamps(content: str, offset_seconds: float) -> str:
+    return _transform_srt_timestamps(content, scale=1.0, offset_seconds=offset_seconds)
+
+
+def _detect_unapplied_subtitle_calibration(sub_path: Path, raw_sub: str, out_dir: Path) -> Optional[Dict[str, Any]]:
     if "_calibrated" in sub_path.stem.lower() or _CALIBRATED_HEADER_RE.search(raw_sub or ""):
         return None
     dirs: List[Path] = []
@@ -1506,9 +1527,33 @@ def _detect_unapplied_subtitle_offset(sub_path: Path, raw_sub: str, out_dir: Pat
                 cdata = json.loads(cal_p.read_text(encoding="utf-8"))
                 if bool(cdata.get("applied", False)):
                     return None
-                raw_off = cdata.get("offset_sec") if cdata.get("offset_sec") is not None else cdata.get("offset_seconds") if cdata.get("offset_seconds") is not None else cdata.get("estimated_offset_seconds")
-                if raw_off is not None and abs(float(raw_off)) > 0.5:
-                    return float(raw_off), cal_p
+                raw_off = (
+                    cdata.get("offset_sec")
+                    if cdata.get("offset_sec") is not None
+                    else cdata.get("offset_seconds")
+                    if cdata.get("offset_seconds") is not None
+                    else cdata.get("recommended_offset_seconds")
+                    if cdata.get("recommended_offset_seconds") is not None
+                    else cdata.get("estimated_offset_seconds")
+                )
+                raw_scale = (
+                    cdata.get("scale")
+                    if cdata.get("scale") is not None
+                    else cdata.get("recommended_scale")
+                    if cdata.get("recommended_scale") is not None
+                    else cdata.get("time_scale")
+                )
+                off_val = float(raw_off) if raw_off is not None else 0.0
+                scale_val = float(raw_scale) if raw_scale is not None else 1.0
+                has_cut = bool(cdata.get("has_mid_cut", False))
+                if abs(off_val) > 0.5 or abs(scale_val - 1.0) > 0.0004 or has_cut:
+                    return {
+                        "offset_seconds": off_val,
+                        "scale": scale_val,
+                        "has_mid_cut": has_cut,
+                        "suspected_cuts": cdata.get("suspected_cuts", []),
+                        "source_path": cal_p,
+                    }
             except Exception:
                 pass
     for d in dirs:
@@ -1516,16 +1561,46 @@ def _detect_unapplied_subtitle_offset(sub_path: Path, raw_sub: str, out_dir: Pat
         if prep_p.exists():
             try:
                 pdata = json.loads(prep_p.read_text(encoding="utf-8"))
-                if bool(pdata.get("srt_offset_applied", False)) or bool(pdata.get("auto_aligned_srt", False)):
+                est = pdata.get("srt_offset_estimate") or {}
+                if (
+                    bool(pdata.get("srt_offset_applied", False))
+                    or bool(pdata.get("auto_aligned_srt", False))
+                    or bool(est.get("auto_applied", False))
+                ):
                     return None
-                if abs(float(pdata.get("applied_offset_seconds") or 0.0)) > 0.01:
+                if (
+                    abs(float(pdata.get("applied_offset_seconds") or 0.0)) > 0.01
+                    or abs(float(pdata.get("applied_srt_offset_seconds") or 0.0)) > 0.01
+                    or abs(float(pdata.get("applied_srt_scale") or 1.0) - 1.0) > 0.0004
+                ):
                     return None
-                raw_off = (pdata.get("srt_offset_estimate") or {}).get("offset_seconds")
-                if raw_off is not None and abs(float(raw_off)) > 0.5:
-                    return float(raw_off), prep_p
+                raw_off = (
+                    est.get("recommended_offset_seconds")
+                    if est.get("recommended_offset_seconds") is not None
+                    else est.get("offset_seconds")
+                )
+                raw_scale = est.get("recommended_scale")
+                off_val = float(raw_off) if raw_off is not None else 0.0
+                scale_val = float(raw_scale) if raw_scale is not None else 1.0
+                has_cut = bool(est.get("has_mid_cut", False))
+                if abs(off_val) > 0.5 or abs(scale_val - 1.0) > 0.0004 or has_cut:
+                    return {
+                        "offset_seconds": off_val,
+                        "scale": scale_val,
+                        "has_mid_cut": has_cut,
+                        "suspected_cuts": est.get("suspected_cuts", []),
+                        "source_path": prep_p,
+                    }
             except Exception:
                 pass
     return None
+
+
+def _detect_unapplied_subtitle_offset(sub_path: Path, raw_sub: str, out_dir: Path) -> Optional[Tuple[float, Path]]:
+    info = _detect_unapplied_subtitle_calibration(sub_path, raw_sub, out_dir)
+    if info is None:
+        return None
+    return float(info["offset_seconds"]), info["source_path"]
 
 
 _HOOK_TS_RE = re.compile(r"\b(\d{1,2}:\d{2}:\d{2})\b")
@@ -1710,14 +1785,24 @@ def cmd_split_episode(args: argparse.Namespace) -> None:
         _emit({"status": "error", "message": f"Subtitles file not found: {args.subtitles}"}, exit_code=1)
     out_dir = Path(args.output_dir).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    raw_sub = sub_path.read_text(encoding="utf-8")
+    raw_sub = _read_text_auto_encoding(sub_path)
     apply_offset = getattr(args, "apply_offset", None)
+    apply_scale = getattr(args, "apply_scale", None)
     ignore_offset_check = bool(getattr(args, "ignore_offset_check", False))
     calibrated_sub_path = ""
     applied_offset_sec: Optional[float] = None
-    if apply_offset is not None and abs(float(apply_offset)) > 1e-6:
-        applied_offset_sec = round(float(apply_offset), 3)
-        raw_sub = f"# Calibrated offset: {applied_offset_sec:+.2f}s (source: {sub_path.name})\n" + _shift_srt_timestamps(raw_sub, applied_offset_sec)
+    applied_scale_val: Optional[float] = None
+    has_explicit_off = apply_offset is not None and abs(float(apply_offset)) > 1e-6
+    has_explicit_scale = apply_scale is not None and abs(float(apply_scale) - 1.0) > 1e-7
+    if has_explicit_off or has_explicit_scale:
+        applied_offset_sec = round(float(apply_offset or 0.0), 3)
+        applied_scale_val = round(float(apply_scale if apply_scale is not None else 1.0), 6)
+        cal_hdr = (
+            f"# Calibrated offset: {applied_offset_sec:+.2f}s | scale: {applied_scale_val:.6f} (source: {sub_path.name})\n"
+            if has_explicit_scale
+            else f"# Calibrated offset: {applied_offset_sec:+.2f}s (source: {sub_path.name})\n"
+        )
+        raw_sub = cal_hdr + _transform_srt_timestamps(raw_sub, scale=applied_scale_val, offset_seconds=applied_offset_sec)
         target_cal = sub_path.parent / "combined_subtitles_calibrated.txt"
         try:
             target_cal.write_text(raw_sub, encoding="utf-8")
@@ -1726,17 +1811,37 @@ def cmd_split_episode(args: argparse.Namespace) -> None:
             target_cal.write_text(raw_sub, encoding="utf-8")
         calibrated_sub_path = str(target_cal)
     elif not ignore_offset_check:
-        detected = _detect_unapplied_subtitle_offset(sub_path, raw_sub, out_dir)
-        if detected is not None:
-            det_off, meta_p = detected
+        cal_info = _detect_unapplied_subtitle_calibration(sub_path, raw_sub, out_dir)
+        if cal_info is not None:
+            det_off = float(cal_info["offset_seconds"])
+            det_scale = float(cal_info["scale"])
+            has_cut = bool(cal_info.get("has_mid_cut", False))
+            meta_p = cal_info["source_path"]
+            hint_flags: List[str] = []
+            if abs(det_scale - 1.0) > 0.0004:
+                hint_flags.append(f"--apply-scale {det_scale:.6f}")
+            if abs(det_off) > 0.5:
+                hint_flags.append(f"--apply-offset {det_off:+.2f}")
+            hint_cmd = " ".join(hint_flags) if hint_flags else "--apply-offset 0.00"
             _emit(
                 {
                     "status": "error",
                     "code": "SUBTITLE_OFFSET_UNAPPLIED",
                     "detected_offset_seconds": round(det_off, 3),
+                    "detected_scale": round(det_scale, 6),
+                    "has_mid_cut": has_cut,
+                    "suspected_cuts": cal_info.get("suspected_cuts", []),
                     "calibration_source": str(meta_p),
-                    "message": f"Detected unapplied subtitle offset {det_off:+.2f}s in {meta_p.name} (|offset| > 0.5s), but {sub_path.name} is not calibrated.",
-                    "hint": f"Re-run split-episode with --apply-offset {det_off:+.2f} to generate combined_subtitles_calibrated.txt automatically (or pass --ignore-offset-check if already calibrated).",
+                    "message": (
+                        f"Detected suspected mid-episode video cut(s) in {meta_p.name}; {sub_path.name} requires segmented alignment."
+                        if has_cut
+                        else f"Detected unapplied subtitle calibration in {meta_p.name} (offset={det_off:+.2f}s, scale={det_scale:.6f}), but {sub_path.name} is not calibrated."
+                    ),
+                    "hint": (
+                        "Inspect suspected_cuts via `film-narration audit-subtitles`, fix subtitle segments first, or pass --ignore-offset-check if already aligned."
+                        if has_cut
+                        else f"Re-run split-episode with {hint_cmd} to generate combined_subtitles_calibrated.txt automatically (or pass --ignore-offset-check if already calibrated)."
+                    ),
                 },
                 exit_code=1,
             )
@@ -1904,6 +2009,8 @@ def cmd_split_episode(args: argparse.Namespace) -> None:
     if calibrated_sub_path:
         payload["calibrated_subtitles_path"] = calibrated_sub_path
         payload["applied_offset_seconds"] = applied_offset_sec
+        if applied_scale_val is not None and abs(applied_scale_val - 1.0) > 1e-7:
+            payload["applied_scale"] = applied_scale_val
     if shard_count == 2:
         payload.update({"midpoint_seconds": round(cut_points_sec[0], 2), "subtitles_part1": str(sub_paths[0]), "subtitles_part2": str(sub_paths[1]), "part1_subtitle_blocks": core_counts[0], "part2_subtitle_blocks": core_counts[1]})
         if copy_paths:
@@ -2029,6 +2136,7 @@ def main() -> None:
     p_se.add_argument("--packaging", default="")
     p_se.add_argument("--read-buffer", type=float, default=15.0)
     p_se.add_argument("--apply-offset", type=float, default=None)
+    p_se.add_argument("--apply-scale", type=float, default=None)
     p_se.add_argument("--ignore-offset-check", action="store_true")
     p_se.set_defaults(func=cmd_split_episode)
 

@@ -21,8 +21,9 @@ Distilled from real-world end-to-end production runs (including multi-round visu
 
 ## 2. Subtitle Cleaning, Fonts & Resolution-Aware Framing
 
-1. **Native `.srt` / `.ass` / `.ssa` Support & Automatic Markup Stripping**:
-   - `prepare-subtitles` natively parses `.srt`, `.ass`, and `.ssa` subtitle files (stripping `<font ...>`, `<i>`, `<b>`, and `{\...}` ASS tags, ignoring `Comment:`/vector-drawing lines, converting `\N` to spaces, and inserting a clean blank line after `# 视频 N:` headers so `split-episode` never swallows Cue #1). Pass `--keep-tags` only if raw markup is explicitly needed.
+1. **Native `.srt` / `.ass` / `.ssa` Support, BOM-First UTF-16 Decoding & Batch Sync Calibration**:
+   - `prepare-subtitles` and `read_subtitle_text` detect BOMs (`UTF-8 BOM`, `UTF-16 LE/BE`) before falling back to `UTF-8`/`GB18030`/`GBK`, natively parse `.srt`/`.ass`/`.ssa` (stripping `<font ...>`, `<i>`, `<b>`, and `{\...}` ASS tags, ignoring `Comment:`/vector-drawing lines, converting `\N` to spaces), and support affine `--time-scale` + `--offset-seconds`.
+   - **Bilibili / Platform Re-Encode `1.001x` Drift & Cut Check SOP**: Streaming masters (`23.976 fps`) re-encoded by platforms to `25 fps` often preserve `23.976 fps` playback duration while fansub `.ass` files are timed to `24.000 fps` (`24 / 23.976 = 1.001`). In the first 10 minutes this looks synced (`+0.1s..+0.5s`), then progressively drifts **`+2.2s..+2.7s` early** by episode end. Always run `film-narration audit-subtitles --dir <media_dir> --compact` (pure-FFmpeg 300–3000 Hz speech-band envelope + stdlib FFT across full episodes + 4-min windowed cut detection) and `film-narration calibrate-subtitles --dir <media_dir> --auto --verify` before Stage 1–4. Original subtitles are backed up non-destructively to `_sub_backup/`, `.ass` styles/tags are preserved, UTF-16 files are normalized to UTF-8, and any episode with `has_mid_cut: true` is safely skipped for segmented alignment.
 2. **Never Use `PingFang SC` with FFmpeg `libass` on macOS**:
    - **Symptom**: All Chinese subtitles silently render as tofu boxes (`□□□`) with zero FFmpeg errors.
    - **Fix**: Default font is `Hiragino Sans GB` (with cross-platform CJK font fallback for contact-sheet `drawtext`). Always inspect a rendered frame after Stage 5 to verify glyph rendering.
@@ -117,8 +118,8 @@ Whenever re-running or remaking an episode from existing Stage 1/2 assets (skipp
 
 1. **Refresh `<work_dir>/_worker_tools.py` version**:
    - Old work directories may contain an outdated `_worker_tools.py` missing newer subcommands (`lint-packaging`, `split-episode --packaging`, dual-CPS `check-shard`). `stage1-prep`, `run-state save`, and `split-episode` automatically version-sync `_worker_tools.py` against `WORKER_TOOLS_VERSION`; if starting mid-pipeline, run `python3 <work_dir>/_worker_tools.py --version` or refresh from `worker_tools_template.py`.
-2. **Subtitle offset pre-gate (`SUBTITLE_OFFSET_UNAPPLIED`)**:
-   - Never let Stage 4A workers mentally subtract a known `+5.5s` offset. Before Stage 4A, `split-episode` checks `calibration_report.json` / `stage1_prep_manifest.json`; if `|offset| > 0.5s` is unapplied, re-run with `--apply-offset <sec>` to generate `combined_subtitles_calibrated.txt` automatically.
+2. **Subtitle offset / FPS-drift / mid-cut pre-gate (`SUBTITLE_OFFSET_UNAPPLIED`)**:
+   - Never let Stage 4A workers mentally subtract a known `+5.5s` offset or ignore a `1.001x` (`24→23.976 fps`) linear drift. Before Stage 4A, `split-episode` checks `calibration_report.json` / `stage1_prep_manifest.json`; if unapplied `|offset| > 0.5s`, unapplied `|scale - 1.0| > 0.0004`, or `has_mid_cut: true` is found, re-run with `--apply-offset <sec>` and/or `--apply-scale <float>` (or run `calibrate-subtitles --dir <media_dir> --auto --verify` upstream) to generate calibrated subtitles automatically.
 3. **Pass `--packaging <work_dir>/packaging.md` to `split-episode`**:
    - Auto-generates `<work_dir>/shards/hook_brief.md` with the selected title, cover/hook timestamps, opening-15s directives, and `keep_secret` redlines, and attaches it directly to `sm-part-1` so Coordinator does not waste context manually stitching hook windows from 5 files.
 4. **Hardcoded-subtitle mask inheritance & `series_profile.json` protection**:
@@ -140,7 +141,7 @@ Opening cold-hook clips (`_id=1..5`) frequently preview scenes from mid- or late
 
 ---
 
-## 8. 15 Production Failure Patterns & Standard Fixes (E01–E15)
+## 8. 16 Production Failure Patterns & Standard Fixes (E01–E16)
 
 | ID | Failure Pattern | Root Cause | Standard Fix (SOP) |
 | :--- | :--- | :--- | :--- |
@@ -159,3 +160,4 @@ Opening cold-hook clips (`_id=1..5`) frequently preview scenes from mid- or late
 | **E13** | Slow-tail TTS sentence triggers `tpad` freeze-frame; 54–73 `heavy_trim` inflates OST +5% | Single mean CPS (`5.52`) missed `p10` slow tail (`4.79–5.00`) | Dual-CPS validation (`p10_safe_cps > 1.50x` Error, `OVERLONG_SOURCE_TRIM` warning, post-trim OST estimate) + `render_manifest.json` telemetry |
 | **E14** | Episode rendered without `--subtitle-mask` and clobbered `series_profile.json` | Omitted CLI flag defaulted to `false` and overwrote shared profile | `cmd_render` auto-enables mask on `Hardcoded Subtitles: yes`; `series_profile.json` uses tri-state safe merge |
 | **E15** | 30-turn `[plan review due]` & 150k context blowup on parallel worker wakeups | Coordinator called `read_board`/`update_steps` on every single `[done]` wakeup | Silent Batch Convergence Protocol: wait silently until the final sibling in a batch finishes; keep Phase B `< 20` turns and `< 90k` tokens |
+| **E16** | Subtitles drift `+2.2s..+2.7s` early by episode end, or UTF-16 `.ass` fails to parse (`0 lines`) on Bilibili/re-encoded series | Fansub `.ass` timed at `24.000 fps` vs platform `23.976 fps` playback (`1.001x` drift invisible in first 10 min), continuous BGM defeats `silencedetect`, or mixed UTF-16 LE encoding | Run `film-narration audit-subtitles --dir <dir> --compact` + `calibrate-subtitles --dir <dir> --auto --verify` (full-episode 300–3000 Hz speech-band FFT, `1.001x` affine calibration, 4-min mid-cut guard, BOM-first UTF-8 normalization & `_sub_backup/`) |

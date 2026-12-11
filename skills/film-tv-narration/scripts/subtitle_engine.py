@@ -204,15 +204,44 @@ def parse_exclude_ranges(raw: str) -> List[Tuple[Optional[int], int, int]]:
     return ranges
 
 
-def read_subtitle_text(path: str | Path) -> str:
-    """Read SRT/text subtitle file with automatic encoding detection."""
+def detect_subtitle_encoding(path: str | Path) -> str:
+    """Detect subtitle file text encoding with BOM-first UTF-16/UTF-8 priority."""
     raw = Path(path).read_bytes()
-    for enc in ("utf-8-sig", "utf-8", "gb18030", "gbk", "utf-16"):
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return "utf-8-sig"
+    if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
+        return "utf-16"
+    # Detect BOM-less UTF-16 by checking NUL byte density on even/odd positions
+    sample = raw[:4096]
+    if len(sample) >= 8:
+        even_nuls = sum(1 for i in range(0, len(sample), 2) if sample[i] == 0)
+        odd_nuls = sum(1 for i in range(1, len(sample), 2) if sample[i] == 0)
+        half = len(sample) / 2.0
+        if odd_nuls / half > 0.25 and even_nuls / half < 0.05:
+            return "utf-16-le"
+        if even_nuls / half > 0.25 and odd_nuls / half < 0.05:
+            return "utf-16-be"
+    for enc in ("utf-8", "gb18030", "gbk", "utf-16"):
         try:
-            return raw.decode(enc)
+            raw.decode(enc)
+            return enc
         except UnicodeDecodeError:
             continue
-    return raw.decode("utf-8", errors="replace")
+    return "utf-8"
+
+
+def read_subtitle_text(path: str | Path) -> str:
+    """Read SRT/ASS/SSA/text subtitle file with BOM-first automatic encoding detection."""
+    raw = Path(path).read_bytes()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig", errors="replace")
+    if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
+        return raw.decode("utf-16", errors="replace")
+    enc = detect_subtitle_encoding(path)
+    try:
+        return raw.decode(enc)
+    except UnicodeDecodeError:
+        return raw.decode("utf-8", errors="replace")
 
 
 def timestamp_to_ms(timestamp: str) -> int:
@@ -243,23 +272,169 @@ def parse_script_timestamp_range(timestamp_range: str) -> Tuple[int, int, str]:
     return start, end, f"{ms_to_timestamp(start)}-{ms_to_timestamp(end)}"
 
 
-def shift_srt_timestamps(content: str, offset_seconds: float) -> str:
-    """Shift all SRT timestamp ranges in text by offset_seconds (clamped to >= 00:00:00,000)."""
-    offset_ms = int(round(float(offset_seconds or 0.0) * 1000))
-    if offset_ms == 0:
-        return content
+def _ms_to_ass_timestamp(ms: int) -> str:
+    clamped = max(0, int(ms))
+    total_cs = int(round(clamped / 10.0))
+    hours, rem = divmod(total_cs, 360_000)
+    minutes, rem = divmod(rem, 6_000)
+    seconds, centis = divmod(rem, 100)
+    return f"{hours}:{minutes:02d}:{seconds:02d}.{centis:02d}"
+
+
+def transform_srt_timestamps(
+    content: str,
+    *,
+    scale: float = 1.0,
+    offset_seconds: float = 0.0,
+) -> str:
+    """Apply affine transform (t_new = t * scale + offset_seconds) to all SRT timestamp ranges."""
+    sc = float(scale if scale is not None else 1.0)
+    if sc <= 0.0:
+        raise ValueError(f"Subtitle time scale must be > 0, got {sc}")
+    offset_ms = float(offset_seconds or 0.0) * 1000.0
+    if abs(sc - 1.0) <= 1e-7 and abs(offset_ms) <= 1e-3:
+        return str(content or "")
 
     def _replace(match: re.Match[str]) -> str:
         s_ms = timestamp_to_ms(match.group("start"))
         e_ms = timestamp_to_ms(match.group("end"))
-        dur_ms = max(100, e_ms - s_ms)
-        new_s = max(0, s_ms + offset_ms)
-        new_e = max(new_s + min(dur_ms, 100), e_ms + offset_ms)
+        dur_ms = max(100, int(round((e_ms - s_ms) * sc)))
+        new_s = max(0, int(round(s_ms * sc + offset_ms)))
+        new_e = max(new_s + min(dur_ms, 100), int(round(e_ms * sc + offset_ms)))
         if new_e <= new_s:
             new_e = new_s + 100
         return f"{ms_to_timestamp(new_s)} --> {ms_to_timestamp(new_e)}"
 
     return SRT_RANGE_RE.sub(_replace, str(content or ""))
+
+
+def transform_ass_timestamps(
+    content: str,
+    *,
+    scale: float = 1.0,
+    offset_seconds: float = 0.0,
+) -> Tuple[str, int]:
+    """Apply affine transform (t_new = t * scale + offset_seconds) to ASS/SSA Dialogue/Comment cues while preserving styles/tags."""
+    sc = float(scale if scale is not None else 1.0)
+    if sc <= 0.0:
+        raise ValueError(f"Subtitle time scale must be > 0, got {sc}")
+    offset_ms = float(offset_seconds or 0.0) * 1000.0
+
+    in_events = False
+    start_idx = 1
+    end_idx = 2
+    field_count = 10
+    changed = 0
+    out_lines: List[str] = []
+
+    for raw_line in str(content or "").splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_events = stripped.lower() == "[events]"
+            out_lines.append(raw_line)
+            continue
+        if in_events and stripped.lower().startswith("format:"):
+            cols = [c.strip().lower() for c in stripped.split(":", 1)[1].split(",") if c.strip()]
+            if "start" in cols and "end" in cols:
+                start_idx = cols.index("start")
+                end_idx = cols.index("end")
+                field_count = len(cols)
+            out_lines.append(raw_line)
+            continue
+
+        low = stripped.lower()
+        if low.startswith("dialogue:") or low.startswith("comment:"):
+            prefix, rest = raw_line.split(":", 1)
+            leading_ws = " " if rest.startswith(" ") else ""
+            body = rest.lstrip()
+            parts = body.split(",", max(1, field_count - 1))
+            if len(parts) > max(start_idx, end_idx):
+                s_ms = _ass_timestamp_to_ms(parts[start_idx])
+                e_ms = _ass_timestamp_to_ms(parts[end_idx])
+                if s_ms is not None and e_ms is not None:
+                    if abs(sc - 1.0) > 1e-7 or abs(offset_ms) > 1e-3:
+                        dur_ms = max(100, int(round(max(0, e_ms - s_ms) * sc)))
+                        new_s = max(0, int(round(s_ms * sc + offset_ms)))
+                        new_e = max(new_s + min(dur_ms, 100), int(round(e_ms * sc + offset_ms)))
+                        if new_e <= new_s and e_ms > s_ms:
+                            new_e = new_s + 100
+                        parts[start_idx] = _ms_to_ass_timestamp(new_s)
+                        parts[end_idx] = _ms_to_ass_timestamp(new_e)
+                    changed += 1
+                    raw_line = f"{prefix}:{leading_ws}{','.join(parts)}"
+        out_lines.append(raw_line)
+
+    return "\n".join(out_lines) + ("\n" if out_lines else ""), changed
+
+
+def calibrate_subtitle_file(
+    subtitle_path: str | Path,
+    *,
+    scale: float = 1.0,
+    offset_seconds: float = 0.0,
+    output_path: Optional[str | Path] = None,
+    backup_dir: Optional[str | Path] = None,
+    from_backup: bool = False,
+) -> Dict[str, Any]:
+    """Calibrate an .srt/.ass/.ssa file in-place (with non-destructive backup) or to output_path, normalizing to UTF-8."""
+    import shutil
+
+    src = Path(subtitle_path).expanduser().resolve()
+    if not src.exists():
+        raise FileNotFoundError(f"Subtitle file not found: {subtitle_path}")
+    dst = Path(output_path).expanduser().resolve() if output_path else src
+    dst.parent.mkdir(parents=True, exist_ok=True)
+
+    backup_path = ""
+    read_src = src
+    if backup_dir is not None:
+        bdir = Path(backup_dir).expanduser().resolve()
+        bdir.mkdir(parents=True, exist_ok=True)
+        bak = bdir / src.name
+        if not bak.exists():
+            shutil.copy2(src, bak)
+        backup_path = str(bak)
+        if from_backup and bak.exists():
+            read_src = bak
+
+    enc_before = detect_subtitle_encoding(read_src)
+    raw_text = read_subtitle_text(read_src)
+    is_ass = _looks_like_ass(raw_text, str(read_src))
+
+    if is_ass:
+        transformed, cue_count = transform_ass_timestamps(
+            raw_text,
+            scale=scale,
+            offset_seconds=offset_seconds,
+        )
+        fmt = "ass"
+    else:
+        transformed = transform_srt_timestamps(
+            raw_text,
+            scale=scale,
+            offset_seconds=offset_seconds,
+        )
+        cue_count = len(SRT_RANGE_RE.findall(transformed))
+        fmt = "srt"
+
+    dst.write_text(transformed, encoding="utf-8", newline="\n")
+    return {
+        "status": "ok",
+        "path": str(dst),
+        "source": str(read_src),
+        "backup_path": backup_path,
+        "format": fmt,
+        "encoding_before": enc_before,
+        "encoding_after": "utf-8",
+        "cues_transformed": cue_count,
+        "scale": round(float(scale), 6),
+        "offset_seconds": round(float(offset_seconds), 3),
+    }
+
+
+def shift_srt_timestamps(content: str, offset_seconds: float) -> str:
+    """Shift all SRT timestamp ranges in text by offset_seconds (clamped to >= 00:00:00,000)."""
+    return transform_srt_timestamps(content, scale=1.0, offset_seconds=offset_seconds)
 
 
 def combine_subtitles(
@@ -268,10 +443,13 @@ def combine_subtitles(
     *,
     strip_tags: bool = True,
     offset_seconds: float = 0.0,
+    time_scale: float = 1.0,
 ) -> str:
     """Combine one or more SRT/ASS/SSA files into multi-video '# 视频 N: filename' sections."""
     vpaths = [str(p).strip() for p in (video_paths or []) if str(p).strip()]
     sections: List[str] = []
+    sc = float(time_scale if time_scale is not None else 1.0)
+    off = float(offset_seconds or 0.0)
     for index, sub_path in enumerate(subtitle_paths, start=1):
         if not os.path.exists(sub_path):
             raise FileNotFoundError(f"Subtitle file not found: {sub_path}")
@@ -280,8 +458,8 @@ def combine_subtitles(
             content = ass_to_srt_text(raw_content, strip_tags=strip_tags).strip()
         else:
             content = strip_subtitle_markup(raw_content).strip() if strip_tags else raw_content
-        if abs(float(offset_seconds or 0.0)) > 1e-6:
-            content = shift_srt_timestamps(content, float(offset_seconds))
+        if abs(sc - 1.0) > 1e-7 or abs(off) > 1e-6:
+            content = transform_srt_timestamps(content, scale=sc, offset_seconds=off)
         video_path = vpaths[index - 1] if index <= len(vpaths) else ""
         if video_path:
             header = f"# 视频 {index}: {os.path.basename(video_path)}\n字幕文件: {os.path.basename(sub_path)}"
