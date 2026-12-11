@@ -3,19 +3,23 @@
 
 """Zero-dependency workspace-local helper emitted into <work_dir>/_worker_tools.py.
 
-Allows sandboxed swarm workers (copywriter, sm-part-*, vf-fix-*) and Coordinator to run
-deterministic copy audits, shard self-checks, scene-cut queries, and clip ID slicing
-directly inside the workspace with Python stdlib only (zero BypassSandbox approval waits).
+Allows sandboxed swarm workers (packager, copywriter, sm-part-*, vf-fix-*) and Coordinator to run
+deterministic pure-stdlib workflows (audit-copy, lint-packaging, check-shard, query-cuts, slice-ids,
+run-state, series-profile, split-episode, slice-verify, assemble-vf-report, validate-script --no-probe,
+merge-scripts --json-only) directly inside the workspace with Python stdlib only (zero BypassSandbox waits).
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+WORKER_TOOLS_VERSION = "2.2.0"
 
 _PLATFORM_RULES: Dict[str, Dict[str, int]] = {
     "bilibili": {"max_chars": 40, "ideal_min": 20, "ideal_max": 35, "front_window": 15, "mobile_cutoff": 30, "thumb_ideal_min": 4, "thumb_ideal_max": 10, "thumb_hard_max": 14},
@@ -30,35 +34,51 @@ _TENSION_KW = ("死", "杀", "疯", "崩", "失忆", "反转", "黑化", "真相
 _CONTRAST_KW = ("却", "竟", "竟然", "偏偏", "可", "然而", "没想到", "结果", "居然", "反而", "根本不是", "而是", "谁料", "不料")
 _QUESTION_KW = ("？", "?", "究竟", "到底", "怎么", "为何", "为什么", "谁")
 _STOPGRAMS: Set[str] = {"这个", "那个", "我们", "他们", "她们", "你们", "一个", "已经", "没有", "因为", "所以", "但是", "如果", "就是", "不是", "还是", "可以", "自己", "什么", "怎么", "时候", "第一", "第1", "神剧", "解说", "剧情", "视频", "电影", "韩剧", "美剧", "国产", "高分", "一口", "看完", "深度", "解析", "系列", "回归", "开局", "竟然", "居然", "变成", "成了", "结果"}
-
-_OST_META_CLICHES = (
-    "直接听",
-    "听听这段",
-    "这段原声",
-    "完整听",
-    "安静地听完",
-    "听一下原声",
-    "原声张力很足",
-)
-_FOURTH_WALL_WORDS = (
-    "镜头正对着",
-    "镜头给到",
-    "镜头一转",
-    "特写给到",
-    "画面切到",
-    "摄像机拍到",
-)
+_ANCHOR_STOPWORDS = frozenset({
+    "这个", "那个", "我们", "他们", "她们", "你们", "一个", "已经", "没有", "因为", "所以", "但是",
+    "如果", "就是", "不是", "还是", "可以", "自己", "什么", "怎么", "时候", "突然", "立刻", "直接",
+    "随后", "然后", "此时", "原来", "其实", "竟然", "居然", "开始", "终于", "继续", "发现", "知道",
+    "看到", "听到", "告诉", "这里", "那里", "现在", "以前", "之后", "之前", "一直", "一样", "这样",
+})
+_OST_META_CLICHES = ("直接听", "听听这段", "这段原声", "完整听", "安静地听完", "听一下原声", "原声张力很足")
+_FOURTH_WALL_WORDS = ("镜头正对着", "镜头给到", "镜头一转", "特写给到", "画面切到", "摄像机拍到")
 _TS_RANGE_RE = re.compile(
     r"^(?P<sh>\d{2}):(?P<sm>\d{2}):(?P<ss>\d{2})[,.](?P<sms>\d{3})-"
     r"(?P<eh>\d{2}):(?P<em>\d{2}):(?P<es>\d{2})[,.](?P<ems>\d{3})$"
 )
 _SCENE_CUT_RE = re.compile(r"\((?P<sec>[0-9]+(?:\.[0-9]+)?)s\)")
+_PLOT_TS_RANGE_RE = re.compile(
+    r"(\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)\s*[-–—~至到]\s*(\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)"
+)
+CAMEO_CREDIT_RE = re.compile(r"(感谢.{0,12}客串|特别出演|友情出演|友情客串|下集预告|本剧纯属虚构)")
 
 
 def _emit(payload: Dict[str, Any], exit_code: int = 0) -> None:
     print(json.dumps(payload, ensure_ascii=False, indent=2))
     if exit_code != 0:
         sys.exit(exit_code)
+
+
+def _flatten_term_args(raw: Any) -> List[str]:
+    """Flatten nargs='+' or comma/Chinese-comma/whitespace-delimited term arguments."""
+    if not raw:
+        return []
+    items = [raw] if isinstance(raw, str) else list(raw)
+    out: List[str] = []
+    for entry in items:
+        for tok in re.split(r"[,，\s]+", str(entry or "").strip()):
+            tok = tok.strip()
+            if tok and tok not in out:
+                out.append(tok)
+    return out
+
+
+def _ms_to_timestamp(ms: int) -> str:
+    ms = max(0, int(ms))
+    h, rem = divmod(ms, 3_600_000)
+    m, rem = divmod(rem, 60_000)
+    s, milli = divmod(rem, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{milli:03d}"
 
 
 def _parse_time_to_sec(raw: str) -> float:
@@ -84,6 +104,47 @@ def _parse_script_range_ms(raw: str) -> Tuple[int, int]:
     return s_ms, e_ms
 
 
+def _parse_exclude_ranges(raw: str) -> List[Tuple[Optional[int], int, int]]:
+    out: List[Tuple[Optional[int], int, int]] = []
+    for tok in re.split(r"[,;]+", str(raw or "").strip()):
+        tok = tok.strip()
+        if not tok or "-" not in tok:
+            continue
+        vid: Optional[int] = None
+        if "@" in tok:
+            v_part, tok = tok.split("@", 1)
+            if v_part.strip().isdigit():
+                vid = int(v_part.strip())
+        a, b = tok.split("-", 1)
+        s_ms = int(round(_parse_time_to_sec(a) * 1000))
+        e_ms = int(round(_parse_time_to_sec(b) * 1000))
+        if e_ms > s_ms:
+            out.append((vid, s_ms, e_ms))
+    return out
+
+
+def _parse_kv_options(pairs: Sequence[str]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for raw in pairs or []:
+        if "=" not in str(raw):
+            continue
+        k, v = str(raw).split("=", 1)
+        k, v = k.strip(), v.strip()
+        if not k:
+            continue
+        lv = v.lower()
+        if lv == "true":
+            out[k] = True
+        elif lv == "false":
+            out[k] = False
+        else:
+            try:
+                out[k] = int(v) if re.fullmatch(r"-?\d+", v) else float(v) if re.fullmatch(r"-?\d+\.\d+", v) else v
+            except Exception:
+                out[k] = v
+    return out
+
+
 def _extract_items(raw_data: Any) -> List[Dict[str, Any]]:
     if isinstance(raw_data, list):
         return raw_data
@@ -93,6 +154,92 @@ def _extract_items(raw_data: Any) -> List[Dict[str, Any]]:
         if isinstance(raw_data.get("clips"), list):
             return raw_data["clips"]
     raise ValueError("Script JSON must be a list or an object with 'items'/'clips'")
+
+
+def _renumber_items(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for new_id, raw_it in enumerate(items, start=1):
+        it = dict(raw_it)
+        it["_id"] = new_id
+        if int(it.get("OST", 0)) == 1:
+            it["narration"] = f"播放原片+{new_id}"
+        out.append(it)
+    return out
+
+
+def normalize_core_drama_name(drama_name: str) -> str:
+    raw = str(drama_name or "").strip().strip("《》")
+    if not raw:
+        return ""
+    cleaned = re.sub(r"[（(][^）)]*[）)]", " ", raw)
+    cleaned = re.sub(
+        r"(?:第\s*\d+\s*[季集部期话回]|S\d+E\d+|EP?\s*\d+|Season\s*\d+)",
+        " ",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"[\s\-—–:：/|]+$", "", cleaned)
+    cleaned = re.sub(r"^[\s\-—–:：/|]+", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned or raw
+
+
+def _detect_cameo_soft_exclude_ranges(subtitle_text: str, pad_ms: int = 2000) -> List[Dict[str, Any]]:
+    """Scan subtitles for cameo/credit/preview lines and return buffered soft-exclude intervals."""
+    ts_re = re.compile(r"(\d{2}:\d{2}:\d{2}[,.]\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}[,.]\d{3})")
+    vid_re = re.compile(r"^#\s*视频\s*(\d+)\s*:")
+    cur_vid = 1
+    raw_hits: List[Tuple[int, int, int, str]] = []
+    lines = str(subtitle_text or "").splitlines()
+    i = 0
+    while i < len(lines):
+        s = lines[i].strip()
+        mv = vid_re.match(s)
+        if mv:
+            cur_vid = int(mv.group(1))
+            i += 1
+            continue
+        mt = ts_re.search(s)
+        if mt:
+            s_ms = int(round(_parse_time_to_sec(mt.group(1)) * 1000))
+            e_ms = int(round(_parse_time_to_sec(mt.group(2)) * 1000))
+            text_lines: List[str] = []
+            i += 1
+            while i < len(lines):
+                nxt = lines[i].strip()
+                if not nxt or vid_re.match(nxt) or ts_re.search(nxt):
+                    break
+                if nxt.isdigit() and i + 1 < len(lines) and ts_re.search(lines[i + 1]):
+                    break
+                text_lines.append(nxt)
+                i += 1
+            cue_text = " ".join(text_lines).strip()
+            if cue_text and CAMEO_CREDIT_RE.search(cue_text):
+                raw_hits.append((cur_vid, max(0, s_ms - pad_ms), e_ms + pad_ms, cue_text))
+            continue
+        i += 1
+
+    if not raw_hits:
+        return []
+    raw_hits.sort(key=lambda x: (x[0], x[1], x[2]))
+    merged: List[Dict[str, Any]] = []
+    for vid, s_ms, e_ms, txt in raw_hits:
+        if merged and merged[-1]["video_id"] == vid and s_ms <= merged[-1]["end_ms"]:
+            merged[-1]["end_ms"] = max(merged[-1]["end_ms"], e_ms)
+            merged[-1]["range"] = f"{_ms_to_timestamp(merged[-1]['start_ms'])}-{_ms_to_timestamp(merged[-1]['end_ms'])}"
+            if txt not in merged[-1]["matched_text"]:
+                merged[-1]["matched_text"] += f" / {txt}"
+        else:
+            merged.append({
+                "video_id": vid,
+                "start_ms": s_ms,
+                "end_ms": e_ms,
+                "start_sec": round(s_ms / 1000.0, 2),
+                "end_sec": round(e_ms / 1000.0, 2),
+                "range": f"{_ms_to_timestamp(s_ms)}-{_ms_to_timestamp(e_ms)}",
+                "matched_text": txt[:80],
+            })
+    return merged
 
 
 def _extract_pkg_tokens(text: str, exclude_text: str = "") -> Set[str]:
@@ -125,9 +272,11 @@ def _score_hook_light(text: str, title: str = "", thumb: str = "", drama_name: s
     cur = min(15, len({w for w in _CONTRAST_KW if w in ex}) * 5) + min(10, len({w for w in _QUESTION_KW if w in ex}) * 5)
     align = 20
     psrc = f"{title} {thumb}".strip()
+    core_dn = normalize_core_drama_name(drama_name) if drama_name else ""
+    excl_dn = f"{drama_name} {core_dn}".strip()
     if psrc:
-        pt = _extract_pkg_tokens(psrc, drama_name)
-        et = _extract_pkg_tokens(ex, drama_name)
+        pt = _extract_pkg_tokens(psrc, excl_dn)
+        et = _extract_pkg_tokens(ex, excl_dn)
         if pt:
             m = sorted(pt & et)
             r = len(m) / len(pt)
@@ -186,19 +335,25 @@ def _lint_one_pkg(title: str, thumb: str = "", platform: str = "bilibili", drama
     sp = [w.strip() for w in forbid if w.strip() and (w.strip() in ct or w.strip() in cth)]
     if sp:
         errs.append(f"命中剧透红线词: {sp}")
-    if drama_name and drama_name.strip() and drama_name.strip() not in ct:
-        warns.append(f"标题未含精确剧名「{drama_name.strip()}」")
+    core_dn = normalize_core_drama_name(drama_name) if drama_name else ""
+    seo_drama_present: Optional[bool] = None
+    if drama_name and drama_name.strip():
+        dn = drama_name.strip()
+        seo_drama_present = (dn in ct) or (bool(core_dn) and core_dn in ct)
+        if not seo_drama_present:
+            warns.append(f"标题未含精确剧名「{core_dn or dn}」")
     th_len = len(re.sub(r"\s+", "", cth))
     th_cjk = len(re.findall(r"[\u4e00-\u9fff]", cth)) >= max(3, int(len(cth) * 0.25)) if cth else True
     th_hard = r["thumb_hard_max"] if th_cjk else r.get("thumb_ascii_hard_max", 28)
     th_ideal = r["thumb_ideal_max"] if th_cjk else r.get("thumb_ascii_ideal_max", 20)
     ov = 0.0
+    excl_dn = f"{drama_name} {core_dn}".strip()
     if cth:
         if th_len > th_hard:
             errs.append(f"封面文案 {th_len} 字过长（上限 ≤{th_hard}）")
         elif th_len > th_ideal or th_len < r["thumb_ideal_min"]:
             warns.append(f"封面文案 {th_len} 字不在黄金区间 {r['thumb_ideal_min']}–{th_ideal}")
-        tt, tht = _extract_pkg_tokens(ct, drama_name), _extract_pkg_tokens(cth, drama_name)
+        tt, tht = _extract_pkg_tokens(ct, excl_dn), _extract_pkg_tokens(cth, excl_dn)
         if tht:
             ov = round(len(tt & tht) / len(tht), 3)
             if ov > 0.65:
@@ -206,7 +361,22 @@ def _lint_one_pkg(title: str, thumb: str = "", platform: str = "bilibili", drama
             elif ov > 0.45:
                 warns.append(f"封面与标题重复度偏高（重合率 {ov:.0%}）")
     score = max(0, min(100, 100 - len(errs) * 22 - len(warns) * 8))
-    out: Dict[str, Any] = {"passed": len(errs) == 0, "packaging_score": score, "platform": plat, "title": ct, "title_chars": len(ct), "mobile_line1": line1, "mobile_preview": prev, "thumb_text": cth, "thumb_chars": th_len, "title_thumb_overlap_ratio": ov, "errors": errs, "warnings": warns}
+    out: Dict[str, Any] = {
+        "passed": len(errs) == 0,
+        "packaging_score": score,
+        "platform": plat,
+        "title": ct,
+        "title_chars": len(ct),
+        "mobile_line1": line1,
+        "mobile_preview": prev,
+        "thumb_text": cth,
+        "thumb_chars": th_len,
+        "title_thumb_overlap_ratio": ov,
+        "seo_drama_present": seo_drama_present,
+        "core_drama_name": core_dn,
+        "errors": errs,
+        "warnings": warns,
+    }
     if hook_text:
         out["hook_audit"] = _score_hook_light(hook_text, ct, cth, drama_name)
     return out
@@ -251,7 +421,7 @@ def _parse_pkg_md(md_text: str) -> Dict[str, Any]:
 
 
 def cmd_lint_packaging(args: argparse.Namespace) -> None:
-    forbid = [w.strip() for w in (args.spoiler_forbid or "").split(",") if w.strip()]
+    forbid = _flatten_term_args(args.spoiler_forbid)
     hook = args.hook or ""
     if args.copy and Path(args.copy).expanduser().exists():
         hook = Path(args.copy).expanduser().read_text(encoding="utf-8")
@@ -299,14 +469,14 @@ def cmd_audit_copy(args: argparse.Namespace) -> None:
 
     ost_hits = [w for w in _OST_META_CLICHES if w in text]
     fw_hits = [w for w in _FOURTH_WALL_WORDS if w in text]
-    forbid_hits = [w.strip() for w in (args.forbid or "").split(",") if w.strip() and w.strip() in text]
-    missing_required = [w.strip() for w in (args.require or "").split(",") if w.strip() and w.strip() not in text]
+    forbid_hits = [w for w in _flatten_term_args(args.forbid) if w in text]
+    missing_required = [w for w in _flatten_term_args(args.require) if w not in text]
 
     term_counts: Dict[str, Dict[str, int]] = {}
     sub_text = ""
     if args.subtitles and Path(args.subtitles).expanduser().exists():
         sub_text = Path(args.subtitles).expanduser().read_text(encoding="utf-8")
-    for term in [t.strip() for t in (args.terms or "").split(",") if t.strip()]:
+    for term in _flatten_term_args(args.terms):
         term_counts[term] = {"in_copy": text.count(term), "in_subtitles": sub_text.count(term) if sub_text else -1}
 
     issues: List[str] = []
@@ -365,28 +535,41 @@ def cmd_audit_copy(args: argparse.Namespace) -> None:
     _emit(payload)
 
 
-def cmd_check_shard(args: argparse.Namespace) -> None:
-    items = _extract_items(json.loads(Path(args.script).expanduser().read_text(encoding="utf-8")))
-    cps = 4.6 * max(0.5, min(2.5, float(args.voice_rate)))
+def _validate_script_stdlib(
+    items: List[Dict[str, Any]],
+    *,
+    subtitles_path: str = "",
+    copy_path: str = "",
+    strict_copy: bool = False,
+    exclude_ranges_raw: str = "",
+    voice_rate: float = 1.2,
+    output_path: str = "",
+) -> Dict[str, Any]:
+    cps = 4.6 * max(0.5, min(2.5, float(voice_rate or 1.2)))
     errors: List[str] = []
     warnings: List[str] = []
+    ex_ranges = _parse_exclude_ranges(exclude_ranges_raw)
 
-    ex_ranges: List[Tuple[int, int]] = []
-    for tok in (args.exclude_ranges or "").split(","):
-        tok = tok.strip()
-        if "-" in tok:
-            a, b = tok.split("-", 1)
-            ex_ranges.append((int(round(_parse_time_to_sec(a) * 1000)), int(round(_parse_time_to_sec(b) * 1000))))
+    cameo_ranges: List[Dict[str, Any]] = []
+    if subtitles_path and Path(subtitles_path).expanduser().exists():
+        sub_txt = Path(subtitles_path).expanduser().read_text(encoding="utf-8")
+        cameo_ranges = _detect_cameo_soft_exclude_ranges(sub_txt)
 
     ranges_by_vid: Dict[int, List[Tuple[int, int, int]]] = {}
     ost0_ms = 0
     ost1_ms = 0
     consec_ost1 = 0
+    seen_ids: Set[int] = set()
 
     for idx, it in enumerate(items, start=1):
         cid = int(it.get("_id", idx))
+        if cid in seen_ids:
+            errors.append(f"_id={cid}: duplicate _id")
+        seen_ids.add(cid)
         vid = int(it.get("video_id", 1) or 1)
         ost = int(it.get("OST", 0))
+        if idx == 1 and ost == 1:
+            errors.append("_id=1: first clip must be OST=0 opening hook")
         nar = str(it.get("narration") or "").strip()
         try:
             s_ms, e_ms = _parse_script_range_ms(it.get("timestamp", ""))
@@ -400,9 +583,12 @@ def cmd_check_shard(args: argparse.Namespace) -> None:
             if s_ms < pe and e_ms > ps:
                 errors.append(f"_id={cid} overlaps _id={pid}")
         ranges_by_vid.setdefault(vid, []).append((s_ms, e_ms, cid))
-        for es, ee in ex_ranges:
-            if s_ms < ee and e_ms > es:
+        for ex_vid, es, ee in ex_ranges:
+            if (ex_vid is None or ex_vid == vid) and s_ms < ee and e_ms > es:
                 errors.append(f"_id={cid} hits exclude range")
+        for cr in cameo_ranges:
+            if cr["video_id"] == vid and s_ms < cr["end_ms"] and e_ms > cr["start_ms"]:
+                warnings.append(f"CAMEO_CREDIT_OVERLAP: _id={cid} ({it.get('timestamp', '')}) overlaps {cr['range']} ({cr['matched_text']})")
         dur_ms = e_ms - s_ms
         if ost == 1:
             ost1_ms += dur_ms
@@ -419,33 +605,120 @@ def cmd_check_shard(args: argparse.Namespace) -> None:
             max_chars = max(6, int(dur_s * cps * 1.55))
             warn_chars = max(5, int(dur_s * cps * 1.30))
             if chars > max_chars:
-                errors.append(f"_id={cid}: pacing freeze risk ({chars} chars > {max_chars} for {dur_s:.2f}s @ {args.voice_rate}x)")
+                errors.append(f"_id={cid}: pacing freeze risk ({chars} chars > {max_chars} for {dur_s:.2f}s @ {voice_rate}x)")
             elif chars > warn_chars:
                 warnings.append(f"_id={cid}: tight pacing ({chars} chars / {dur_s:.2f}s)")
 
     copy_audit: Optional[Dict[str, Any]] = None
-    if args.copy and Path(args.copy).expanduser().exists():
-        copy_text = Path(args.copy).expanduser().read_text(encoding="utf-8")
+    if copy_path and Path(copy_path).expanduser().exists():
+        cp = Path(copy_path).expanduser().resolve()
+        copy_text = cp.read_text(encoding="utf-8")
         script_text = "".join(str(it.get("narration") or "") for it in items if int(it.get("OST", 0)) == 0)
         c_norm = re.sub(r"[^\w\u4e00-\u9fff]", "", copy_text)
         s_norm = re.sub(r"[^\w\u4e00-\u9fff]", "", script_text)
+        cov = round(len(s_norm) / max(1, len(c_norm)), 4)
         exact = c_norm == s_norm
-        copy_audit = {"copy_norm_chars": len(c_norm), "script_norm_chars": len(s_norm), "exact_match": exact}
-        if not exact:
-            errors.append(f"Copy mismatch: script={len(s_norm)} vs copy={len(c_norm)} normalized chars")
+        copy_audit = {"copy_path": str(cp), "copy_norm_chars": len(c_norm), "script_norm_chars": len(s_norm), "exact_match": exact, "coverage_ratio": cov}
+        if strict_copy and not (0.98 <= cov <= 1.02):
+            errors.append(f"Copy coverage out of 98%-102%: {cov:.2%} ({len(s_norm)}/{len(c_norm)})")
+        elif not strict_copy and not exact:
+            warnings.append(f"Copy mismatch: script={len(s_norm)} vs copy={len(c_norm)} normalized chars")
+
+    is_valid = len(errors) == 0
+    saved_output: Optional[str] = None
+    if is_valid and output_path:
+        out_p = Path(output_path).expanduser().resolve()
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+        saved_output = str(out_p)
 
     total_ms = max(1, ost0_ms + ost1_ms)
-    _emit({
-        "status": "ok",
-        "valid": len(errors) == 0,
+    return {
+        "valid": is_valid,
         "item_count": len(items),
+        "estimated_total_seconds": round((ost0_ms + ost1_ms) / 1000.0, 2),
         "ost0_seconds": round(ost0_ms / 1000.0, 2),
         "ost1_seconds": round(ost1_ms / 1000.0, 2),
+        "estimated_ost_ratio_percent": round(ost1_ms * 100.0 / total_ms, 1),
         "ost1_ratio_percent": round(ost1_ms * 100.0 / total_ms, 1),
+        "narration_copy_audit": copy_audit,
         "copy_audit": copy_audit,
+        "soft_exclude_ranges": cameo_ranges,
+        "output": saved_output,
         "errors": errors,
         "warnings": warnings,
-    })
+    }
+
+
+def cmd_check_shard(args: argparse.Namespace) -> None:
+    items = _extract_items(json.loads(Path(args.script).expanduser().read_text(encoding="utf-8")))
+    res = _validate_script_stdlib(
+        items,
+        copy_path=args.copy or "",
+        strict_copy=False,
+        exclude_ranges_raw=args.exclude_ranges or "",
+        voice_rate=float(args.voice_rate),
+    )
+    # Preserve check-shard strict copy error behavior when --copy is passed
+    if args.copy and res.get("copy_audit") and not res["copy_audit"]["exact_match"]:
+        res["valid"] = False
+        res["errors"].append(
+            f"Copy mismatch: script={res['copy_audit']['script_norm_chars']} vs copy={res['copy_audit']['copy_norm_chars']} normalized chars"
+        )
+    _emit({"status": "ok", **res})
+
+
+def cmd_validate_script(args: argparse.Namespace) -> None:
+    script_path = Path(args.script).expanduser().resolve()
+    if not script_path.exists():
+        _emit({"status": "error", "message": f"Script file not found: {args.script}"}, exit_code=1)
+    items = _extract_items(json.loads(script_path.read_text(encoding="utf-8")))
+    res = _validate_script_stdlib(
+        items,
+        subtitles_path=args.subtitles or "",
+        copy_path=args.narration_copy or "",
+        strict_copy=bool(args.strict_copy),
+        exclude_ranges_raw=args.exclude_ranges or "",
+        voice_rate=float(args.voice_rate or 1.2),
+        output_path=args.output or "",
+    )
+    _emit({"status": "ok", "no_probe": True, **res})
+
+
+def cmd_merge_scripts(args: argparse.Namespace) -> None:
+    merged: List[Dict[str, Any]] = []
+    input_counts: List[Dict[str, Any]] = []
+    for inp in args.inputs:
+        p = Path(inp).expanduser().resolve()
+        if not p.exists():
+            _emit({"status": "error", "message": f"Input script not found: {inp}"}, exit_code=1)
+        part_items = _extract_items(json.loads(p.read_text(encoding="utf-8")))
+        merged.extend(part_items)
+        input_counts.append({"path": str(p), "count": len(part_items)})
+
+    renumbered = _renumber_items(merged)
+    out_path = Path(args.output).expanduser().resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(renumbered, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    payload: Dict[str, Any] = {
+        "status": "ok",
+        "json_only": True,
+        "output": str(out_path),
+        "item_count": len(renumbered),
+        "inputs": input_counts,
+    }
+    if args.subtitles or args.narration_copy or args.validated_output:
+        payload["validation"] = _validate_script_stdlib(
+            renumbered,
+            subtitles_path=args.subtitles or "",
+            copy_path=args.narration_copy or "",
+            strict_copy=bool(args.strict_copy),
+            exclude_ranges_raw=args.exclude_ranges or "",
+            voice_rate=float(args.voice_rate or 1.2),
+            output_path=args.validated_output or "",
+        )
+    _emit(payload)
 
 
 def cmd_query_cuts(args: argparse.Namespace) -> None:
@@ -484,8 +757,762 @@ def cmd_slice_ids(args: argparse.Namespace) -> None:
     _emit({"status": "ok", "count": len(subset), "clip_ids": payload["clip_ids"], "output": args.output or ""})
 
 
+def _render_phase_b_handoff_md(state: Dict[str, Any], state_path: Path) -> str:
+    work_dir = state.get("work_dir") or str(state_path.parent)
+    videos = state.get("videos") or []
+    videos_str = ", ".join(str(v) for v in videos) if videos else "<video_path>"
+    profile_info = ""
+    sp_path = state.get("series_profile") or ""
+    if sp_path and Path(sp_path).exists():
+        try:
+            pdata = json.loads(Path(sp_path).read_text(encoding="utf-8"))
+            ropts = pdata.get("render_options") or {}
+            if ropts:
+                profile_info = (
+                    f"- **Series Profile Defaults**: engine=`{ropts.get('tts_engine', 'auto')}`, "
+                    f"voice=`{ropts.get('voice_name', 'auto')}`, rate=`{ropts.get('voice_rate', 'auto')}`, "
+                    f"subtitle_mask=`{ropts.get('subtitle_mask_enabled', 'unset')}`, "
+                    f"quality=`{ropts.get('quality', '1080p')}`\n"
+                )
+        except Exception:
+            pass
+
+    lines = [
+        "# Phase B (Stage 4–5) Fresh-Session Handoff",
+        "",
+        "## Copy-Ready Startup Prompt",
+        "```text",
+        f"请继续执行影视解说工作流 Phase B（Stage 4 剪辑匹配/视觉核验 + Stage 5 渲染与 QA）。",
+        f"请直接读取状态文件：{state_path}",
+        f"工作目录：{work_dir}",
+        f"原片视频：{videos_str}",
+        f"已确认文案：{state.get('narration_copy', '<narration_copy.txt>')}",
+        f"合并字幕：{state.get('combined_subtitles', '<combined_subtitles.txt>')}",
+        f"硬排除区间：{state.get('exclude_ranges', '无')}",
+        f"优先使用沙箱内零审批工具 python3 {work_dir}/_worker_tools.py 执行纯文本/JSON 子命令，重型媒体命令统一使用裸前缀 film-narration <subcmd>。",
+        "```",
+        "",
+        "## Key Artifacts",
+        f"- **Phase**: `{state.get('phase', 'phase_a_complete')}`",
+        f"- **Run State**: `{state_path}`",
+        f"- **Work Dir**: `{work_dir}`",
+        f"- **Videos**: `{videos_str}`",
+        f"- **Combined Subtitles**: `{state.get('combined_subtitles', '')}`",
+        f"- **Plot Analysis**: `{state.get('plot_analysis', '')}`",
+        f"- **Packaging**: `{state.get('packaging', '')}`",
+        f"- **Narration Copy**: `{state.get('narration_copy', '')}`",
+        f"- **Visual Notes**: `{state.get('visual_notes', '')}`",
+        f"- **Scene Cuts**: `{state.get('scene_cuts', '')}`",
+        f"- **Exclude Ranges**: `{state.get('exclude_ranges', '')}`",
+        f"- **Series Profile**: `{sp_path}`",
+    ]
+    if profile_info:
+        lines.append(profile_info.rstrip("\n"))
+    return "\n".join(lines) + "\n"
+
+
+def cmd_run_state(args: argparse.Namespace) -> None:
+    state_path = Path(args.path).expanduser().resolve()
+    if args.action == "show":
+        if not state_path.exists():
+            _emit({"status": "ok", "path": str(state_path), "exists": False, "state": {}})
+            return
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        handoff_p = Path(data.get("work_dir") or state_path.parent) / "phase_b_handoff.md"
+        out: Dict[str, Any] = {"status": "ok", "path": str(state_path), "exists": True, "state": data}
+        if handoff_p.exists():
+            out["handoff_path"] = str(handoff_p)
+        _emit(out)
+        return
+
+    state: Dict[str, Any] = {}
+    if state_path.exists():
+        try:
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+        except Exception:
+            state = {}
+    if args.phase:
+        state["phase"] = args.phase
+    if args.work_dir:
+        state["work_dir"] = str(Path(args.work_dir).expanduser().resolve())
+    if args.video:
+        state["videos"] = [str(Path(v).expanduser().resolve()) for v in args.video]
+    if args.subtitles:
+        state["combined_subtitles"] = str(Path(args.subtitles).expanduser().resolve())
+    if args.plot_analysis:
+        state["plot_analysis"] = str(Path(args.plot_analysis).expanduser().resolve())
+    if args.packaging:
+        state["packaging"] = str(Path(args.packaging).expanduser().resolve())
+    if args.narration_copy:
+        state["narration_copy"] = str(Path(args.narration_copy).expanduser().resolve())
+    if args.visual_notes:
+        state["visual_notes"] = str(Path(args.visual_notes).expanduser().resolve())
+    if args.scene_cuts:
+        state["scene_cuts"] = str(Path(args.scene_cuts).expanduser().resolve())
+    if args.exclude_ranges:
+        state["exclude_ranges"] = args.exclude_ranges
+    if args.series_profile:
+        state["series_profile"] = str(Path(args.series_profile).expanduser().resolve())
+    state.update(_parse_kv_options(args.set_kv))
+
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    handoff_dir = Path(state.get("work_dir") or state_path.parent).expanduser().resolve()
+    handoff_dir.mkdir(parents=True, exist_ok=True)
+    handoff_path = handoff_dir / "phase_b_handoff.md"
+    handoff_path.write_text(_render_phase_b_handoff_md(state, state_path), encoding="utf-8")
+
+    _emit({"status": "ok", "path": str(state_path), "handoff_path": str(handoff_path), "state": state})
+
+
+def cmd_series_profile(args: argparse.Namespace) -> None:
+    prof_path = Path(args.path).expanduser().resolve()
+    if args.action == "show":
+        if not prof_path.exists():
+            _emit({"status": "ok", "path": str(prof_path), "exists": False, "profile": {}})
+            return
+        _emit({"status": "ok", "path": str(prof_path), "exists": True, "profile": json.loads(prof_path.read_text(encoding="utf-8"))})
+        return
+
+    existing: Dict[str, Any] = {}
+    if prof_path.exists():
+        try:
+            existing = json.loads(prof_path.read_text(encoding="utf-8"))
+        except Exception:
+            existing = {}
+    if args.from_manifest:
+        mp = Path(args.from_manifest).expanduser().resolve()
+        if not mp.exists():
+            _emit({"status": "error", "message": f"Manifest not found: {args.from_manifest}"}, exit_code=1)
+        mdata = json.loads(mp.read_text(encoding="utf-8"))
+        if mdata.get("render_options"):
+            existing.setdefault("render_options", {}).update(mdata["render_options"])
+        if mdata.get("summary"):
+            existing["last_episode_summary"] = mdata["summary"]
+    for k, v in _parse_kv_options(args.set_kv).items():
+        if k.startswith("render_options."):
+            existing.setdefault("render_options", {})[k.split(".", 1)[1]] = v
+        else:
+            existing[k] = v
+    prof_path.parent.mkdir(parents=True, exist_ok=True)
+    prof_path.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
+    _emit({"status": "ok", "path": str(prof_path), "profile": existing})
+
+
+def _compute_elastic_shard_count(total_sheets: int, max_sheets: int = 6, max_workers: int = 6, soft_max_sheets: int = 8) -> int:
+    total = max(1, int(total_sheets))
+    hard_cap = max(1, int(max_sheets))
+    workers = max(0, int(max_workers))
+    soft_cap = max(hard_cap, int(soft_max_sheets))
+    base_shards = (total + hard_cap - 1) // hard_cap
+    if workers <= 0:
+        return base_shards
+    if total <= workers * soft_cap:
+        return min(workers, base_shards)
+    batches = (total + workers * soft_cap - 1) // (workers * soft_cap)
+    min_shards = (total + soft_cap - 1) // soft_cap
+    rem = min_shards % batches
+    balanced = min_shards if rem == 0 else min_shards + (batches - rem)
+    return min(batches * workers, balanced)
+
+
+def cmd_slice_verify(args: argparse.Namespace) -> None:
+    script_path = Path(args.script).expanduser().resolve()
+    if not script_path.exists():
+        _emit({"status": "error", "message": f"Script file not found: {args.script}"}, exit_code=1)
+    sheets_dir = Path(args.sheets_dir).expanduser().resolve()
+    if not sheets_dir.exists():
+        _emit({"status": "error", "message": f"Sheets directory not found: {args.sheets_dir}"}, exit_code=1)
+    out_dir = Path(args.output_dir).expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    script_items = _extract_items(json.loads(script_path.read_text(encoding="utf-8")))
+    by_id = {int(c.get("_id", i)): c for i, c in enumerate(script_items, start=1)}
+    max_sheets = max(1, int(args.max_sheets_per_shard))
+    max_workers = max(0, int(args.max_workers))
+    soft_max = max(max_sheets, int(args.soft_max_sheets))
+    clips_per_sheet = max(1, int(args.clips_per_sheet))
+
+    manifest_path = sheets_dir / "verify_manifest.json"
+    sheet_entries: List[Tuple[str, List[int]]] = []
+    if manifest_path.exists():
+        try:
+            mdata = json.loads(manifest_path.read_text(encoding="utf-8"))
+            for sh in mdata.get("sheets") or []:
+                sp = str(sh.get("sheet_path") or "").strip()
+                if not sp:
+                    continue
+                seen: Set[int] = set()
+                cids: List[int] = []
+                for c in sh.get("clips") or []:
+                    cid = int(c.get("_id", 0))
+                    if cid and cid not in seen:
+                        seen.add(cid)
+                        cids.append(cid)
+                sheet_entries.append((sp, cids))
+        except Exception:
+            sheet_entries = []
+
+    shards: List[Dict[str, Any]] = []
+    if sheet_entries:
+        total_sheets = len(sheet_entries)
+        shard_count = _compute_elastic_shard_count(total_sheets, max_sheets, max_workers, soft_max)
+        base_size, extra = divmod(total_sheets, shard_count)
+        cursor = 0
+        covered_ids: Set[int] = set()
+        for shard_idx in range(1, shard_count + 1):
+            count = base_size + (1 if shard_idx <= extra else 0)
+            chunk = sheet_entries[cursor : cursor + count]
+            sheet_paths_str = [sp for sp, _ in chunk]
+            shard_cids: List[int] = []
+            seen_in_shard: Set[int] = set()
+            for _, cids in chunk:
+                for cid in cids:
+                    if cid not in seen_in_shard and cid in by_id:
+                        seen_in_shard.add(cid)
+                        shard_cids.append(cid)
+                        covered_ids.add(cid)
+            shard_clips = [by_id[cid] for cid in shard_cids]
+            slice_path = out_dir / f"vf_slice_{shard_idx}.json"
+            slice_path.write_text(json.dumps({"shard_id": shard_idx, "sheet_paths": sheet_paths_str, "clip_ids": shard_cids, "clips": shard_clips}, ensure_ascii=False, indent=2), encoding="utf-8")
+            shards.append({"shard_id": shard_idx, "slice_json": str(slice_path), "clip_count": len(shard_clips), "clip_ids": shard_cids, "sheet_count": len(sheet_paths_str), "sheets": sheet_paths_str})
+            cursor += count
+        missing_ids = sorted(set(by_id.keys()) - covered_ids)
+        if missing_ids:
+            _emit({"status": "error", "message": f"verify_manifest.json missed {len(missing_ids)} script clips (IDs: {missing_ids[:10]})"}, exit_code=1)
+        _emit({"status": "ok", "script": str(script_path), "total_clips": len(script_items), "total_sheets": total_sheets, "shard_count": len(shards), "manifest_driven": True, "shards": shards})
+        return
+
+    sheet_files = sorted(list(sheets_dir.glob("verify_sheet_*.jpg")) + list(sheets_dir.glob("verify_sheet_*.png")))
+    if not sheet_files:
+        _emit({"status": "error", "message": f"No verify_sheet_* images found in {sheets_dir}"}, exit_code=1)
+    total_sheets = len(sheet_files)
+    shard_count = _compute_elastic_shard_count(total_sheets, max_sheets, max_workers, soft_max)
+    base_size, extra = divmod(total_sheets, shard_count)
+    cursor = 0
+    for shard_idx in range(1, shard_count + 1):
+        count = base_size + (1 if shard_idx <= extra else 0)
+        shard_sheets = sheet_files[cursor : cursor + count]
+        clip_start = cursor * clips_per_sheet
+        clip_end = len(script_items) if shard_idx == shard_count else min(len(script_items), (cursor + count) * clips_per_sheet)
+        shard_clips = script_items[clip_start:clip_end]
+        slice_path = out_dir / f"vf_slice_{shard_idx}.json"
+        sheet_paths_str = [str(s) for s in shard_sheets]
+        slice_path.write_text(json.dumps({"shard_id": shard_idx, "sheet_paths": sheet_paths_str, "clip_ids": [int(c.get("_id", 0)) for c in shard_clips], "clips": shard_clips}, ensure_ascii=False, indent=2), encoding="utf-8")
+        shards.append({"shard_id": shard_idx, "slice_json": str(slice_path), "clip_count": len(shard_clips), "clip_ids": [int(c.get("_id", 0)) for c in shard_clips], "sheet_count": len(shard_sheets), "sheets": sheet_paths_str})
+        cursor += count
+    _emit({"status": "ok", "script": str(script_path), "total_clips": len(script_items), "total_sheets": total_sheets, "shard_count": len(shards), "manifest_driven": False, "shards": shards})
+
+
+def _parse_vf_markdown_rows(text: str) -> Tuple[Dict[int, Dict[str, str]], Optional[str]]:
+    rows: Dict[int, Dict[str, str]] = {}
+    hardcoded: Optional[str] = None
+    m_hc = re.search(r"Hardcoded\s+Subtitles\s*:\s*([^\n]+)", text, re.IGNORECASE)
+    if m_hc:
+        hardcoded = m_hc.group(1).strip()
+    for line in text.splitlines():
+        s = line.strip()
+        if not s.startswith("|") or s.startswith("|---") or s.startswith("| ---"):
+            continue
+        cells = [c.strip() for c in s.strip("|").split("|")]
+        if len(cells) < 4 or cells[0].lower() in {"_id", "id", "clip"} or set(cells[0]) <= {"-", ":"}:
+            continue
+        m_id = re.search(r"\d+", cells[0])
+        if not m_id:
+            continue
+        cid = int(m_id.group(0))
+        status_raw = cells[2].upper()
+        status = "MISMATCH" if "MISMATCH" in status_raw or "FAIL" in status_raw else "PASS"
+        rows[cid] = {"_id": str(cid), "ost": cells[1], "status": status, "observed": cells[3] if len(cells) > 3 else "", "action": cells[4] if len(cells) > 4 else ""}
+    return rows, hardcoded
+
+
+def cmd_assemble_vf_report(args: argparse.Namespace) -> None:
+    base_rows: Dict[int, Dict[str, str]] = {}
+    hardcoded_obs: Optional[str] = None
+    if args.prev_report:
+        pr = Path(args.prev_report).expanduser().resolve()
+        if not pr.exists():
+            _emit({"status": "error", "message": f"Previous report not found: {args.prev_report}"}, exit_code=1)
+        prev_rows, hc = _parse_vf_markdown_rows(pr.read_text(encoding="utf-8"))
+        base_rows.update(prev_rows)
+        hardcoded_obs = hardcoded_obs or hc
+    for p_str in (args.parts or []):
+        p = Path(p_str).expanduser().resolve()
+        if not p.exists():
+            _emit({"status": "error", "message": f"Part report not found: {p_str}"}, exit_code=1)
+        part_rows, hc = _parse_vf_markdown_rows(p.read_text(encoding="utf-8"))
+        base_rows.update(part_rows)
+        hardcoded_obs = hardcoded_obs or hc
+
+    id_map_used = False
+    merged_rows: Dict[int, Dict[str, str]] = {}
+    if args.id_map:
+        mp = Path(args.id_map).expanduser().resolve()
+        if not mp.exists():
+            _emit({"status": "error", "message": f"ID remap file not found: {args.id_map}"}, exit_code=1)
+        id_map_data = json.loads(mp.read_text(encoding="utf-8"))
+        old_to_new = id_map_data.get("old_to_new") or {}
+        mod_old = {int(x) for x in (id_map_data.get("modified_old_ids") or [])}
+        for old_id_int, row in base_rows.items():
+            if old_id_int in mod_old:
+                continue
+            mapped = old_to_new.get(str(old_id_int))
+            if isinstance(mapped, list) and len(mapped) == 1:
+                new_cid = int(mapped[0])
+                remapped = dict(row)
+                remapped["_id"] = str(new_cid)
+                merged_rows[new_cid] = remapped
+        id_map_used = True
+    else:
+        merged_rows = dict(base_rows)
+
+    for r_str in (args.recheck or []):
+        rp = Path(r_str).expanduser().resolve()
+        if not rp.exists():
+            _emit({"status": "error", "message": f"Recheck report not found: {r_str}"}, exit_code=1)
+        rec_rows, hc = _parse_vf_markdown_rows(rp.read_text(encoding="utf-8"))
+        merged_rows.update(rec_rows)
+        hardcoded_obs = hardcoded_obs or hc
+
+    count_shift_warning = ""
+    if args.script:
+        sp = Path(args.script).expanduser().resolve()
+        if not sp.exists():
+            _emit({"status": "error", "message": f"Script file not found: {args.script}"}, exit_code=1)
+        script_items = _extract_items(json.loads(sp.read_text(encoding="utf-8")))
+        if (args.recheck or []) and not id_map_used and base_rows and len(script_items) != len(base_rows):
+            count_shift_warning = f"Detected clip count shift ({len(base_rows)} -> {len(script_items)}) without --id-map."
+        for item in script_items:
+            cid = int(item.get("_id", 0))
+            if cid not in merged_rows:
+                merged_rows[cid] = {"_id": str(cid), "ost": str(item.get("OST", 0)), "status": "MISMATCH", "observed": "(未覆盖)", "action": "缺少视觉核查记录"}
+            else:
+                merged_rows[cid]["ost"] = str(item.get("OST", merged_rows[cid]["ost"]))
+        valid_ids = {int(it.get("_id", 0)) for it in script_items}
+        merged_rows = {k: v for k, v in merged_rows.items() if k in valid_ids}
+
+    sorted_ids = sorted(merged_rows.keys())
+    mismatched_ids = [cid for cid in sorted_ids if merged_rows[cid]["status"] != "PASS"]
+    passed_count = len(sorted_ids) - len(mismatched_ids)
+    lines = [
+        "# Visual Scene Verification Report",
+        "",
+        f"- **Passed**: {passed_count} / {len(sorted_ids)}",
+        f"- **Mismatched IDs**: {mismatched_ids}",
+        f"- **Hardcoded Subtitles**: {hardcoded_obs or 'unknown'}",
+    ]
+    if args.exclude_ranges:
+        lines.append(f"- **Hard Exclusion Ranges**: {args.exclude_ranges}")
+    lines.extend(["", "| _id | OST | Status | Observed Scene | Issue & Suggested Action |", "| ---: | ---: | :---: | :--- | :--- |"])
+    for cid in sorted_ids:
+        r = merged_rows[cid]
+        lines.append(f"| {cid} | {r['ost']} | {r['status']} | {r['observed'].replace('|', '/')} | {r['action'].replace('|', '/')} |")
+    out_path = Path(args.output).expanduser().resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    out_payload: Dict[str, Any] = {
+        "status": "ok",
+        "output": str(out_path),
+        "passed_count": passed_count,
+        "total_count": len(sorted_ids),
+        "mismatched_count": len(mismatched_ids),
+        "mismatched_ids": mismatched_ids,
+        "hardcoded_subtitles": hardcoded_obs or "unknown",
+        "id_map_used": id_map_used,
+    }
+    if count_shift_warning:
+        out_payload["warning"] = count_shift_warning
+    _emit(out_payload)
+
+
+def _parse_subtitle_header_and_blocks(raw_sub: str) -> Tuple[List[str], List[Tuple[int, str]]]:
+    lines = raw_sub.splitlines()
+    header_lines: List[str] = []
+    idx = 0
+    while idx < len(lines):
+        s = lines[idx].strip()
+        if not s or s.startswith("#"):
+            if s.startswith("#"):
+                header_lines.append(s)
+            idx += 1
+        else:
+            break
+    body_lines = lines[idx:]
+    ts_re = re.compile(r"(\d{2}:\d{2}:\d{2}[,.]\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}[,.]\d{3})")
+    blocks: List[Tuple[int, str]] = []
+    i, n = 0, len(body_lines)
+    while i < n:
+        s = body_lines[i].strip()
+        if not s:
+            i += 1
+            continue
+        if s.isdigit() and i + 1 < n and ts_re.search(body_lines[i + 1]):
+            cue_lines = [s, body_lines[i + 1].strip()]
+            m = ts_re.search(body_lines[i + 1])
+            start_ms = int(round(_parse_time_to_sec(m.group(1)) * 1000)) if m else 0
+            i += 2
+            while i < n:
+                nxt = body_lines[i].strip()
+                if not nxt:
+                    i += 1
+                    break
+                if (nxt.isdigit() and i + 1 < n and ts_re.search(body_lines[i + 1])) or ts_re.search(nxt):
+                    break
+                cue_lines.append(nxt)
+                i += 1
+            blocks.append((start_ms, "\n".join(cue_lines)))
+            continue
+        m = ts_re.search(s)
+        if m:
+            start_ms = int(round(_parse_time_to_sec(m.group(1)) * 1000))
+            cue_lines = [s]
+            i += 1
+            while i < n:
+                nxt = body_lines[i].strip()
+                if not nxt:
+                    i += 1
+                    break
+                if (nxt.isdigit() and i + 1 < n and ts_re.search(body_lines[i + 1])) or ts_re.search(nxt):
+                    break
+                cue_lines.append(nxt)
+                i += 1
+            blocks.append((start_ms, "\n".join(cue_lines)))
+            continue
+        if blocks:
+            blocks[-1] = (blocks[-1][0], blocks[-1][1] + "\n" + s)
+        else:
+            blocks.append((0, s))
+        i += 1
+    return header_lines, blocks
+
+
+def _partition_copy_text(raw_copy: str, shard_count: int, *, copy_split_line: int = 0, copy_split_lines: Optional[List[int]] = None) -> Tuple[List[str], List[int]]:
+    lines = raw_copy.splitlines()
+    if shard_count <= 1:
+        return [raw_copy.strip()], []
+    if copy_split_lines and len(copy_split_lines) == shard_count - 1:
+        indices = sorted(max(1, min(len(lines), int(ln) - 1)) for ln in copy_split_lines)
+        bounds = [0] + indices + [len(lines)]
+        return ["\n".join(lines[bounds[i] : bounds[i + 1]]).strip() for i in range(shard_count)], [x + 1 for x in indices]
+    if shard_count == 2 and copy_split_line and copy_split_line > 1:
+        split_idx = min(len(lines), int(copy_split_line) - 1)
+        return ["\n".join(lines[:split_idx]).strip(), "\n".join(lines[split_idx:]).strip()], [split_idx + 1]
+    non_empty = [ln for ln in lines if ln.strip()]
+    if len(non_empty) >= shard_count:
+        weights = [len(re.sub(r"\s+", "", ln)) for ln in lines]
+        total_chars = max(1, sum(weights))
+        split_indices: List[int] = []
+        acc, next_shard = 0, 1
+        for i, w in enumerate(weights):
+            acc += w
+            while next_shard < shard_count and acc >= (total_chars * next_shard / shard_count):
+                idx = min(i + 1, len(lines) - (shard_count - next_shard))
+                split_indices.append(idx if (not split_indices or idx > split_indices[-1]) else min(len(lines) - 1, split_indices[-1] + 1))
+                next_shard += 1
+        while len(split_indices) < shard_count - 1:
+            split_indices.append(min(len(lines), (split_indices[-1] if split_indices else 0) + 1))
+        bounds = [0] + split_indices[: shard_count - 1] + [len(lines)]
+        return ["\n".join(lines[bounds[i] : bounds[i + 1]]).strip() for i in range(shard_count)], [x + 1 for x in split_indices[: shard_count - 1]]
+    sents = [s for s in re.split(r"(?<=[。！？；.!?;])", raw_copy.strip()) if s] or [raw_copy.strip()]
+    weights = [len(re.sub(r"\s+", "", s)) for s in sents]
+    total_chars = max(1, sum(weights))
+    parts_acc: List[List[str]] = [[] for _ in range(shard_count)]
+    cur, acc = 0, 0
+    for idx, (sent, w) in enumerate(zip(sents, weights)):
+        parts_acc[cur].append(sent)
+        acc += w
+        if cur < shard_count - 1 and (acc >= total_chars * (cur + 1) / shard_count or (len(sents) - idx - 1) <= (shard_count - cur - 1)):
+            cur += 1
+    return ["".join(p).strip() for p in parts_acc], []
+
+
+def _extract_anchor_tokens(text: str) -> List[str]:
+    tokens: List[str] = [m.lower() for m in re.findall(r"[A-Za-z0-9]{2,}", str(text or ""))]
+    for seg in re.findall(r"[\u4e00-\u9fff]{2,}", str(text or "")):
+        n = len(seg)
+        for i in range(n - 1):
+            bg = seg[i : i + 2]
+            if bg not in _ANCHOR_STOPWORDS:
+                tokens.append(bg)
+        for i in range(n - 2):
+            tokens.append(seg[i : i + 3])
+    return tokens
+
+
+def _align_copy_shards_to_subtitles(copy_parts: Sequence[str], parsed_blocks: Sequence[Tuple[int, str]], *, plot_analysis_text: str = "") -> Tuple[Optional[List[float]], bool]:
+    shard_count = len(copy_parts)
+    if shard_count < 2 or len(parsed_blocks) < shard_count * 4:
+        return None, False
+    min_sec = parsed_blocks[0][0] / 1000.0
+    max_sec = max(min_sec + 1.0, parsed_blocks[-1][0] / 1000.0)
+    span_sec = max_sec - min_sec
+    n_bins = max(shard_count * 4, min(60, int(round(span_sec / 35.0)) or shard_count * 4))
+    bin_dur = span_sec / float(n_bins)
+    bin_tokens: List[Dict[str, float]] = [{} for _ in range(n_bins)]
+    for start_ms, block_text in parsed_blocks:
+        b = min(n_bins - 1, max(0, int((start_ms / 1000.0 - min_sec) / bin_dur)))
+        text_lines = [ln for ln in block_text.splitlines() if "-->" not in ln and not ln.strip().isdigit()]
+        for tok in _extract_anchor_tokens(" ".join(text_lines)):
+            bin_tokens[b][tok] = bin_tokens[b].get(tok, 0.0) + 1.0
+    if plot_analysis_text:
+        for line in plot_analysis_text.splitlines():
+            if "|" not in line:
+                continue
+            m = _PLOT_TS_RANGE_RE.search(line)
+            if not m:
+                continue
+            try:
+                s_sec, e_sec = _parse_time_to_sec(m.group(1)), _parse_time_to_sec(m.group(2))
+            except Exception:
+                continue
+            if e_sec <= s_sec:
+                continue
+            toks = _extract_anchor_tokens(line)
+            b0 = min(n_bins - 1, max(0, int((s_sec - min_sec) / bin_dur)))
+            b1 = min(n_bins - 1, max(b0, int((e_sec - min_sec) / bin_dur)))
+            for b in range(b0, b1 + 1):
+                for tok in toks:
+                    bin_tokens[b][tok] = bin_tokens[b].get(tok, 0.0) + 2.0
+    df: Dict[str, int] = {}
+    for bt in bin_tokens:
+        for tok in bt:
+            df[tok] = df.get(tok, 0) + 1
+    if not df:
+        return None, False
+    idf = {tok: math.log((n_bins + 1.0) / (cnt + 1.0)) + 1.0 for tok, cnt in df.items()}
+    shard_toks: List[Dict[str, float]] = []
+    for idx, cp in enumerate(copy_parts):
+        t_align = cp
+        if idx == 0:
+            paras = [p.strip() for p in re.split(r"\n\s*\n", cp.strip()) if p.strip()]
+            if len(paras) >= 3:
+                t_align = "\n\n".join(paras[1:])
+        counts: Dict[str, float] = {}
+        for tok in _extract_anchor_tokens(t_align):
+            if tok in idf:
+                counts[tok] = counts.get(tok, 0.0) + 1.0
+        shard_toks.append(counts)
+    opening_hook_hint = False
+    first_paras = [p.strip() for p in re.split(r"\n\s*\n", copy_parts[0].strip()) if p.strip()]
+    if len(first_paras) >= 2:
+        p1_toks = set(_extract_anchor_tokens(first_paras[0])) & set(idf.keys())
+        if p1_toks:
+            early_hit = sum(idf[t] for t in p1_toks if any(t in bin_tokens[b] for b in range(0, max(1, n_bins // 4))))
+            late_hit = sum(idf[t] for t in p1_toks if any(t in bin_tokens[b] for b in range(max(1, n_bins // 2), n_bins)))
+            if late_hit >= max(6.0, early_hit * 0.75):
+                opening_hook_hint = True
+    score: List[List[float]] = []
+    total_signal = 0.0
+    for k in range(shard_count):
+        row, st = [], shard_toks[k]
+        for b in range(n_bins):
+            bt = bin_tokens[b]
+            val = sum(min(cnt, bt[tok]) * idf[tok] for tok, cnt in st.items() if tok in bt)
+            row.append(val)
+            total_signal += val
+        score.append(row)
+    if total_signal < 5.0:
+        return None, opening_hook_hint
+    pref = [[0.0] * (n_bins + 1) for _ in range(shard_count)]
+    for k in range(shard_count):
+        acc = 0.0
+        for b in range(n_bins):
+            acc += score[k][b]
+            pref[k][b + 1] = acc
+    min_bins = max(2, n_bins // (shard_count * 3))
+    ideal_bins = n_bins / float(shard_count)
+    bal_w = (total_signal / max(1.0, float(n_bins * shard_count))) * 0.15
+    neg_inf = -1e18
+    dp = [[neg_inf] * (n_bins + 1) for _ in range(shard_count + 1)]
+    parent = [[-1] * (n_bins + 1) for _ in range(shard_count + 1)]
+    dp[0][0] = 0.0
+    for k in range(1, shard_count + 1):
+        for end_b in range(k * min_bins, n_bins - (shard_count - k) * min_bins + 1):
+            best_v, best_p = neg_inf, -1
+            for start_b in range((k - 1) * min_bins, end_b - min_bins + 1):
+                if dp[k - 1][start_b] <= neg_inf / 2:
+                    continue
+                cand = dp[k - 1][start_b] + (pref[k - 1][end_b] - pref[k - 1][start_b]) - bal_w * abs((end_b - start_b) - ideal_bins)
+                if cand > best_v:
+                    best_v, best_p = cand, start_b
+            dp[k][end_b], parent[k][end_b] = best_v, best_p
+    if dp[shard_count][n_bins] <= neg_inf / 2:
+        return None, opening_hook_hint
+    cut_bins: List[int] = []
+    cur = n_bins
+    for k in range(shard_count, 1, -1):
+        prev = parent[k][cur]
+        cut_bins.append(prev)
+        cur = prev
+    cut_bins.reverse()
+    cuts = [round(min_sec + cb * bin_dur, 2) for cb in cut_bins]
+    if any(cuts[i] <= cuts[i - 1] for i in range(1, len(cuts))):
+        return None, opening_hook_hint
+    return cuts, opening_hook_hint
+
+
+def cmd_split_episode(args: argparse.Namespace) -> None:
+    sub_path = Path(args.subtitles).expanduser().resolve()
+    if not sub_path.exists():
+        _emit({"status": "error", "message": f"Subtitles file not found: {args.subtitles}"}, exit_code=1)
+    out_dir = Path(args.output_dir).expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    raw_sub = sub_path.read_text(encoding="utf-8")
+    header_lines, parsed_blocks = _parse_subtitle_header_and_blocks(raw_sub)
+    soft_exclude_ranges = _detect_cameo_soft_exclude_ranges(raw_sub)
+
+    raw_copy, total_copy_chars = "", 0
+    if args.copy:
+        cp = Path(args.copy).expanduser().resolve()
+        if not cp.exists():
+            _emit({"status": "error", "message": f"Narration copy file not found: {args.copy}"}, exit_code=1)
+        raw_copy = cp.read_text(encoding="utf-8")
+        total_copy_chars = len(re.sub(r"\s+", "", raw_copy))
+    plot_text = Path(args.plot_analysis).expanduser().resolve().read_text(encoding="utf-8") if (args.plot_analysis and Path(args.plot_analysis).expanduser().exists()) else ""
+    read_buffer_sec = max(0.0, float(args.read_buffer or 0.0))
+
+    explicit_cuts: Optional[List[float]] = None
+    if (args.cut_points or "").strip():
+        explicit_cuts = sorted(_parse_time_to_sec(t) for t in args.cut_points.split(",") if t.strip())
+        shard_count = len(explicit_cuts) + 1
+    elif (args.midpoint or "").strip() and int(args.shards or 0) in (0, 2):
+        explicit_cuts = [_parse_time_to_sec(args.midpoint)]
+        shard_count = 2
+    else:
+        shard_count = max(2, int(args.shards)) if int(args.shards or 0) > 0 else (4 if total_copy_chars > 3000 else 2)
+
+    copy_parts: List[str] = []
+    copy_paths: List[Path] = []
+    split_lines_out: List[int] = []
+    if args.copy:
+        manual_lines = [int(x.strip()) for x in (args.copy_split_lines or "").split(",") if x.strip()] or None
+        copy_parts, split_lines_out = _partition_copy_text(raw_copy, shard_count, copy_split_line=int(args.copy_split_line or 0), copy_split_lines=manual_lines)
+        for k, c_text in enumerate(copy_parts):
+            p = out_dir / f"copy_part{k + 1}.txt"
+            p.write_text(c_text + ("\n" if c_text else ""), encoding="utf-8")
+            copy_paths.append(p)
+
+    alignment_mode, opening_hook_hint = "explicit", False
+    if explicit_cuts is not None:
+        cut_points_sec = explicit_cuts
+    else:
+        aligned_cuts = None
+        if copy_parts and parsed_blocks:
+            aligned_cuts, opening_hook_hint = _align_copy_shards_to_subtitles(copy_parts, parsed_blocks, plot_analysis_text=plot_text)
+        if aligned_cuts is not None:
+            cut_points_sec, alignment_mode = aligned_cuts, "semantic_anchor"
+        else:
+            alignment_mode = "uniform"
+            if parsed_blocks and len(parsed_blocks) >= shard_count:
+                cut_points_sec = [round(parsed_blocks[max(1, min(len(parsed_blocks) - 1, int(round(len(parsed_blocks) * k / shard_count))))][0] / 1000.0, 2) for k in range(1, shard_count)]
+            else:
+                max_sec = (parsed_blocks[-1][0] / 1000.0) if parsed_blocks else float(shard_count * 60)
+                cut_points_sec = [round(max_sec * k / shard_count, 2) for k in range(1, shard_count)]
+
+    cut_points_ms = [int(round(sec * 1000)) for sec in cut_points_sec]
+    buf_ms = int(round(read_buffer_sec * 1000))
+    sub_buckets: List[List[str]] = [[] for _ in range(shard_count)]
+    core_counts = [0] * shard_count
+    for start_ms, block_text in parsed_blocks:
+        owner = 0
+        while owner < len(cut_points_ms) and start_ms >= cut_points_ms[owner]:
+            owner += 1
+        core_counts[owner] += 1
+        for k in range(shard_count):
+            w_lo = (cut_points_ms[k - 1] - buf_ms) if k > 0 else 0
+            w_hi = (cut_points_ms[k] + buf_ms) if k < len(cut_points_ms) else 10**12
+            if w_lo <= start_ms < w_hi:
+                sub_buckets[k].append(block_text)
+
+    prefix = ("\n".join(header_lines) + "\n\n") if header_lines else ""
+    sub_paths: List[Path] = []
+    for k in range(shard_count):
+        sp = out_dir / f"subtitles_part{k + 1}.txt"
+        w_start_str = _ms_to_timestamp(cut_points_ms[k - 1]) if k > 0 else "00:00:00,000"
+        w_end_str = _ms_to_timestamp(cut_points_ms[k]) if k < len(cut_points_ms) else "END"
+        note = f"# Write range: {w_start_str}-{w_end_str} (includes +/-{read_buffer_sec:.0f}s read-only context buffer)\n" if buf_ms > 0 else ""
+        w_lo_ms = cut_points_ms[k - 1] if k > 0 else 0
+        w_hi_ms = cut_points_ms[k] if k < len(cut_points_ms) else 10**12
+        shard_soft = [r for r in soft_exclude_ranges if r["start_ms"] < w_hi_ms and r["end_ms"] > w_lo_ms]
+        if shard_soft:
+            note += "# Soft exclude (cameo/credits): " + ", ".join(r["range"] for r in shard_soft) + "\n"
+        body = "\n\n".join(sub_buckets[k])
+        sp.write_text(prefix + note + ("\n" if note and body else "") + body + ("\n" if body else ""), encoding="utf-8")
+        sub_paths.append(sp)
+
+    scene_cut_paths: List[str] = []
+    if args.scene_cuts and Path(args.scene_cuts).expanduser().exists():
+        sc_p = Path(args.scene_cuts).expanduser().resolve()
+        all_cuts: List[Tuple[float, str]] = []
+        if sc_p.suffix.lower() == ".json":
+            sdata = json.loads(sc_p.read_text(encoding="utf-8"))
+            for c in (sdata.get("cuts", sdata) if isinstance(sdata, dict) else sdata) or []:
+                sec = float(c.get("seconds", 0.0))
+                hms = str(c.get("hms") or "")
+                all_cuts.append((sec, f"{hms} ({sec:.2f}s)" if hms else f"{sec:.2f}s"))
+        else:
+            for ln in sc_p.read_text(encoding="utf-8").splitlines():
+                s = ln.strip()
+                if not s or s.startswith("#"):
+                    continue
+                m = _SCENE_CUT_RE.search(s)
+                all_cuts.append((float(m.group("sec")) if m else _parse_time_to_sec(s.split()[0]), s))
+        for k in range(shard_count):
+            lo = (cut_points_sec[k - 1] - max(2.0, read_buffer_sec)) if k > 0 else 0.0
+            hi = (cut_points_sec[k] + max(2.0, read_buffer_sec)) if k < len(cut_points_sec) else float("inf")
+            sc_lines = [line for sec, line in all_cuts if lo <= sec <= hi]
+            out_sc = out_dir / f"scene_cuts_part{k + 1}.txt"
+            hdr = f"# Scene cuts part {k + 1}/{shard_count} ({lo:.1f}s - {hi:.1f}s, total={len(sc_lines)})" if hi != float("inf") else f"# Scene cuts part {k + 1}/{shard_count} ({lo:.1f}s - end, total={len(sc_lines)})"
+            out_sc.write_text("\n".join([hdr, *sc_lines]) + "\n", encoding="utf-8")
+            scene_cut_paths.append(str(out_sc))
+
+    shards_meta: List[Dict[str, Any]] = []
+    for k in range(shard_count):
+        w_start_s = round(cut_points_sec[k - 1], 2) if k > 0 else 0.0
+        w_end_s = round(cut_points_sec[k], 2) if k < len(cut_points_sec) else None
+        w_lo_ms = cut_points_ms[k - 1] if k > 0 else 0
+        w_hi_ms = cut_points_ms[k] if k < len(cut_points_ms) else 10**12
+        entry: Dict[str, Any] = {
+            "shard_id": k + 1,
+            "start_seconds": w_start_s,
+            "end_seconds": w_end_s,
+            "write_range": f"{_ms_to_timestamp(w_lo_ms)}-{_ms_to_timestamp(w_hi_ms) if k < len(cut_points_ms) else 'END'}",
+            "read_buffer_seconds": read_buffer_sec,
+            "subtitles_path": str(sub_paths[k]),
+            "subtitle_blocks": core_counts[k],
+            "buffered_subtitle_blocks": len(sub_buckets[k]),
+            "soft_exclude_ranges": [r for r in soft_exclude_ranges if r["start_ms"] < w_hi_ms and r["end_ms"] > w_lo_ms],
+        }
+        if copy_paths:
+            entry["copy_path"] = str(copy_paths[k])
+            entry["copy_chars"] = len(re.sub(r"\s+", "", copy_parts[k]))
+        if scene_cut_paths:
+            entry["scene_cuts_path"] = scene_cut_paths[k]
+        shards_meta.append(entry)
+
+    payload: Dict[str, Any] = {
+        "status": "ok",
+        "shard_count": shard_count,
+        "alignment_mode": alignment_mode,
+        "opening_hook_hint": opening_hook_hint,
+        "read_buffer_seconds": read_buffer_sec,
+        "cut_points_seconds": [round(s, 2) for s in cut_points_sec],
+        "total_subtitle_blocks": len(parsed_blocks),
+        "soft_exclude_ranges": soft_exclude_ranges,
+        "shards": shards_meta,
+    }
+    if shard_count == 2:
+        payload.update({"midpoint_seconds": round(cut_points_sec[0], 2), "subtitles_part1": str(sub_paths[0]), "subtitles_part2": str(sub_paths[1]), "part1_subtitle_blocks": core_counts[0], "part2_subtitle_blocks": core_counts[1]})
+        if copy_paths:
+            payload.update({"copy_part1": str(copy_paths[0]), "copy_part2": str(copy_paths[1]), "copy_split_line": split_lines_out[0] if split_lines_out else 1, "part1_copy_chars": len(re.sub(r"\s+", "", copy_parts[0])), "part2_copy_chars": len(re.sub(r"\s+", "", copy_parts[1]))})
+    _emit(payload)
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Workspace-local zero-dep NarratoAI worker helper")
+    parser = argparse.ArgumentParser(description=f"Workspace-local zero-dep NarratoAI helper v{WORKER_TOOLS_VERSION}")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {WORKER_TOOLS_VERSION}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_ac = sub.add_parser("audit-copy")
@@ -493,9 +1520,9 @@ def main() -> None:
     p_ac.add_argument("--subtitles", default="")
     p_ac.add_argument("--target-chars", type=int, default=0)
     p_ac.add_argument("--tolerance", type=float, default=0.07)
-    p_ac.add_argument("--forbid", default="")
-    p_ac.add_argument("--require", default="")
-    p_ac.add_argument("--terms", default="")
+    p_ac.add_argument("--forbid", nargs="+", default=[])
+    p_ac.add_argument("--require", nargs="+", default=[])
+    p_ac.add_argument("--terms", nargs="+", default=[])
     p_ac.add_argument("--packaging", default="")
     p_ac.add_argument("--title", default="")
     p_ac.add_argument("--thumb", default="")
@@ -508,7 +1535,7 @@ def main() -> None:
     p_lp.add_argument("--thumb", default="")
     p_lp.add_argument("--platform", default="")
     p_lp.add_argument("--drama-name", default="")
-    p_lp.add_argument("--spoiler-forbid", default="")
+    p_lp.add_argument("--spoiler-forbid", nargs="+", default=[])
     p_lp.add_argument("--hook", default="")
     p_lp.add_argument("--copy", default="")
     p_lp.set_defaults(func=cmd_lint_packaging)
@@ -520,6 +1547,29 @@ def main() -> None:
     p_cs.add_argument("--voice-rate", type=float, default=1.2)
     p_cs.set_defaults(func=cmd_check_shard)
 
+    p_vs = sub.add_parser("validate-script")
+    p_vs.add_argument("--script", required=True)
+    p_vs.add_argument("--subtitles", default="")
+    p_vs.add_argument("--narration-copy", default="")
+    p_vs.add_argument("--strict-copy", action="store_true")
+    p_vs.add_argument("--exclude-ranges", default="")
+    p_vs.add_argument("--voice-rate", type=float, default=1.2)
+    p_vs.add_argument("--output", default="")
+    p_vs.add_argument("--no-probe", action="store_true", default=True)
+    p_vs.set_defaults(func=cmd_validate_script)
+
+    p_ms = sub.add_parser("merge-scripts")
+    p_ms.add_argument("--inputs", nargs="+", required=True)
+    p_ms.add_argument("--output", required=True)
+    p_ms.add_argument("--subtitles", default="")
+    p_ms.add_argument("--narration-copy", default="")
+    p_ms.add_argument("--strict-copy", action="store_true")
+    p_ms.add_argument("--exclude-ranges", default="")
+    p_ms.add_argument("--voice-rate", type=float, default=1.2)
+    p_ms.add_argument("--validated-output", default="")
+    p_ms.add_argument("--json-only", action="store_true", default=True)
+    p_ms.set_defaults(func=cmd_merge_scripts)
+
     p_qc = sub.add_parser("query-cuts")
     p_qc.add_argument("--scene-cuts", required=True)
     p_qc.add_argument("--start", default="0")
@@ -528,9 +1578,67 @@ def main() -> None:
 
     p_si = sub.add_parser("slice-ids")
     p_si.add_argument("--script", required=True)
-    p_si.add_argument("--ids", required=True, help="Comma-separated IDs or ranges (e.g. 18-23,36,62)")
+    p_si.add_argument("--ids", required=True)
     p_si.add_argument("--output", default="")
     p_si.set_defaults(func=cmd_slice_ids)
+
+    p_rs = sub.add_parser("run-state")
+    p_rs.add_argument("action", choices=["show", "save"])
+    p_rs.add_argument("--path", required=True)
+    p_rs.add_argument("--phase", default="")
+    p_rs.add_argument("--work-dir", default="")
+    p_rs.add_argument("--video", action="append", default=[])
+    p_rs.add_argument("--subtitles", default="")
+    p_rs.add_argument("--plot-analysis", default="")
+    p_rs.add_argument("--packaging", default="")
+    p_rs.add_argument("--narration-copy", default="")
+    p_rs.add_argument("--visual-notes", default="")
+    p_rs.add_argument("--scene-cuts", default="")
+    p_rs.add_argument("--exclude-ranges", default="")
+    p_rs.add_argument("--series-profile", default="")
+    p_rs.add_argument("--set", dest="set_kv", action="append", default=[])
+    p_rs.set_defaults(func=cmd_run_state)
+
+    p_sp = sub.add_parser("series-profile")
+    p_sp.add_argument("action", choices=["show", "save"])
+    p_sp.add_argument("--path", required=True)
+    p_sp.add_argument("--from-manifest", default="")
+    p_sp.add_argument("--set", dest="set_kv", action="append", default=[])
+    p_sp.set_defaults(func=cmd_series_profile)
+
+    p_se = sub.add_parser("split-episode")
+    p_se.add_argument("--subtitles", required=True)
+    p_se.add_argument("--midpoint", default="")
+    p_se.add_argument("--cut-points", default="")
+    p_se.add_argument("--shards", type=int, default=0)
+    p_se.add_argument("--output-dir", required=True)
+    p_se.add_argument("--copy", default="")
+    p_se.add_argument("--copy-split-line", type=int, default=0)
+    p_se.add_argument("--copy-split-lines", default="")
+    p_se.add_argument("--scene-cuts", default="")
+    p_se.add_argument("--plot-analysis", default="")
+    p_se.add_argument("--read-buffer", type=float, default=15.0)
+    p_se.set_defaults(func=cmd_split_episode)
+
+    p_sv = sub.add_parser("slice-verify")
+    p_sv.add_argument("--script", required=True)
+    p_sv.add_argument("--sheets-dir", required=True)
+    p_sv.add_argument("--output-dir", required=True)
+    p_sv.add_argument("--max-sheets-per-shard", type=int, default=6)
+    p_sv.add_argument("--max-workers", type=int, default=6)
+    p_sv.add_argument("--soft-max-sheets", type=int, default=8)
+    p_sv.add_argument("--clips-per-sheet", type=int, default=6)
+    p_sv.set_defaults(func=cmd_slice_verify)
+
+    p_av = sub.add_parser("assemble-vf-report")
+    p_av.add_argument("--parts", nargs="*", default=[])
+    p_av.add_argument("--prev-report", default="")
+    p_av.add_argument("--id-map", default="")
+    p_av.add_argument("--recheck", nargs="*", default=[])
+    p_av.add_argument("--script", default="")
+    p_av.add_argument("--exclude-ranges", default="")
+    p_av.add_argument("--output", required=True)
+    p_av.set_defaults(func=cmd_assemble_vf_report)
 
     args = parser.parse_args()
     try:

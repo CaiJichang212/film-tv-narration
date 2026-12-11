@@ -29,10 +29,13 @@ Distilled directly from NarratoAI's `app/services/prompts/film_tv_narration/` mo
 **Goal**: After Stage 2 plot analysis (and before Stage 3 copywriting), read `<work_dir>/plot_analysis.md`, `<work_dir>/visual_notes.md`, and `references/packaging-methodology.md` (do **not** load full raw subtitles or contact-sheet images) to produce a high-CTR, anti-clickbait packaging plan at `<work_dir>/packaging.md`.
 
 **Rules**:
-- Treat **Title + Thumbnail** as one cooperative promise: cover delivers a 0.5-second visual/emotional spike (`4–10` Chinese chars), while title delivers logical contrast, stakes, and SEO keywords (`《drama_name》`). Keep title-vs-cover bigram overlap `<= 45%`.
-- Respect platform truncation rules (`target_platform`, default `bilibili`: total `<= 40` chars, sweet spot `22–34` chars, golden front `15` chars with zero bloated `【XX深度解说】` prefix).
-- Separate twists into `keep_secret` (forbidden in title/cover) vs `tease_outcome` (usable as curiosity gap without revealing the *how/why*).
-- Never use cheap marketing-account clickbait (`震惊`, `必看神作`, `全网疯传`, `不看后悔`, etc.) or curiosity-diluting conjunctions (`并且`, `以及`).
+- **Do NOT read `_worker_tools.py` or `packaging_linter.py` source code** (wastes ~7k input tokens). Follow the inlined Linter Hard-Rules Quick Reference below:
+  1. `Drama Name` 必须填纯净主剧名（如 `第二个信号`，不要拼 `第2集` / `S02E02` / 英文副标题；Linter 会自动剥离后缀但保持纯净最稳妥），且标题必须包含该核心剧名。
+  2. 平台字数红线：`bilibili` 标题 `≤40` 字（黄金 `20–35` 字，前 `15` 字生死线含数字/强冲突/情绪词，禁止 `≥8` 字冗余 `【...】` 开头）；`youtube` `≤38` 汉字/`≤70` 英文；`douyin` `≤30` 字；`xiaohongshu` `≤22` 字。
+  3. 封面短文案：`4–10` 字（硬上限 `≤14` 字，`youtube/douyin/xhs` 硬上限 `≤12` 字），只打 0.5 秒情绪/视觉暴击。
+  4. 标题 × 封面互补：二元组重合率必须 `≤45%`（`>65%` 直接报 Error），禁止把标题关键词原样复读到封面上。
+  5. 严禁廉价营销号词（`震惊`/`惊呆了`/`全网疯传`/`不看后悔`/`千万别错过`/`必看神作`/`转发收藏` 等）与稀释连词（`并且`/`以及`/`与此同时`/`而且还`）。
+  6. 严格隔离 `keep_secret` 剧透红线词（标题与封面均不得出现）与 `tease_outcome`（可用于制造悬念缺口）。
 - Output strictly these 6 Markdown sections to `<work_dir>/packaging.md`:
   1. `## Selected Packaging` (pre-populated with Top 1 recommendation, updated after Checkpoint 1 user choice):
      - `- Target Platform: <bilibili|youtube|douyin|xiaohongshu>`
@@ -82,7 +85,14 @@ Distilled directly from NarratoAI's `app/services/prompts/film_tv_narration/` mo
   1. Clearly separate fictional drama codenames/organizations from real-world cases (never conflate them);
   2. Cite only official public disclosures (approved pseudonyms and legal outcomes) with **zero actionable tradecraft or illicit operational details**;
   3. Anchor educational takeaways to applicable public statutes/hotlines (e.g., statutory reporting duties and public safety hotlines).
-- **Target Length & Anti-Rewrite Rule**: `narration_word_count ± 7%` (CJK counted by non-whitespace chars; other languages by words). **Never** scan or execute `<PLUGIN_DIR>` CLI binaries inside the sandbox (that triggers sandbox errors); instead run the workspace-local zero-dep helper `python3 <work_dir>/_worker_tools.py audit-copy --copy <work_dir>/narration_copy.txt --packaging <work_dir>/packaging.md --target-chars <N> ...` once (if present; confirm `hook_audit.total_score >= 70`), or let Coordinator run `audit-copy`. If the first draft is already inside `target ± 7%` with zero rule violations and `hook_audit.passed == true`, **do NOT rewrite** to chase the exact center; allow **at most 1 localized `edit_file` pass**—never perform repeated full-file `write_file` rewrites.
+- **Rigid Paragraph Word-Count Budget & Anti-Rewrite Rule**:
+  - Target length: `narration_word_count ± 7%` (CJK counted by non-whitespace chars; other languages by words).
+  - **First-Draft Paragraph Budget (Prevents +40%–50% Overshoot)**: Before writing, budget the first draft to **`0.95 × T`** across **15–16 concise paragraphs** so it lands inside `T ± 7%` on the first pass:
+    - 冷开场 Hook（第 1 段）：约 **`0.06 × T`**（如 `T=4,000` 时约 `240` 字）；
+    - 主体推进（13–14 段）：每段约 **`0.065 × T`**（如 `T=4,000` 时每段约 `240–260` 字，**单段硬上限 `≤ 300` 字**）；
+    - 悬念收尾（末段）：约 **`0.05 × T`**（如 `T=4,000` 时约 `200` 字）。
+    - Never over-write a 5,500–6,000 char draft and trim it down later; tighten each paragraph as you write.
+  - **Never** scan or execute `<PLUGIN_DIR>` CLI binaries inside the sandbox (that triggers sandbox errors); instead run the workspace-local zero-dep helper `python3 <work_dir>/_worker_tools.py audit-copy --copy <work_dir>/narration_copy.txt --packaging <work_dir>/packaging.md --target-chars <N> ...` once (confirm `hook_audit.total_score >= 70`), or let Coordinator run `audit-copy`. If the first draft is already inside `target ± 7%` with zero rule violations and `hook_audit.passed == true`, **do NOT rewrite** to chase the exact center; allow **at most 1 localized `edit_file` pass**—never perform repeated full-file `write_file` rewrites.
 - Output **only** the narration prose.
 
 ---

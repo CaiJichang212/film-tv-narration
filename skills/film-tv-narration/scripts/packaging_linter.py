@@ -135,6 +135,24 @@ def _strip_brackets(text: str) -> str:
     return re.sub(r"[《》【】\[\]()（）「」『』<>]", "", text)
 
 
+def normalize_core_drama_name(drama_name: str) -> str:
+    """Extract core drama title by stripping episode tags (第N集, S02E02, EP01) and parenthesized subtitles."""
+    raw = str(drama_name or "").strip().strip("《》")
+    if not raw:
+        return ""
+    cleaned = re.sub(r"[（(][^）)]*[）)]", " ", raw)
+    cleaned = re.sub(
+        r"(?:第\s*\d+\s*[季集部期话回]|S\d+E\d+|EP?\s*\d+|Season\s*\d+)",
+        " ",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"[\s\-—–:：/|]+$", "", cleaned)
+    cleaned = re.sub(r"^[\s\-—–:：/|]+", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned or raw
+
+
 def _extract_tokens(text: str, *, exclude_text: str = "") -> Set[str]:
     """Extract distinctive CJK 2-grams and >=2-char alphanumeric tokens for overlap/alignment checks."""
     cleaned = str(text or "")
@@ -365,13 +383,15 @@ def lint_packaging(
     if spoiler_hits:
         errors.append(f"标题/封面命中剧透红线词（keep_secret）: {spoiler_hits}")
 
-    # 5. SEO drama name check
+    # 5. SEO drama name check (with smart core-name normalization)
     seo_drama_present: Optional[bool] = None
+    core_drama_name = normalize_core_drama_name(drama_name) if drama_name else ""
     if drama_name and drama_name.strip():
         dn = drama_name.strip()
-        seo_drama_present = dn in clean_title
+        seo_drama_present = (dn in clean_title) or (bool(core_drama_name) and core_drama_name in clean_title)
         if not seo_drama_present:
-            warnings.append(f"标题未包含精确作品名「{dn}」，可能损失平台搜索与长尾推荐流量")
+            disp_dn = core_drama_name or dn
+            warnings.append(f"标题未包含精确作品名「{disp_dn}」，可能损失平台搜索与长尾推荐流量")
 
     # 6. Title x Thumbnail complementarity & length check (yt-package / title.py style)
     thumb_len = len(re.sub(r"\s+", "", clean_thumb))
@@ -380,6 +400,7 @@ def lint_packaging(
     thumb_ideal_max = rules["thumb_ideal_max"] if thumb_cjk_heavy else rules.get("thumb_ascii_ideal_max", 20)
     overlap_ratio = 0.0
     overlap_tokens: List[str] = []
+    excl_drama = f"{drama_name} {core_drama_name}".strip()
     if clean_thumb:
         if thumb_len > thumb_hard_max:
             errors.append(f"封面文案 {thumb_len} 字过长（上限 ≤{thumb_hard_max} 字，手机小图无法 0.5 秒看清）")
@@ -387,8 +408,8 @@ def lint_packaging(
             warnings.append(
                 f"封面文案 {thumb_len} 字不在黄金区间（推荐 {rules['thumb_ideal_min']}–{thumb_ideal_max} 字）"
             )
-        t_toks = _extract_tokens(clean_title, exclude_text=drama_name)
-        th_toks = _extract_tokens(clean_thumb, exclude_text=drama_name)
+        t_toks = _extract_tokens(clean_title, exclude_text=excl_drama)
+        th_toks = _extract_tokens(clean_thumb, exclude_text=excl_drama)
         if th_toks:
             shared = sorted(t_toks & th_toks)
             overlap_tokens = shared
@@ -416,6 +437,7 @@ def lint_packaging(
         "title_thumb_overlap_ratio": overlap_ratio,
         "overlap_tokens": overlap_tokens,
         "seo_drama_present": seo_drama_present,
+        "core_drama_name": core_drama_name,
         "errors": errors,
         "warnings": warnings,
     }

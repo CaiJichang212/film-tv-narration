@@ -21,7 +21,9 @@ film-narration <subcommand> [args...]
 "<PLUGIN_DIR>/bin/film-narration" <subcommand> [args...]
 ```
 
-> **macOS Sandbox & Zero-Approval Worker Tools Note**: Inside Antigravity's macOS sandbox, `uv run` may panic in `SystemConfiguration` (`exit 101`) and direct execution under `.gemini/config/plugins/` requires `BypassSandbox: true`. To minimize approval prompts, use compound CLI flags (`stage1-prep --raw-subtitles`, `merge-scripts --verify-output-dir --slice-output-dir`, `render --save-series-profile`) and let sandboxed workers (`copywriter`, `sm-part-*`) call the zero-dependency `<work_dir>/_worker_tools.py` auto-emitted by `stage1-prep` (`audit-copy`, `check-shard`, `query-cuts`, `slice-ids`) with zero approval delay. See [references/troubleshooting-and-best-practices.md](./references/troubleshooting-and-best-practices.md) for the full operational playbook.
+> **macOS Sandbox Zero-Friction Tiered Execution (`_worker_tools.py` v2.2.0 + Bare `film-narration`)**:
+> - **Tier 1 — Zero-Approval Pure-Stdlib Workspace Helper (`python3 <work_dir>/_worker_tools.py <subcmd>`)**: Run `audit-copy`, `lint-packaging`, `check-shard`, `query-cuts`, `slice-ids`, `run-state`, `series-profile`, `split-episode`, `slice-verify`, `assemble-vf-report`, `validate-script --no-probe`, and `merge-scripts --json-only` directly inside the macOS sandbox with zero `BypassSandbox` prompts. (`stage1-prep`, `run-state save`, and `split-episode` automatically version-sync `<work_dir>/_worker_tools.py`.)
+> - **Tier 2 — Heavy Media / Network / `.venv` Commands (Bare `film-narration <subcmd>`)**: Only `stage1-prep`, `extract-frames`, `verify-frames`, `batch-recheck-sheets`, `plan-recheck --extract`, `apply-patches --verify-output-dir`, `render`, `stage5-qa`, and `voice-config` need `film-narration`. Always invoke them with the bare prefix `film-narration <subcmd> ...` (never full absolute paths, never chained with `;` or `&&`) so a single "Always Allow" approval generalizes across the whole session. See [references/troubleshooting-and-best-practices.md](./references/troubleshooting-and-best-practices.md) for the full operational playbook.
 
 Store intermediate files for a run (combined subtitles, plot analysis, narration copy, clip JSON, sampled keyframes, rendered clips) in a dedicated working directory (e.g. `<output_dir>/work_<timestamp>/`).
 
@@ -99,9 +101,9 @@ Run `voice-config show` to check the active TTS engine:
    - If the user provides annotated screenshots (`第X集标注/`), compress them via `compress-images` and inspect across lightweight parallel visual shards (`≤ 6–8` compact JPEGs per worker, no full subtitle dump) into `<work_dir>/tradecraft_visual_details.md`, then dispatch `copywriter-v2` to weave those verified details into the user's edited base copy.
 3. **Human Checkpoint 2 & Mandatory Phase A → Phase B Handoff Gate**:
    - Present `<work_dir>/narration_copy.txt` (or enriched `v2`) and `audit-copy` summary (including `hook_audit` score) to the user for review.
-   - **Hard Context Hygiene Gate (`> 80k` tokens or `> 100` expected clips)**: At Checkpoint 2, automatically persist `<work_dir>/run_state.json`:
+   - **Hard Context Hygiene Gate (`> 80k` tokens or `> 100` expected clips)**: At Checkpoint 2, automatically persist `<work_dir>/run_state.json` (which also auto-renders `<work_dir>/phase_b_handoff.md` in the same zero-approval step via `python3 <work_dir>/_worker_tools.py run-state save ...` or `film-narration run-state save ...`):
      ```bash
-     film-narration run-state save \
+     python3 <work_dir>/_worker_tools.py run-state save \
        --path <work_dir>/run_state.json \
        --phase phase_a_complete \
        --work-dir <work_dir> \
@@ -115,7 +117,7 @@ Run `voice-config show` to check the active TTS engine:
        --exclude-ranges "<intro/outro ranges>" \
        [--series-profile <series_profile.json>]
      ```
-     and include a copy-ready **Phase B (Stage 4–5) fresh-session handoff prompt** (`film-narration run-state show --path <work_dir>/run_state.json`) at the bottom of Checkpoint 2 so long episodes never bloat past `120k` tokens or trigger cache misses.
+     and include the copy-ready **Phase B (Stage 4–5) fresh-session handoff prompt** from `<work_dir>/phase_b_handoff.md` at the bottom of Checkpoint 2 so long episodes never bloat past `120k` tokens or trigger cache misses.
 
 ### Stage 4: Script Matching, Deterministic Validation & Mandatory Visual Scene Verification (`Gemini 4 Neon (Medium)` + `Gemini 4 Hydrogen (Medium)` + `Gemini 4 Neon (Low)`)
 > **Stage 4 Speed & Context Hygiene Rules**:
@@ -174,7 +176,7 @@ Run `voice-config show` to check the active TTS engine:
      ```
 4. **Stage 4C — One-Round Zero-Image Mismatch Fix & Re-Verification Loop (only if `mismatched_count > 0`)**:
    - **Never read `recheck_sheets` or `verify_sheets_recheck` images in the Coordinator**.
-   - Auto-cluster all mismatches with adaptive **`0.5s`/`0.75s`/`1.5s`** intervals (auto-tightening pad to `≤ 8s` on `0.5s` windows), `locked_neighbors`, **`adjustable_neighbors`** (flexible adjacent `OST=0` clips with slack for coordinated 1-round shifts), exact `free_gaps`, and **FFD bin-packed** `recheck_shard_1..N.json` (capped at `--max-workers 6`), AND extract all micro-window JPEGs in **one CLI call**:
+   - Auto-cluster all mismatches with adaptive **`0.5s`/`0.75s`/`1.5s`** intervals (auto-tightening pad to `≤ 8s` on `0.5s` and `≤ 10s` on `≤ 1.0s` windows), `locked_neighbors`, **`adjustable_neighbors`** (flexible adjacent `OST=0` clips with slack for coordinated 1-round shifts), exact `free_gaps`, **`--custom-window <id>:<start>-<end>`** (for cross-act cold-open Hook mismatches instead of blind local expansion), and **LPT bin-packed** `recheck_shard_1..N.json` (capped at `--max-workers 6`, spread `≤ 2` sheets), AND extract all micro-window JPEGs in **one CLI call**:
      ```bash
      film-narration plan-recheck \
        --script <work_dir>/script_validated.json \
@@ -183,6 +185,7 @@ Run `voice-config show` to check the active TTS engine:
        --scene-cuts <work_dir>/scene_cuts.txt \
        --subtitles <work_dir>/combined_subtitles.txt \
        --exclude-ranges "<ranges>" \
+       [--custom-window 3:00:19:25-00:19:50] \
        --max-workers 6 \
        --output-dir <work_dir>/recheck_sheets \
        --extract --compact

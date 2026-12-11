@@ -285,6 +285,84 @@ def _resolve_validation_voice_rate(explicit_rate: float = 0.0) -> float:
     return DEFAULT_VALIDATION_VOICE_RATE
 
 
+CAMEO_CREDIT_RE = re.compile(r"(感谢.{0,12}客串|特别出演|友情出演|友情客串|下集预告|本剧纯属虚构)")
+
+
+def _flatten_term_args(raw: Any) -> List[str]:
+    """Flatten nargs='+' or comma/Chinese-comma/whitespace-delimited term arguments."""
+    if not raw:
+        return []
+    items = [raw] if isinstance(raw, str) else list(raw)
+    out: List[str] = []
+    for entry in items:
+        for tok in re.split(r"[,，\s]+", str(entry or "").strip()):
+            tok = tok.strip()
+            if tok and tok not in out:
+                out.append(tok)
+    return out
+
+
+def _detect_cameo_soft_exclude_ranges(subtitle_text: str, pad_ms: int = 2000) -> List[Dict[str, Any]]:
+    """Scan subtitles for cameo/credit/preview lines and return buffered soft-exclude intervals."""
+    ts_re = re.compile(r"(\d{2}:\d{2}:\d{2}[,.]\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}[,.]\d{3})")
+    vid_re = re.compile(r"^#\s*视频\s*(\d+)\s*:")
+    cur_vid = 1
+    raw_hits: List[Tuple[int, int, int, str]] = []
+    lines = str(subtitle_text or "").splitlines()
+    i = 0
+    while i < len(lines):
+        s = lines[i].strip()
+        mv = vid_re.match(s)
+        if mv:
+            cur_vid = int(mv.group(1))
+            i += 1
+            continue
+        mt = ts_re.search(s)
+        if mt:
+            s_ms = int(round(_parse_time_arg_to_seconds(mt.group(1)) * 1000))
+            e_ms = int(round(_parse_time_arg_to_seconds(mt.group(2)) * 1000))
+            text_lines: List[str] = []
+            i += 1
+            while i < len(lines):
+                nxt = lines[i].strip()
+                if not nxt or vid_re.match(nxt) or ts_re.search(nxt):
+                    break
+                if nxt.isdigit() and i + 1 < len(lines) and ts_re.search(lines[i + 1]):
+                    break
+                text_lines.append(nxt)
+                i += 1
+            cue_text = " ".join(text_lines).strip()
+            if cue_text and CAMEO_CREDIT_RE.search(cue_text):
+                raw_hits.append((cur_vid, max(0, s_ms - pad_ms), e_ms + pad_ms, cue_text))
+            continue
+        i += 1
+
+    if not raw_hits:
+        return []
+    raw_hits.sort(key=lambda x: (x[0], x[1], x[2]))
+    merged: List[Dict[str, Any]] = []
+    for vid, s_ms, e_ms, txt in raw_hits:
+        if merged and merged[-1]["video_id"] == vid and s_ms <= merged[-1]["end_ms"]:
+            merged[-1]["end_ms"] = max(merged[-1]["end_ms"], e_ms)
+            merged[-1]["end_sec"] = round(merged[-1]["end_ms"] / 1000.0, 2)
+            merged[-1]["range"] = f"{ms_to_timestamp(merged[-1]['start_ms'])}-{ms_to_timestamp(merged[-1]['end_ms'])}"
+            if txt not in merged[-1]["matched_text"]:
+                merged[-1]["matched_text"] += f" / {txt}"
+        else:
+            merged.append(
+                {
+                    "video_id": vid,
+                    "start_ms": s_ms,
+                    "end_ms": e_ms,
+                    "start_sec": round(s_ms / 1000.0, 2),
+                    "end_sec": round(e_ms / 1000.0, 2),
+                    "range": f"{ms_to_timestamp(s_ms)}-{ms_to_timestamp(e_ms)}",
+                    "matched_text": txt[:80],
+                }
+            )
+    return merged
+
+
 def _validate_and_save_script(
     items: List[Dict[str, Any]],
     *,
@@ -325,6 +403,22 @@ def _validate_and_save_script(
 
     is_valid = bool(result.valid)
     errors = list(result.errors)
+    warnings = list(result.warnings)
+
+    cameo_ranges = _detect_cameo_soft_exclude_ranges(subtitle_text)
+    if cameo_ranges:
+        for item in result.items:
+            try:
+                s_ms, e_ms, canon_ts = parse_script_timestamp_range(item.get("timestamp", ""))
+                vid = int(item.get("video_id", 1) or 1)
+                cid = int(item.get("_id", 0))
+            except Exception:
+                continue
+            for cr in cameo_ranges:
+                if cr["video_id"] == vid and s_ms < cr["end_ms"] and e_ms > cr["start_ms"]:
+                    warnings.append(
+                        f"CAMEO_CREDIT_OVERLAP: 片段 _id={cid} ({canon_ts}) 重叠客串/致谢/预告软排除区间 ({cr['range']}: {cr['matched_text']})"
+                    )
     narration_copy_audit: Optional[Dict[str, Any]] = None
     if narration_copy_path:
         copy_path = Path(narration_copy_path).expanduser().resolve()
@@ -366,10 +460,11 @@ def _validate_and_save_script(
     payload: Dict[str, Any] = {
         "valid": is_valid,
         "errors": errors,
-        "warnings": list(result.warnings),
+        "warnings": warnings,
         "item_count": len(result.items),
         "estimated_total_seconds": round(total_ms / 1000.0, 2),
         "estimated_ost_ratio_percent": round((ost1_ms / total_ms) * 100.0, 1) if total_ms > 0 else 0.0,
+        "soft_exclude_ranges": cameo_ranges,
         "output": saved_output,
         "_normalized_items": result.items,
     }
@@ -863,6 +958,10 @@ def cmd_split_episode(args: argparse.Namespace) -> None:
 
     raw_sub = sub_path.read_text(encoding="utf-8")
     header_lines, parsed_blocks = _parse_subtitle_header_and_blocks(raw_sub)
+    soft_exclude_ranges = _detect_cameo_soft_exclude_ranges(raw_sub)
+    _emit_worker_tools(out_dir)
+    if (out_dir.parent / "_worker_tools.py").exists():
+        _emit_worker_tools(out_dir.parent)
 
     raw_copy = ""
     total_copy_chars = 0
@@ -967,6 +1066,11 @@ def cmd_split_episode(args: argparse.Namespace) -> None:
         w_start_str = ms_to_timestamp(cut_points_ms[k - 1]) if k > 0 else "00:00:00,000"
         w_end_str = ms_to_timestamp(cut_points_ms[k]) if k < len(cut_points_ms) else "END"
         note = f"# Write range: {w_start_str}-{w_end_str} (includes +/-{read_buffer_sec:.0f}s read-only context buffer)\n" if buf_ms > 0 else ""
+        w_lo_ms = cut_points_ms[k - 1] if k > 0 else 0
+        w_hi_ms = cut_points_ms[k] if k < len(cut_points_ms) else 10**12
+        shard_soft = [r for r in soft_exclude_ranges if r["start_ms"] < w_hi_ms and r["end_ms"] > w_lo_ms]
+        if shard_soft:
+            note += "# Soft exclude (cameo/credits): " + ", ".join(r["range"] for r in shard_soft) + "\n"
         body = "\n\n".join(sub_buckets[k])
         sp.write_text(prefix + note + ("\n" if note and body else "") + body + ("\n" if body else ""), encoding="utf-8")
         sub_paths.append(sp)
@@ -993,6 +1097,8 @@ def cmd_split_episode(args: argparse.Namespace) -> None:
         w_end_s = round(cut_points_sec[k], 2) if k < len(cut_points_sec) else None
         w_start_ts = ms_to_timestamp(cut_points_ms[k - 1]) if k > 0 else "00:00:00,000"
         w_end_ts = ms_to_timestamp(cut_points_ms[k]) if k < len(cut_points_ms) else "END"
+        w_lo_ms = cut_points_ms[k - 1] if k > 0 else 0
+        w_hi_ms = cut_points_ms[k] if k < len(cut_points_ms) else 10**12
         entry: Dict[str, Any] = {
             "shard_id": k + 1,
             "start_seconds": w_start_s,
@@ -1002,6 +1108,7 @@ def cmd_split_episode(args: argparse.Namespace) -> None:
             "subtitles_path": str(sub_paths[k]),
             "subtitle_blocks": core_block_counts[k],
             "buffered_subtitle_blocks": len(sub_buckets[k]),
+            "soft_exclude_ranges": [r for r in soft_exclude_ranges if r["start_ms"] < w_hi_ms and r["end_ms"] > w_lo_ms],
         }
         if copy_paths:
             entry["copy_path"] = str(copy_paths[k])
@@ -1018,6 +1125,7 @@ def cmd_split_episode(args: argparse.Namespace) -> None:
         "read_buffer_seconds": read_buffer_sec,
         "cut_points_seconds": [round(s, 2) for s in cut_points_sec],
         "total_subtitle_blocks": len(parsed_blocks),
+        "soft_exclude_ranges": soft_exclude_ranges,
         "shards": shards_meta,
     }
     if shard_count == 2:
@@ -1117,10 +1225,35 @@ def cmd_merge_scripts(args: argparse.Namespace) -> None:
                 sheets_dir=vf_dir,
                 out_dir=Path(slice_out).expanduser().resolve(),
                 max_sheets_per_shard=int(getattr(args, "max_sheets_per_shard", 6) or 6),
+                max_workers=int(getattr(args, "max_workers", 6) or 0),
+                soft_max_sheets=int(getattr(args, "soft_max_sheets", 8) or 8),
                 clips_per_sheet=6,
             )
 
     _emit(payload)
+
+
+def _compute_elastic_shard_count(
+    total_sheets: int,
+    max_sheets: int = 6,
+    max_workers: int = 6,
+    soft_max_sheets: int = 8,
+) -> int:
+    """Elastic concurrency shard count: pack <= max_workers * soft_max_sheets into 1 batch of <= max_workers."""
+    total = max(1, int(total_sheets))
+    hard_cap = max(1, int(max_sheets))
+    workers = max(0, int(max_workers))
+    soft_cap = max(hard_cap, int(soft_max_sheets))
+    base_shards = (total + hard_cap - 1) // hard_cap
+    if workers <= 0:
+        return base_shards
+    if total <= workers * soft_cap:
+        return min(workers, base_shards)
+    batches = (total + workers * soft_cap - 1) // (workers * soft_cap)
+    min_shards = (total + soft_cap - 1) // soft_cap
+    rem = min_shards % batches
+    balanced = min_shards if rem == 0 else min_shards + (batches - rem)
+    return min(batches * workers, balanced)
 
 
 def _slice_verify_sheets(
@@ -1130,11 +1263,15 @@ def _slice_verify_sheets(
     sheets_dir: Path,
     out_dir: Path,
     max_sheets_per_shard: int = 6,
+    max_workers: int = 6,
+    soft_max_sheets: int = 8,
     clips_per_sheet: int = 6,
 ) -> Dict[str, Any]:
     """Partition verify-frames sheets into balanced worker shards using verify_manifest.json as source of truth."""
     out_dir.mkdir(parents=True, exist_ok=True)
     max_sheets = max(1, int(max_sheets_per_shard))
+    max_workers_eff = max(0, int(max_workers))
+    soft_max_eff = max(max_sheets, int(soft_max_sheets))
     clips_per_sheet = max(1, int(clips_per_sheet))
     by_id = {int(c.get("_id", i)): c for i, c in enumerate(script_items, start=1)}
 
@@ -1161,7 +1298,7 @@ def _slice_verify_sheets(
     shards: List[Dict[str, Any]] = []
     if sheet_entries:
         total_sheets = len(sheet_entries)
-        shard_count = (total_sheets + max_sheets - 1) // max_sheets
+        shard_count = _compute_elastic_shard_count(total_sheets, max_sheets, max_workers_eff, soft_max_eff)
         base_size = total_sheets // shard_count
         extra = total_sheets % shard_count
         cursor = 0
@@ -1222,7 +1359,7 @@ def _slice_verify_sheets(
         raise FileNotFoundError(f"No verify_sheet_* images found in {sheets_dir}")
 
     total_sheets = len(sheet_files)
-    shard_count = (total_sheets + max_sheets - 1) // max_sheets
+    shard_count = _compute_elastic_shard_count(total_sheets, max_sheets, max_workers_eff, soft_max_eff)
     base_size = total_sheets // shard_count
     extra = total_sheets % shard_count
     cursor = 0
@@ -1278,6 +1415,8 @@ def cmd_slice_verify(args: argparse.Namespace) -> None:
         sheets_dir=sheets_dir,
         out_dir=Path(args.output_dir).expanduser().resolve(),
         max_sheets_per_shard=int(args.max_sheets_per_shard),
+        max_workers=int(getattr(args, "max_workers", 6) or 0),
+        soft_max_sheets=int(getattr(args, "soft_max_sheets", 8) or 8),
         clips_per_sheet=int(args.clips_per_sheet),
     )
     _emit({"status": "ok", **result})
@@ -1531,14 +1670,78 @@ def _extract_mismatched_ids_from_report(report_path: Path) -> List[int]:
     return sorted(set(ids))
 
 
+def _parse_custom_windows_arg(raw_list: Sequence[str]) -> Dict[int, Tuple[float, float]]:
+    """Parse repeatable --custom-window <id>:<start>-<end> (supports comma-separated IDs and HH:MM:SS or seconds)."""
+    overrides: Dict[int, Tuple[float, float]] = {}
+    for entry in raw_list or []:
+        s = str(entry or "").strip()
+        if not s or ":" not in s:
+            continue
+        id_part, range_part = s.split(":", 1)
+        if "-" not in range_part:
+            raise ValueError(f"Invalid --custom-window range (expected <id>:<start>-<end>): {entry}")
+        a, b = range_part.split("-", 1)
+        start_s = _parse_time_arg_to_seconds(a)
+        end_s = _parse_time_arg_to_seconds(b)
+        if end_s <= start_s:
+            raise ValueError(f"Invalid --custom-window (end <= start): {entry}")
+        for tok in id_part.split(","):
+            tok = tok.strip()
+            if tok:
+                overrides[int(tok)] = (round(max(0.0, start_s), 2), round(end_s, 2))
+    return overrides
+
+
+def _pack_windows_lpt(
+    windows_spec: Sequence[Dict[str, Any]],
+    *,
+    max_sheets: int = 8,
+    max_workers: int = 6,
+) -> List[List[Dict[str, Any]]]:
+    """Longest Processing Time (LPT) balanced bin-packing into <= max_workers bins."""
+    if not windows_spec:
+        return []
+    ordered = sorted(
+        windows_spec,
+        key=lambda w: (-int(w.get("sheet_count", w.get("estimated_sheets", 1))), float(w.get("start", 0.0))),
+    )
+    total_sheets = sum(int(w.get("sheet_count", w.get("estimated_sheets", 1))) for w in ordered)
+    cap_k = min(max_workers, len(ordered)) if max_workers > 0 else len(ordered)
+    min_k = max(1, (total_sheets + max_sheets - 1) // max_sheets)
+    k = min(cap_k, min_k)
+
+    def _run_lpt(num_bins: int) -> Tuple[List[List[Dict[str, Any]]], List[int]]:
+        bins: List[List[Dict[str, Any]]] = [[] for _ in range(num_bins)]
+        loads = [0] * num_bins
+        for w in ordered:
+            w_sh = int(w.get("sheet_count", w.get("estimated_sheets", 1)))
+            target = min(range(num_bins), key=lambda i: (loads[i], len(bins[i]), i))
+            bins[target].append(w)
+            loads[target] += w_sh
+        return bins, loads
+
+    bins, loads = _run_lpt(k)
+    while k < cap_k and max(loads) > max_sheets:
+        k += 1
+        bins, loads = _run_lpt(k)
+
+    non_empty = [b for b in bins if b]
+    for b in non_empty:
+        b.sort(key=lambda w: float(w.get("start", 0.0)))
+    non_empty.sort(key=lambda g: float(g[0].get("start", 0.0)) if g else 0.0)
+    return non_empty
+
+
 def cmd_plan_recheck(args: argparse.Namespace) -> None:
-    """Cluster mismatched clips, choose adaptive sampling intervals (0.5/0.75/1.5s), compute locked neighbors & free gaps, and shard for parallel vf-fix workers."""
+    """Cluster mismatched clips, choose adaptive sampling intervals (0.5/0.75/1.5s), compute locked neighbors & free gaps, and LPT-pack shards for parallel vf-fix workers."""
     script_path = Path(args.script).expanduser().resolve()
     if not script_path.exists():
         _emit({"status": "error", "message": f"Script file not found: {args.script}"}, exit_code=1)
     script_items = _extract_script_items(json.loads(script_path.read_text(encoding="utf-8")))
 
-    clip_ids_set = set()
+    custom_windows = _parse_custom_windows_arg(getattr(args, "custom_window", None) or [])
+
+    clip_ids_set = set(custom_windows.keys())
     if args.clip_ids:
         for tok in args.clip_ids.split(","):
             tok = tok.strip()
@@ -1567,12 +1770,31 @@ def cmd_plan_recheck(args: argparse.Namespace) -> None:
 
     by_id = {int(it.get("_id", 0)): it for it in script_items}
     target_records: List[tuple[float, float, int, float]] = []
+    custom_target_records: List[tuple[float, float, int, float]] = []
+    hook_window_warnings: List[Dict[str, Any]] = []
     for cid in sorted(clip_ids_set):
         it = by_id.get(cid)
         if not it:
             continue
-        s_ms, e_ms, _ = parse_script_timestamp_range(it.get("timestamp", ""))
-        target_records.append((s_ms / 1000.0, e_ms / 1000.0, cid, (e_ms - s_ms) / 1000.0))
+        s_ms, e_ms, canon_ts = parse_script_timestamp_range(it.get("timestamp", ""))
+        rec = (s_ms / 1000.0, e_ms / 1000.0, cid, (e_ms - s_ms) / 1000.0)
+        if cid in custom_windows:
+            custom_target_records.append(rec)
+        else:
+            target_records.append(rec)
+            if cid <= 5 or bool(it.get("hook_clip", False)):
+                hook_window_warnings.append(
+                    {
+                        "_id": cid,
+                        "original_timestamp": canon_ts,
+                        "reason": "opening_hook_zone_without_custom_window",
+                        "message": (
+                            f"clip _id={cid} 位于冷开场 Hook 区（<=5 或 hook_clip）且未指定 --custom-window；"
+                            f"若为跨幕倒叙镜头，请先依据 plot_analysis.md 锚定真实剧情时间戳并传入 "
+                            f"--custom-window {cid}:<start>-<end>，避免在错位点 {canon_ts} 盲目扩窗。"
+                        ),
+                    }
+                )
     target_records.sort(key=lambda x: (x[0], x[2]))
 
     pad_sec = max(2.0, float(args.pad))
@@ -1591,7 +1813,45 @@ def cmd_plan_recheck(args: argparse.Namespace) -> None:
 
     eff_voice_rate = _resolve_validation_voice_rate(float(getattr(args, "voice_rate", 0.0) or 0.0))
 
-    for idx, cluster in enumerate(clusters, start=1):
+    win_idx = 0
+    for rec in sorted(custom_target_records, key=lambda x: x[2]):
+        win_idx += 1
+        cid = rec[2]
+        c_start, c_end = custom_windows[cid]
+        if vid_duration > 0:
+            c_end = min(vid_duration, c_end)
+        win_span = max(1.0, c_end - c_start)
+        interval = 0.5 if rec[3] < 2.5 else (0.75 if rec[3] < 4.0 else 1.0)
+        win_name = f"win_{win_idx:02d}_custom_id_{cid}"
+        est_frames = int(win_span / interval) + 1
+        est_sheets = max(1, (est_frames + per_sheet - 1) // per_sheet)
+        windows_spec.append(
+            {
+                "name": win_name,
+                "clip_ids": [cid],
+                "start": c_start,
+                "end": c_end,
+                "interval": interval,
+                "estimated_sheets": est_sheets,
+                "custom_window": True,
+            }
+        )
+        ctx = _build_window_context(
+            win_name=win_name,
+            start_sec=c_start,
+            end_sec=c_end,
+            target_clip_ids=[cid],
+            script_items=script_items,
+            scene_cuts=scene_cuts,
+            exclude_ranges=ex_ranges,
+            voice_rate=eff_voice_rate,
+        )
+        ctx["interval"] = interval
+        ctx["custom_window"] = True
+        window_contexts[win_name] = ctx
+
+    for cluster in clusters:
+        win_idx += 1
         c_ids = [r[2] for r in cluster]
         win_start = max(0.0, round(cluster[0][0] - pad_sec, 2))
         win_end = round(cluster[-1][1] + pad_sec, 2)
@@ -1610,7 +1870,7 @@ def cmd_plan_recheck(args: argparse.Namespace) -> None:
         else:
             interval = 1.5
 
-        # Dynamically tighten pad to <=8s on 0.5s high-density windows to avoid 6-sheet single-clip explosions
+        # Dynamically tighten pad on high/medium-density windows (<=8s for 0.5s, <=10s for <=1.0s)
         if interval <= 0.5 and pad_sec > 8.0:
             tight_pad = 8.0
             win_start = max(0.0, round(cluster[0][0] - tight_pad, 2))
@@ -1618,8 +1878,15 @@ def cmd_plan_recheck(args: argparse.Namespace) -> None:
             if vid_duration > 0:
                 win_end = min(vid_duration, win_end)
             win_span = max(1.0, win_end - win_start)
+        elif interval <= 1.0 and pad_sec > 10.0:
+            tight_pad = 10.0
+            win_start = max(0.0, round(cluster[0][0] - tight_pad, 2))
+            win_end = round(cluster[-1][1] + tight_pad, 2)
+            if vid_duration > 0:
+                win_end = min(vid_duration, win_end)
+            win_span = max(1.0, win_end - win_start)
 
-        win_name = f"win_{idx:02d}_ids_{c_ids[0]}" if len(c_ids) == 1 else f"win_{idx:02d}_ids_{c_ids[0]}_{c_ids[-1]}"
+        win_name = f"win_{win_idx:02d}_ids_{c_ids[0]}" if len(c_ids) == 1 else f"win_{win_idx:02d}_ids_{c_ids[0]}_{c_ids[-1]}"
         est_frames = int(win_span / interval) + 1
         est_sheets = max(1, (est_frames + per_sheet - 1) // per_sheet)
         windows_spec.append(
@@ -1677,39 +1944,10 @@ def cmd_plan_recheck(args: argparse.Namespace) -> None:
         ctx_path.write_text(json.dumps(ctx, ensure_ascii=False, indent=2), encoding="utf-8")
         wspec["window_context"] = str(ctx_path)
 
-    # Shard windows into balanced worker bundles using First-Fit Decreasing (FFD) bin-packing
+    # Shard windows into balanced worker bundles using Longest Processing Time (LPT) bin-packing
     max_sheets = max(1, int(args.max_sheets_per_shard))
     max_workers_cap = max(0, int(getattr(args, "max_workers", 6) or 0))
-    bins: List[Tuple[int, List[Dict[str, Any]]]] = []
-    indexed_windows = sorted(
-        windows_spec,
-        key=lambda w: (-int(w.get("sheet_count", w.get("estimated_sheets", 1))), float(w.get("start", 0.0))),
-    )
-    for wspec in indexed_windows:
-        w_sheets = int(wspec.get("sheet_count", wspec.get("estimated_sheets", 1)))
-        placed = False
-        for b_idx, (b_sheets, b_list) in enumerate(bins):
-            if b_sheets + w_sheets <= max_sheets:
-                b_list.append(wspec)
-                bins[b_idx] = (b_sheets + w_sheets, b_list)
-                placed = True
-                break
-        if not placed:
-            bins.append((w_sheets, [wspec]))
-
-    # Enforce --max-workers cap by merging the two smallest bins iteratively
-    while max_workers_cap > 0 and len(bins) > max_workers_cap:
-        bins.sort(key=lambda b: b[0])
-        s0, l0 = bins.pop(0)
-        s1, l1 = bins.pop(0)
-        bins.append((s0 + s1, l0 + l1))
-
-    # Restore chronological order within each bin and across bins
-    shard_groups: List[List[Dict[str, Any]]] = []
-    for _bs, blist in bins:
-        blist.sort(key=lambda w: float(w.get("start", 0.0)))
-        shard_groups.append(blist)
-    shard_groups.sort(key=lambda g: float(g[0].get("start", 0.0)) if g else 0.0)
+    shard_groups = _pack_windows_lpt(windows_spec, max_sheets=max_sheets, max_workers=max_workers_cap)
 
     shards_out: List[Dict[str, Any]] = []
     for s_idx, grp in enumerate(shard_groups, start=1):
@@ -1744,36 +1982,38 @@ def cmd_plan_recheck(args: argparse.Namespace) -> None:
         "output_dir": str(out_dir),
         "windows_json": str(windows_json_path),
         "extracted": bool(getattr(args, "extract", False)),
-        "target_clip_count": len(target_records),
+        "target_clip_count": len(target_records) + len(custom_target_records),
         "window_count": len(windows_spec),
         "shard_count": len(shards_out),
+        "hook_window_warnings": hook_window_warnings,
         "windows": windows_spec,
         "shards": shards_out,
     }
     manifest_path = out_dir / "recheck_plan_manifest.json"
     manifest_path.write_text(json.dumps(plan_payload, ensure_ascii=False, indent=2), encoding="utf-8")
     if getattr(args, "compact", False):
-        _emit(
-            {
-                "status": "ok",
-                "output_dir": str(out_dir),
-                "windows_json": str(windows_json_path),
-                "manifest_path": str(manifest_path),
-                "extracted": plan_payload["extracted"],
-                "target_clip_count": plan_payload["target_clip_count"],
-                "window_count": plan_payload["window_count"],
-                "shard_count": plan_payload["shard_count"],
-                "shards": [
-                    {
-                        "shard_id": s["shard_id"],
-                        "shard_json": s["shard_json"],
-                        "clip_ids": s["clip_ids"],
-                        "sheet_count": s["sheet_count"],
-                    }
-                    for s in shards_out
-                ],
-            }
-        )
+        compact_out: Dict[str, Any] = {
+            "status": "ok",
+            "output_dir": str(out_dir),
+            "windows_json": str(windows_json_path),
+            "manifest_path": str(manifest_path),
+            "extracted": plan_payload["extracted"],
+            "target_clip_count": plan_payload["target_clip_count"],
+            "window_count": plan_payload["window_count"],
+            "shard_count": plan_payload["shard_count"],
+            "shards": [
+                {
+                    "shard_id": s["shard_id"],
+                    "shard_json": s["shard_json"],
+                    "clip_ids": s["clip_ids"],
+                    "sheet_count": s["sheet_count"],
+                }
+                for s in shards_out
+            ],
+        }
+        if hook_window_warnings:
+            compact_out["hook_window_warnings"] = hook_window_warnings
+        _emit(compact_out)
         return
     _emit({"manifest_path": str(manifest_path), **plan_payload})
 
@@ -2139,14 +2379,14 @@ def cmd_audit_copy(args: argparse.Namespace) -> None:
     ost_hits = [w for w in _OST_META_CLICHES if w in text]
     fw_hits = [w for w in _FOURTH_WALL_WORDS if w in text]
 
-    forbid_list = [w.strip() for w in (args.forbid or "").split(",") if w.strip()]
+    forbid_list = _flatten_term_args(args.forbid)
     forbid_hits = [w for w in forbid_list if w in text]
 
-    require_list = [w.strip() for w in (args.require or "").split(",") if w.strip()]
+    require_list = _flatten_term_args(args.require)
     missing_required = [w for w in require_list if w not in text]
 
     term_counts: Dict[str, Dict[str, int]] = {}
-    terms_list = [t.strip() for t in (args.terms or "").split(",") if t.strip()]
+    terms_list = _flatten_term_args(args.terms)
     sub_text = ""
     if args.subtitles:
         sp = Path(args.subtitles).expanduser().resolve()
@@ -2237,7 +2477,7 @@ def cmd_audit_copy(args: argparse.Namespace) -> None:
 
 def cmd_lint_packaging(args: argparse.Namespace) -> None:
     """Deterministic Stage 2.5 Title + Thumbnail + Opening Hook linter."""
-    forbid_list = [w.strip() for w in (args.spoiler_forbid or "").split(",") if w.strip()]
+    forbid_list = _flatten_term_args(args.spoiler_forbid)
     hook_text = args.hook or ""
     if args.copy and Path(args.copy).expanduser().exists():
         hook_text = Path(args.copy).expanduser().read_text(encoding="utf-8")
@@ -2294,14 +2534,31 @@ def cmd_compress_images(args: argparse.Namespace) -> None:
     _emit({"status": "ok", **res})
 
 
+_WORKER_TOOLS_VER_RE = re.compile(r'WORKER_TOOLS_VERSION\s*=\s*["\']([^"\']+)["\']')
+
+
+def _read_worker_tools_version(path: Path) -> str:
+    if not path.exists():
+        return ""
+    try:
+        head = path.read_text(encoding="utf-8", errors="ignore")[:2000]
+        m = _WORKER_TOOLS_VER_RE.search(head)
+        return m.group(1).strip() if m else ""
+    except Exception:
+        return ""
+
+
 def _emit_worker_tools(out_dir: Path) -> str:
-    """Copy zero-dependency _worker_tools.py into <work_dir> for zero-approval sandboxed worker checks."""
+    """Copy or version-sync zero-dependency _worker_tools.py into <work_dir> for zero-approval sandboxed worker checks."""
     src = SCRIPT_DIR / "worker_tools_template.py"
     if not src.exists():
         return ""
     out_dir.mkdir(parents=True, exist_ok=True)
     dst = out_dir / "_worker_tools.py"
-    shutil.copy2(src, dst)
+    src_ver = _read_worker_tools_version(src)
+    dst_ver = _read_worker_tools_version(dst)
+    if (not dst.exists()) or (not dst_ver) or (src_ver and dst_ver != src_ver) or (dst.stat().st_size != src.stat().st_size):
+        shutil.copy2(src, dst)
     return str(dst)
 
 
@@ -2310,7 +2567,7 @@ def cmd_emit_worker_tools(args: argparse.Namespace) -> None:
     dst = _emit_worker_tools(out_dir)
     if not dst:
         _emit({"status": "error", "message": "worker_tools_template.py not found in plugin scripts"}, exit_code=1)
-    _emit({"status": "ok", "worker_tools_path": dst})
+    _emit({"status": "ok", "worker_tools_path": dst, "version": _read_worker_tools_version(Path(dst))})
 
 
 def cmd_stage1_prep(args: argparse.Namespace) -> None:
@@ -2845,6 +3102,60 @@ def cmd_series_profile(args: argparse.Namespace) -> None:
     _emit({"status": "ok", "path": str(prof_path), "profile": existing})
 
 
+def _render_phase_b_handoff_markdown(state: Dict[str, Any], state_path: Path) -> str:
+    work_dir = state.get("work_dir") or str(state_path.parent)
+    videos = state.get("videos") or []
+    videos_str = ", ".join(str(v) for v in videos) if videos else "<video_path>"
+    profile_info = ""
+    sp_path = state.get("series_profile") or ""
+    if sp_path and Path(sp_path).exists():
+        try:
+            pdata = json.loads(Path(sp_path).read_text(encoding="utf-8"))
+            ropts = pdata.get("render_options") or {}
+            if ropts:
+                profile_info = (
+                    f"- **Series Profile Defaults**: engine=`{ropts.get('tts_engine', 'auto')}`, "
+                    f"voice=`{ropts.get('voice_name', 'auto')}`, rate=`{ropts.get('voice_rate', 'auto')}`, "
+                    f"subtitle_mask=`{ropts.get('subtitle_mask_enabled', 'unset')}`, "
+                    f"quality=`{ropts.get('quality', '1080p')}`\n"
+                )
+        except Exception:
+            pass
+
+    lines = [
+        "# Phase B (Stage 4–5) Fresh-Session Handoff",
+        "",
+        "## Copy-Ready Startup Prompt",
+        "```text",
+        "请继续执行影视解说工作流 Phase B（Stage 4 剪辑匹配/视觉核验 + Stage 5 渲染与 QA）。",
+        f"请直接读取状态文件：{state_path}",
+        f"工作目录：{work_dir}",
+        f"原片视频：{videos_str}",
+        f"已确认文案：{state.get('narration_copy', '<narration_copy.txt>')}",
+        f"合并字幕：{state.get('combined_subtitles', '<combined_subtitles.txt>')}",
+        f"硬排除区间：{state.get('exclude_ranges', '无')}",
+        f"优先使用沙箱内零审批工具 python3 {work_dir}/_worker_tools.py 执行纯文本/JSON 子命令，重型媒体命令统一使用裸前缀 film-narration <subcmd>。",
+        "```",
+        "",
+        "## Key Artifacts",
+        f"- **Phase**: `{state.get('phase', 'phase_a_complete')}`",
+        f"- **Run State**: `{state_path}`",
+        f"- **Work Dir**: `{work_dir}`",
+        f"- **Videos**: `{videos_str}`",
+        f"- **Combined Subtitles**: `{state.get('combined_subtitles', '')}`",
+        f"- **Plot Analysis**: `{state.get('plot_analysis', '')}`",
+        f"- **Packaging**: `{state.get('packaging', '')}`",
+        f"- **Narration Copy**: `{state.get('narration_copy', '')}`",
+        f"- **Visual Notes**: `{state.get('visual_notes', '')}`",
+        f"- **Scene Cuts**: `{state.get('scene_cuts', '')}`",
+        f"- **Exclude Ranges**: `{state.get('exclude_ranges', '')}`",
+        f"- **Series Profile**: `{sp_path}`",
+    ]
+    if profile_info:
+        lines.append(profile_info.rstrip("\n"))
+    return "\n".join(lines) + "\n"
+
+
 def cmd_run_state(args: argparse.Namespace) -> None:
     """Persist or read Phase A (Stage 0-3) -> Phase B (Stage 4-5) dual-session handoff state (run_state.json)."""
     state_path = Path(args.path).expanduser().resolve()
@@ -2853,7 +3164,11 @@ def cmd_run_state(args: argparse.Namespace) -> None:
             _emit({"status": "ok", "path": str(state_path), "exists": False, "state": {}})
             return
         data = json.loads(state_path.read_text(encoding="utf-8"))
-        _emit({"status": "ok", "path": str(state_path), "exists": True, "state": data})
+        handoff_p = Path(data.get("work_dir") or state_path.parent) / "phase_b_handoff.md"
+        out: Dict[str, Any] = {"status": "ok", "path": str(state_path), "exists": True, "state": data}
+        if handoff_p.exists():
+            out["handoff_path"] = str(handoff_p)
+        _emit(out)
         return
 
     state: Dict[str, Any] = {}
@@ -2890,7 +3205,22 @@ def cmd_run_state(args: argparse.Namespace) -> None:
 
     state_path.parent.mkdir(parents=True, exist_ok=True)
     state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    _emit({"status": "ok", "path": str(state_path), "state": state})
+
+    handoff_dir = Path(state.get("work_dir") or state_path.parent).expanduser().resolve()
+    handoff_dir.mkdir(parents=True, exist_ok=True)
+    handoff_path = handoff_dir / "phase_b_handoff.md"
+    handoff_path.write_text(_render_phase_b_handoff_markdown(state, state_path), encoding="utf-8")
+    worker_tools_path = _emit_worker_tools(handoff_dir)
+
+    _emit(
+        {
+            "status": "ok",
+            "path": str(state_path),
+            "handoff_path": str(handoff_path),
+            "worker_tools_path": worker_tools_path,
+            "state": state,
+        }
+    )
 
 
 def cmd_export_jianying(args: argparse.Namespace) -> None:
@@ -2985,8 +3315,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.add_argument("--subtitles", required=True)
     p_val.add_argument("--videos", nargs="*", default=[])
     p_val.add_argument("--output", default="")
-    p_val.add_argument("--narration-copy", default="", help="Optional reviewed narration copy text file to audit 100% OST=0 text preservation")
-    p_val.add_argument("--strict-copy", action="store_true", help="Fail validation if normalized OST=0 narration coverage falls outside 98%-102% of --narration-copy")
+    p_val.add_argument("--narration-copy", default="", help="Optional reviewed narration copy text file to audit 100%% OST=0 text preservation")
+    p_val.add_argument("--strict-copy", action="store_true", help="Fail validation if normalized OST=0 narration coverage falls outside 98%%-102%% of --narration-copy")
     p_val.add_argument("--exclude-ranges", default="", help="Optional comma-separated hard exclusion ranges (e.g. 00:00:00-00:00:08,00:49:19-00:51:51)")
     p_val.add_argument("--voice-rate", type=float, default=0.0, help="TTS voice rate for freeze-frame pacing validation (0 = auto from active voice profile or 1.2)")
     p_val.set_defaults(func=cmd_validate_script)
@@ -3028,6 +3358,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_merge.add_argument("--verify-output-dir", default="", help="Optional dir to run verify-frames immediately when validation passes")
     p_merge.add_argument("--slice-output-dir", default="", help="Optional dir to run slice-verify immediately after --verify-output-dir")
     p_merge.add_argument("--max-sheets-per-shard", type=int, default=6)
+    p_merge.add_argument("--max-workers", type=int, default=6, help="Elastic max concurrent visual verification workers (default 6)")
+    p_merge.add_argument("--soft-max-sheets", type=int, default=8, help="Elastic soft sheet ceiling per worker to fit in 1 batch (default 8)")
     p_merge.set_defaults(func=cmd_merge_scripts)
 
     p_slice = sub.add_parser("slice-verify", help="Partition verify-frames sheets and clip JSON into balanced worker shards")
@@ -3035,6 +3367,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_slice.add_argument("--sheets-dir", required=True)
     p_slice.add_argument("--output-dir", required=True)
     p_slice.add_argument("--max-sheets-per-shard", type=int, default=6)
+    p_slice.add_argument("--max-workers", type=int, default=6, help="Elastic max concurrent visual verification workers (default 6)")
+    p_slice.add_argument("--soft-max-sheets", type=int, default=8, help="Elastic soft sheet ceiling per worker to fit in 1 batch (default 8)")
     p_slice.add_argument("--clips-per-sheet", type=int, default=6)
     p_slice.set_defaults(func=cmd_slice_verify)
 
@@ -3066,7 +3400,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan_rc.add_argument("--pad", type=float, default=15.0, help="Seconds of padding before/after each mismatched cluster (default 15.0)")
     p_plan_rc.add_argument("--merge-gap", type=float, default=20.0, help="Cluster mismatched clips within this gap in seconds (default 20.0)")
     p_plan_rc.add_argument("--max-sheets-per-shard", type=int, default=8)
-    p_plan_rc.add_argument("--max-workers", type=int, default=6, help="Max vf-fix worker shards via FFD bin-packing (0 = unlimited, default 6)")
+    p_plan_rc.add_argument("--max-workers", type=int, default=6, help="Max vf-fix worker shards via LPT bin-packing (0 = unlimited, default 6)")
+    p_plan_rc.add_argument("--custom-window", action="append", default=[], help="Override search window for a clip ID: <id>:<start>-<end> (repeatable, supports HH:MM:SS or seconds)")
     p_plan_rc.add_argument("--voice-rate", type=float, default=0.0, help="TTS voice rate for adjustable_neighbors slack calculation")
     p_plan_rc.add_argument("--extract", action="store_true", help="Immediately extract contact sheets for all planned windows")
     p_plan_rc.add_argument("--cols", type=int, default=2)
@@ -3107,9 +3442,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_audit.add_argument("--subtitles", default="", help="Optional combined_subtitles.txt to cross-check proper noun frequency")
     p_audit.add_argument("--target-chars", type=int, default=0, help="Optional target non-whitespace char count")
     p_audit.add_argument("--tolerance", type=float, default=0.07, help="Target char count tolerance fraction (default 0.07)")
-    p_audit.add_argument("--forbid", default="", help="Comma-separated forbidden spoiler/timeline-error phrases")
-    p_audit.add_argument("--require", default="", help="Comma-separated required keywords from user notes/annotations")
-    p_audit.add_argument("--terms", default="", help="Comma-separated proper nouns to count in copy and subtitles")
+    p_audit.add_argument("--forbid", nargs="+", default=[], help="Forbidden spoiler/timeline-error phrases (comma or space separated)")
+    p_audit.add_argument("--require", nargs="+", default=[], help="Required keywords from user notes/annotations (comma or space separated)")
+    p_audit.add_argument("--terms", nargs="+", default=[], help="Proper nouns to count in copy and subtitles (comma or space separated)")
     p_audit.add_argument("--packaging", default="", help="Optional Stage 2.5 packaging.md to score opening-hook alignment")
     p_audit.add_argument("--title", default="", help="Optional selected video title to score opening-hook alignment")
     p_audit.add_argument("--thumb", default="", help="Optional selected thumbnail short text to score opening-hook alignment")
@@ -3122,7 +3457,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_lpkg.add_argument("--thumb", default="", help="Optional paired thumbnail short text (4-10 chars recommended)")
     p_lpkg.add_argument("--platform", default="", help="Target platform: bilibili (default), youtube, douyin, xiaohongshu")
     p_lpkg.add_argument("--drama-name", default="", help="Official drama/movie title for SEO presence check")
-    p_lpkg.add_argument("--spoiler-forbid", default="", help="Comma-separated keep_secret spoiler phrases forbidden in title/thumb")
+    p_lpkg.add_argument("--spoiler-forbid", nargs="+", default=[], help="keep_secret spoiler phrases forbidden in title/thumb (comma or space separated)")
     p_lpkg.add_argument("--hook", default="", help="Optional inline opening hook text to score (0-100)")
     p_lpkg.add_argument("--copy", default="", help="Optional narration_copy.txt path to score opening hook alignment")
     p_lpkg.add_argument("--compact", action="store_true", help="Emit concise summary without full candidate breakdown")
