@@ -26,7 +26,7 @@ try:
 except ImportError:
     tomllib = None  # type: ignore[assignment]
 
-WORKER_TOOLS_VERSION = "2.10.0"
+WORKER_TOOLS_VERSION = "2.11.0"
 _EXPECTED_CPS_AT_1_2X = 5.65
 _P10_SAFE_CPS_AT_1_2X = 4.85
 _P10_FREEZE_RATIO_LIMIT = 1.50
@@ -1310,7 +1310,7 @@ def _compute_elastic_shard_count(total_sheets: int, max_sheets: int = 6, max_wor
 
 
 def _classify_vf_shard_difficulty(shard_clips: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Classify Stage 4B visual verification shard difficulty for adaptive Claude Sonnet 5.5 thinking routing."""
+    """Classify Stage 4B visual verification shard difficulty for adaptive Claude Sonnet 5.5 (Low/Medium) routing."""
     reasons: List[str] = []
     ost0_total = 0
     short_ost0 = 0
@@ -1335,7 +1335,7 @@ def _classify_vf_shard_difficulty(shard_clips: List[Dict[str, Any]]) -> Dict[str
     if ost0_total >= 5 and short_ratio >= 0.35:
         reasons.append(f"short_ost0_ratio={short_ratio:.2f}")
     is_high = bool(reasons)
-    thinking = "High" if is_high else "Medium"
+    thinking = "Medium" if is_high else "Low"
     return {
         "difficulty": "high" if is_high else "medium",
         "recommended_thinking": thinking,

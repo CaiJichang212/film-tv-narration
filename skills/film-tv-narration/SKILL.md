@@ -2,15 +2,15 @@
 name: film-tv-narration
 description: >-
   Standalone end-to-end Film & TV Narration (影视解说) plugin with pure FFmpeg media
-  pipelines, hybrid cross-model routing (Gemini 4 Neon / Hydrogen for orchestration
-  and generation + Claude Sonnet 5.5 with adaptive Low/Medium/High thinking for
-  Evaluation & QA), Antigravity native web search, and user-customizable TTS voice
+  pipelines, hybrid cross-model routing (Gemini 4 Neon / Hydrogen for orchestration,
+  generation & lightweight visual baselines + Claude Sonnet 5.5 with adaptive Low/Medium
+  thinking for core Evaluation & QA), Antigravity native web search, and user-customizable TTS voice
   engines (MiMo TTS, Edge TTS, Doubao, Qwen3, Azure, IndexTTS, OmniVoice, VoxCPM).
 ---
 
 # Film & TV Narration (影视解说) — Standalone Plugin
 
-This skill provides a **100% self-contained** Film & TV Narration workflow inside Antigravity. It has **zero dependency on the NarratoAI source repository**: orchestration and generation run natively on Antigravity's **Gemini 4 Neon / Hydrogen** models, multimodal Evaluation & QA runs independently on **Claude Sonnet 5.5** (adaptive `Low` / `Medium` / `High` thinking by task/shard difficulty), web background uses Antigravity's built-in `search_web`, and all media/ASR/TTS/FFmpeg/Jianying operations run via the plugin's bundled Python scripts.
+This skill provides a **100% self-contained** Film & TV Narration workflow inside Antigravity. It has **zero dependency on the NarratoAI source repository**: orchestration, generation, and lightweight visual baselines run natively on Antigravity's **Gemini 4 Neon / Hydrogen** models, core multimodal Evaluation & QA runs independently on **Claude Sonnet 5.5** (adaptive `Low` / `Medium` thinking by task/shard difficulty), web background uses Antigravity's built-in `search_web`, and all media/ASR/TTS/FFmpeg/Jianying operations run via the plugin's bundled Python scripts.
 
 ## Environment & CLI Entrypoint
 
@@ -22,7 +22,7 @@ film-narration <subcommand> [args...]
 "<PLUGIN_DIR>/bin/film-narration" <subcommand> [args...]
 ```
 
-> **macOS Sandbox Zero-Friction Tiered Execution (`_worker_tools.py` v2.10.0 + Bare `film-narration`)**:
+> **macOS Sandbox Zero-Friction Tiered Execution (`_worker_tools.py` v2.11.0 + Bare `film-narration`)**:
 > - **Tier 1 — Zero-Approval Pure-Stdlib Workspace Helper (`python3 <work_dir>/_worker_tools.py <subcmd>`)**: Run `audit-copy`, `lint-packaging`, `check-shard`, `query-cuts`, `slice-ids`, `run-state`, `series-profile`, `split-episode`, `slice-verify`, `assemble-vf-report`, `assemble-visual-notes`, `voice-config-show`, `validate-script --no-probe`, and `merge-scripts --json-only` directly inside the macOS sandbox with zero `BypassSandbox` prompts (never ad-hoc `python3 -c`). (`stage1-prep`, `run-state save`, and `split-episode` automatically version-sync `<work_dir>/_worker_tools.py`.)
 > - **Tier 2 — Heavy Media / Network / `.venv` Commands (Bare `film-narration <subcmd>`)**: Only `audit-subtitles`, `calibrate-subtitles`, `detect-srt-offset`, `stage1-prep`, `extract-frames`, `verify-frames`, `batch-recheck-sheets`, `plan-recheck --extract`, `apply-patches --verify-output-dir`, `render`, `stage5-qa`, and `voice-config` need `film-narration`. Always invoke them with the bare prefix `film-narration <subcmd> ...` (never full absolute paths, never chained with `;` or `&&`), prefix CJK directory listings with `LC_ALL=en_US.UTF-8`, and once a Tier-2 `film-narration` call hits macOS sandbox `Operation not permitted`, pass `BypassSandbox: true` directly on subsequent Tier-2 `film-narration` calls (never waste 4–7 retries). See [references/troubleshooting-and-best-practices.md](./references/troubleshooting-and-best-practices.md) for the full operational playbook.
 
@@ -30,7 +30,7 @@ Store intermediate files for a run (combined subtitles, plot analysis, narration
 
 ## Fixed Task-to-Model Routing (Swarm Authorization)
 
-This skill **explicitly instructs** you to use the `swarm` tool to pin each orchestration/generation task to its designated Gemini 4 model and each Evaluation & QA visual task to **`Claude Sonnet 5.5`** with difficulty-adaptive thinking levels (`Low` / `Medium` / `High`). Expensive or non-default tiers (`Gemini 4 Carbon`, `Claude Opus 5.5`) are **not** used by default. Read [references/model-routing.md](./references/model-routing.md) before spawning the first worker.
+This skill **explicitly instructs** you to use the `swarm` tool to pin each orchestration/generation task and lightweight visual baseline to its designated Gemini 4 model, and each core Evaluation & QA visual task to **`Claude Sonnet 5.5`** with difficulty-adaptive thinking levels (`Low` / `Medium`). Expensive or non-default tiers (`Claude Sonnet 5.5 (High)`, `Gemini 4 Carbon`, `Claude Opus 5.5`) are **not** used by default. Read [references/model-routing.md](./references/model-routing.md) before spawning the first worker.
 
 1. Call `swarm(action="models", all=true)` once at the start of a workflow to verify exact model identifiers and thinking-level variants available in the current session.
 2. Call `swarm(action="title", title="Film TV Narration: <movie_name>")`.
@@ -42,12 +42,12 @@ This skill **explicitly instructs** you to use the `swarm` tool to pin each orch
    - **Narration copywriting (`copywriter`)**: `Gemini 4 Neon (High)`
    - **Segment planning & timestamp matching (`script-matcher` / `sm-part-*`)**: `Gemini 4 Neon (Medium)`
    - **Script JSON repair (`script-repairer`)**: `Gemini 4 Hydrogen (Medium)` for Round 1; escalate to `Gemini 4 Neon (High)` if Round 2–3 is needed
-   - **Stage 1 boundary & overview visual baseline (`frame-checker` / `vc-boundary` / `vc-overview-*`)**: `Claude Sonnet 5.5 (Low)`
-   - **Stage 1 / 3 annotated screenshot extraction (`vc-annotate-*`)**: `Claude Sonnet 5.5 (Medium)`
-   - **Stage 4B pre-render scene verification (`vf-check-*`)**: `Claude Sonnet 5.5 (Medium)` (auto-escalate shard to `Claude Sonnet 5.5 (High)` when flagged by `slice-verify` `recommended_model`)
-   - **Stage 4C mismatch micro-window patching (`vf-fix-*`)**: `Claude Sonnet 5.5 (Medium)` (auto-escalate shard to `Claude Sonnet 5.5 (High)` when flagged by `plan-recheck` `recommended_model` or on Round 2+)
-   - **Stage 4C post-patch final recheck (`vf-recheck-final`)**: `Claude Sonnet 5.5 (Low)` (`Medium` if `> 15` clips or Round 2+)
-   - **Stage 5 post-render visual QA (`render-qa`)**: `Claude Sonnet 5.5 (Low)` (`Medium` on re-QA after `FAIL`)
+   - **Stage 1 boundary & overview visual baseline (`frame-checker` / `vc-boundary` / `vc-overview-*`)**: `Gemini 4 Neon (Medium)`
+   - **Stage 1 / 3 annotated screenshot extraction (`vc-annotate-*`)**: `Claude Sonnet 5.5 (Low)`
+   - **Stage 4B pre-render scene verification (`vf-check-*`)**: `Claude Sonnet 5.5 (Low)` (auto-escalate shard to `Claude Sonnet 5.5 (Medium)` when flagged by `slice-verify` `recommended_model`)
+   - **Stage 4C mismatch micro-window patching (`vf-fix-*`)**: `Claude Sonnet 5.5 (Low)` (auto-escalate shard to `Claude Sonnet 5.5 (Medium)` when flagged by `plan-recheck` `recommended_model` or on Round 2+)
+   - **Stage 4C post-patch final recheck (`vf-recheck-final`)**: `Gemini 4 Neon (Medium)` (`Claude Sonnet 5.5 (Low)` if `> 15` clips or Round 2+)
+   - **Stage 5 post-render visual QA (`render-qa`)**: `Gemini 4 Neon (Medium)` (`Claude Sonnet 5.5 (Low)` on re-QA after `FAIL`)
 4. Always pass each worker the exact section + line range from [references/prompt-templates.md](./references/prompt-templates.md) (for `vc-*`, `vf-check-*`, and `packager`, explicitly add `"Do NOT read _worker_tools.py"`) and absolute file paths of inputs/outputs so it writes clean artifacts without bloating chat context.
 5. Kill completed workers with `swarm(action="kill", name=...)` once their outputs are saved and verified.
 
@@ -94,7 +94,7 @@ Run `film-narration voice-config show` (or `python3 <work_dir>/_worker_tools.py 
    - If subtitles have ASR typos or need translation to match `narration_language`, dispatch `srt-helper` (`Gemini 4 Hydrogen (Low)`) to clean/translate the SRT while preserving timestamps.
 3. **One-Shot Parallel `stage1-prep` (Optional Raw Subtitles + Full-Episode Sync Detection + Probe + Fast Downscaled Scene Cuts + Boundary/Overview Sheets + Image Compression + `_worker_tools.py`)**:
    - Run `film-narration stage1-prep --video <v> [--raw-subtitles <s.srt> | --subtitles <work_dir>/combined_subtitles.txt] [--offset-seconds <float>] [--time-scale <float>] [--auto-align-srt] --output-dir <work_dir> [--overview-interval 25] [--sample-fps <float>] [--annotate-dir <dir>] [--actors-dir <dir> --shared-actors-cache <series_root>/shared_actor_jpgs]` (runs hardware-accelerated downscaled `detect-scenes` in parallel with overview extraction & image compression, supports `--sample-fps` frame-rate sampling, records `timings_sec` + `srt_offset_estimate`, and emits `<work_dir>/_worker_tools.py` for zero-approval sandboxed worker checks).
-   - Dispatch **4–5 consolidated** `Claude Sonnet 5.5` visual workers (`vc-boundary` and `vc-overview-1..2` on `Claude Sonnet 5.5 (Low)`; `vc-annotate-1..2` on `Claude Sonnet 5.5 (Medium)`; cap at `≤ 6–8` compact JPEGs per worker, **no** full raw subtitle dump, pass exact `prompt-templates.md §6` line ranges + `"Do NOT read _worker_tools.py"`, and **always attach the lightweight character/actor lookup CSV** to every visual worker) to lock 1-second-accurate hard-exclusion ranges (`--exclude-ranges`), hardcoded-subtitle status, **Hardcoded-vs-External SRT Offset (s)**, and visual baseline notes. Harvest the batch once all sibling workers finish and merge cleanly via `python3 <work_dir>/_worker_tools.py assemble-visual-notes` into `<work_dir>/visual_notes.md`.
+   - Dispatch **4–5 consolidated** visual workers (`vc-boundary` and `vc-overview-1..2` on `Gemini 4 Neon (Medium)`; `vc-annotate-1..2` on `Claude Sonnet 5.5 (Low)`; cap at `≤ 6–8` compact JPEGs per worker, **no** full raw subtitle dump, pass exact `prompt-templates.md §6` line ranges + `"Do NOT read _worker_tools.py"`, and **always attach the lightweight character/actor lookup CSV** to every visual worker) to lock 1-second-accurate hard-exclusion ranges (`--exclude-ranges`), hardcoded-subtitle status, **Hardcoded-vs-External SRT Offset (s)**, and visual baseline notes. Harvest the batch once all sibling workers finish and merge cleanly via `python3 <work_dir>/_worker_tools.py assemble-visual-notes` into `<work_dir>/visual_notes.md`.
 
 ### Stage 2: Plot Analysis (`Gemini 4 Neon (High)`)
 1. If web background is enabled and `drama_name` is provided (and the user has **not** restricted to first-hand sources only), **do NOT use Tavily** (`tavily_search.py` / `tavily_api_key`). Always use **Antigravity's built-in `search_web` tool** to gather public synopsis, official character names, and background context, and save concise findings to `<work_dir>/web_context.txt`.
@@ -115,7 +115,7 @@ Run `film-narration voice-config show` (or `python3 <work_dir>/_worker_tools.py 
 1. Dispatch `copywriter` (`Gemini 4 Neon (High)`) with a compact brief pointing to `prompt-templates.md §2`, `<work_dir>/plot_analysis.md`, `<work_dir>/packaging.md` (locked selected title, cover text, spoiler redlines, and opening 15s hook anchor), `<work_dir>/combined_subtitles.txt` (plus any user-supplied local authoritative case compilations directly to `copywriter`—do not read 600+ line case files into Coordinator), `drama_name`, `drama_genre`, `narration_language`, and `narration_word_count` (`±7%` tolerance; max 1 localized `edit_file` pass—never repeated full-file `write_file` rewrites). Have it write plain text narration copy to `<work_dir>/narration_copy.txt`.
 2. **Pre-Checkpoint Deterministic Audit (`audit-copy`) & Annotated-Frame Enrichment (`v2`/`v3`)**:
    - If `copywriter` did not already run `audit-copy` on the final copy with the same inputs and report `passed: true` / `100/100`, run `film-narration audit-copy --copy <work_dir>/narration_copy.txt --subtitles <work_dir>/combined_subtitles.txt --packaging <work_dir>/packaging.md --target-chars <N> [--forbid ...] [--require ...] [--terms ...]` (or `_worker_tools.py audit-copy`) to verify word count, zero Markdown/OST meta-clichés/fourth-wall wording, timeline arithmetic redlines, annotation keyword coverage, proper-noun spelling, AND `hook_audit` (opening 15s promise alignment & score `>= 70`). Do not `read_file` the full `narration_copy.txt` into Coordinator context unless reviewing a targeted user edit.
-   - If the user provides annotated screenshots (`第X集标注/`), compress them via `compress-images` and inspect across lightweight parallel `Claude Sonnet 5.5 (Medium)` visual shards (`≤ 6–8` compact JPEGs per worker, no full subtitle dump) into `<work_dir>/tradecraft_visual_details.md`, then dispatch `copywriter-v2` to weave those verified details into the user's edited base copy.
+   - If the user provides annotated screenshots (`第X集标注/`), compress them via `compress-images` and inspect across lightweight parallel `Claude Sonnet 5.5 (Low)` visual shards (`≤ 6–8` compact JPEGs per worker, no full subtitle dump) into `<work_dir>/tradecraft_visual_details.md`, then dispatch `copywriter-v2` to weave those verified details into the user's edited base copy.
 3. **Human Checkpoint 2 & Mandatory Phase A → Phase B Handoff Gate**:
    - Present `<work_dir>/narration_copy.txt` (or enriched `v2`) link and `audit-copy` summary (including `hook_audit` score) to the user for review.
    - **Hard Context Hygiene Gate (`> 80k` tokens or `> 100` expected clips)**: At Checkpoint 2, automatically persist `<work_dir>/run_state.json` (which also auto-renders `<work_dir>/phase_b_handoff.md` in the same zero-approval step via `python3 <work_dir>/_worker_tools.py run-state save ...` or `film-narration run-state save ...`):
@@ -137,7 +137,7 @@ Run `film-narration voice-config show` (or `python3 <work_dir>/_worker_tools.py 
      ```
      and include the copy-ready **Phase B (Stage 4–5) fresh-session handoff prompt** from `<work_dir>/phase_b_handoff.md` at the bottom of Checkpoint 2 so long episodes stay `< 90k` tokens (ideally `< 85k`) and avoid cache cold-recomputes.
 
-### Stage 4: Script Matching, Deterministic Validation & Mandatory Visual Scene Verification (`Gemini 4 Neon (Medium)` + `Gemini 4 Hydrogen (Medium)` + `Claude Sonnet 5.5 (Low/Medium/High)`)
+### Stage 4: Script Matching, Deterministic Validation & Mandatory Visual Scene Verification (`Gemini 4 Neon (Medium)` + `Gemini 4 Hydrogen (Medium)` + `Claude Sonnet 5.5 (Low/Medium)`)
 > **Stage 4 Speed, Quality Gates & Silent Batch Convergence + Blocker/Deadlock Fast-Path**:
 > - **Zero-Image & `< 90k` Coordinator (Silent Batch Convergence + Blocker/Deadlock Fast-Path)**: Never call `read_file` on contact sheets, plugin source code, full `plot_analysis.md`, full `narration_copy.txt`, full `vf_part_*.md`, or full `patch_*.json` in the Coordinator (keep peak context `< 90k`, ideally `< 85k`). Pass `--compact` to verbose CLI commands. When `N` parallel workers (`sm-part-*`, `vf-check-*`, `vf-fix-*`) are running, workers remain silent until their single final `@coordinator [done]` or `[blocker]`:
 >   - **Early Blocker Fast-Path**: If any worker enters `waiting` within `< 90s` of spawn, immediately `read_board` to resolve `[blocker]` (e.g., shard boundary drift) without waiting for siblings.
@@ -188,7 +188,7 @@ Run `film-narration voice-config show` (or `python3 <work_dir>/_worker_tools.py 
        --max-sheets-per-shard 6 \
        [--allow-partial]
      ```
-   - Dispatch parallel `vf-check-1..K` workers using each shard's `recommended_model` from `slice-verify` (default `Claude Sonnet 5.5 (Medium)`; auto-escalated to `Claude Sonnet 5.5 (High)` for dense cross-cut/flashback/hook shards; each worker reading only `vf_slice_k.json` and its embedded `sheet_paths`, **no** full subtitle file) with exact `prompt-templates.md §6` line ranges + `"Do NOT read _worker_tools.py"`, writing `<work_dir>/vf_part_1..K.md`. Harvest the batch once all finish.
+   - Dispatch parallel `vf-check-1..K` workers using each shard's `recommended_model` from `slice-verify` (default `Claude Sonnet 5.5 (Low)`; auto-escalated to `Claude Sonnet 5.5 (Medium)` for dense cross-cut/flashback/hook shards; each worker reading only `vf_slice_k.json` and its embedded `sheet_paths`, **no** full subtitle file) with exact `prompt-templates.md §6` line ranges + `"Do NOT read _worker_tools.py"`, writing `<work_dir>/vf_part_1..K.md`. Harvest the batch once all finish.
    - Merge all part reports deterministically (without reading full tables into Coordinator):
      ```bash
      film-narration assemble-vf-report \
@@ -213,7 +213,7 @@ Run `film-narration voice-config show` (or `python3 <work_dir>/_worker_tools.py 
        --output-dir <work_dir>/recheck_sheets \
        --extract --compact
      ```
-   - Dispatch parallel `vf-fix-1..N` workers using each shard's `recommended_model` from `plan-recheck` (`Claude Sonnet 5.5 (Medium)` for standard shards; auto-escalated to `Claude Sonnet 5.5 (High)` for `0.5s` dense windows, custom/Hook windows, `>=3` mismatch clusters, multi-neighbor shifts, or Round 2+; reading only `recheck_shard_k.json` + its `≤ 6–8` JPEGs) with `prompt-templates.md §7` to output `<work_dir>/patch_1.json .. patch_N.json` (proactively splitting dual-beat short close-ups via `replace_with` on Round 1). Harvest the batch once all finish.
+   - Dispatch parallel `vf-fix-1..N` workers using each shard's `recommended_model` from `plan-recheck` (`Claude Sonnet 5.5 (Low)` for standard shards; auto-escalated to `Claude Sonnet 5.5 (Medium)` for `0.5s` dense windows, custom/Hook windows, `>=3` mismatch clusters, multi-neighbor shifts, or Round 2+; reading only `recheck_shard_k.json` + its `≤ 6–8` JPEGs) with `prompt-templates.md §7` to output `<work_dir>/patch_1.json .. patch_N.json` (proactively splitting dual-beat short close-ups via `replace_with` on Round 1). Harvest the batch once all finish.
    - Apply all patches, renumber `_id`, emit `<work_dir>/verify_sheets_recheck/id_remap.json` (so `replace_with` splits never cause ghost ID mismatches!), re-validate 100% text preservation + exclusions + pacing, extract recheck sheets, AND emit lightweight `<work_dir>/verify_sheets_recheck/recheck_slice.json` in **one CLI call**:
      ```bash
      film-narration apply-patches \
@@ -228,13 +228,13 @@ Run `film-narration voice-config show` (or `python3 <work_dir>/_worker_tools.py 
        --verify-output-dir <work_dir>/verify_sheets_recheck \
        --compact
      ```
-   - Dispatch a fresh `vf-recheck-final` worker (`Claude Sonnet 5.5 (Low)`, or `Claude Sonnet 5.5 (Medium)` if `> 15` modified clips or Round 2+) reading **only** `<work_dir>/verify_sheets_recheck/recheck_slice.json` + its `sheet_paths` (~20s) to write `<work_dir>/vf_recheck_final.md`, then finalize with `film-narration assemble-vf-report --parts <work_dir>/vf_part_*.md --id-map <work_dir>/verify_sheets_recheck/id_remap.json --recheck <work_dir>/vf_recheck_final.md --script <work_dir>/script_validated.json --output <work_dir>/visual_verification.md` until **100% (`N/N`) pass** (always pass `--id-map` after `apply-patches` so `replace_with` splits never create ghost mismatches!).
+   - Dispatch a fresh `vf-recheck-final` worker (`Gemini 4 Neon (Medium)`, or `Claude Sonnet 5.5 (Low)` if `> 15` modified clips or Round 2+) reading **only** `<work_dir>/verify_sheets_recheck/recheck_slice.json` + its `sheet_paths` (~20s) to write `<work_dir>/vf_recheck_final.md`, then finalize with `film-narration assemble-vf-report --parts <work_dir>/vf_part_*.md --id-map <work_dir>/verify_sheets_recheck/id_remap.json --recheck <work_dir>/vf_recheck_final.md --script <work_dir>/script_validated.json --output <work_dir>/visual_verification.md` until **100% (`N/N`) pass** (always pass `--id-map` after `apply-patches` so `replace_with` splits never create ghost mismatches!).
 5. **Human Checkpoint 3**: Show the validated clip count, visual verification pass status (`N/N` PASS), estimated duration, OST ratio, clickable links to `<work_dir>/script_validated.json` and `<work_dir>/visual_verification.md`, and active voice configuration (`voice-config show`). Offer `test-tts` preview if desired.
 
 ### Stage 5: Render Final Video & Zero-Image Post-Render Verification (`render-qa`)
 > **Stage 5 Speed & Context Hygiene Rules**:
 > - **No Plan-Mode Toggle at Checkpoint 3**: Start rendering immediately in the active execution mode so the Coordinator model and prompt cache stay warm.
-> - **Zero-Image Coordinator**: Never call `read_file` on `verify_render/sheet_*.jpg` directly in the main Coordinator conversation; always delegate final visual QA to a fresh, zero-history `render-qa` (`Claude Sonnet 5.5 (Low)`, or `Medium` on re-QA after `FAIL`) worker.
+> - **Zero-Image Coordinator**: Never call `read_file` on `verify_render/sheet_*.jpg` directly in the main Coordinator conversation; always delegate final visual QA to a fresh, zero-history `render-qa` (`Gemini 4 Neon (Medium)`, or `Claude Sonnet 5.5 (Low)` on re-QA after `FAIL`) worker.
 
 1. Run `film-narration render` with `--qa-output-dir <work_dir>/verify_render --compact` (runs 8-worker TTS overlapped with concurrent hardware clip encoding, inline `atempo`, `sync_audit`, and 12-frame QA extraction in **one single CLI call**):
    ```bash
@@ -261,7 +261,7 @@ Run `film-narration voice-config show` (or `python3 <work_dir>/_worker_tools.py 
    - *(Standalone QA for already-rendered videos)* Run `film-narration stage5-qa --video <work_dir>/final_narration.mp4 --output-dir <work_dir>/verify_render` (auto-discovers `render_build/render_manifest.json` or `render_*/render_manifest.json`).
 2. **Mandatory Post-Render Verification Gate (`sync_audit` + `render-qa` Worker)**:
    - Inspect `sync_audit` (`passed: true`, `av_delta_seconds <= 0.25`, `ost0_tail_gap_over_500ms_count == 0`), `pacing_audit` (`ost0_freeze_pad_count == 0`, `max_tts_src_ratio`, `worst_clips`), and `timings_sec` in the `render` (or `stage5-qa`) JSON output.
-   - Dispatch a fresh, zero-history `render-qa` worker (`Claude Sonnet 5.5 (Low)`, escalating to `Claude Sonnet 5.5 (Medium)` if re-verifying after a `FAIL`) with `prompt-templates.md §8` and the `verify_render/sheet_*.jpg` paths (typically 2 compact JPEGs) to verify CJK subtitle glyph rendering (no tofu boxes), framing/black bars, hardcoded-subtitle clearance, and subtitle-to-scene sync. Kill `render-qa` once its concise 5-line verdict is received.
+   - Dispatch a fresh, zero-history `render-qa` worker (`Gemini 4 Neon (Medium)`, escalating to `Claude Sonnet 5.5 (Low)` if re-verifying after a `FAIL`) with `prompt-templates.md §8` and the `verify_render/sheet_*.jpg` paths (typically 2 compact JPEGs) to verify CJK subtitle glyph rendering (no tofu boxes), framing/black bars, hardcoded-subtitle clearance, and subtitle-to-scene sync. Kill `render-qa` once its concise 5-line verdict is received.
    - *(For multi-episode series)* Persist series defaults for the next episode via `film-narration series-profile save --path <series_root>/<drama_name>_series_profile.json --from-manifest <render_manifest.json>`.
    - Report the rendered video path with a clickable `file://` link along with resolution, duration, `sync_audit`, and `render-qa` summary, **plus a Final Publishing Packaging Bundle** (if `<work_dir>/packaging.md` exists: final title, cover short-text, clickable links to `<work_dir>/cover_candidates/*.jpg`, concise video description, recommended SEO tags, and a quick check that the rendered opening 15s fulfills the title/cover promise).
 

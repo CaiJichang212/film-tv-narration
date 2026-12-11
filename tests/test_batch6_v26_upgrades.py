@@ -341,7 +341,7 @@ def test_v26_stage5_qa_emits_ost_labels(tmp_path: Path):
 def test_v26_worker_tools_new_subcommands_and_run_state_override(tmp_path: Path):
     # 1. Version check
     proc_v = subprocess.run([sys.executable, str(WORKER_TOOLS), "--version"], capture_output=True, text=True, check=True)
-    assert "2.10.0" in proc_v.stdout
+    assert "2.11.0" in proc_v.stdout
 
     # 2. assemble-visual-notes
     p1 = tmp_path / "vc_boundary.md"

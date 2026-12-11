@@ -1936,7 +1936,7 @@ def _compute_elastic_shard_count(
 
 
 def _classify_vf_shard_difficulty(shard_clips: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Classify Stage 4B visual verification shard difficulty for adaptive Claude Sonnet 5.5 thinking routing."""
+    """Classify Stage 4B visual verification shard difficulty for adaptive Claude Sonnet 5.5 (Low/Medium) routing."""
     reasons: List[str] = []
     ost0_total = 0
     short_ost0 = 0
@@ -1961,7 +1961,7 @@ def _classify_vf_shard_difficulty(shard_clips: List[Dict[str, Any]]) -> Dict[str
     if ost0_total >= 5 and short_ratio >= 0.35:
         reasons.append(f"short_ost0_ratio={short_ratio:.2f}")
     is_high = bool(reasons)
-    thinking = "High" if is_high else "Medium"
+    thinking = "Medium" if is_high else "Low"
     return {
         "difficulty": "high" if is_high else "medium",
         "recommended_thinking": thinking,
@@ -1974,7 +1974,7 @@ def _classify_recheck_shard_difficulty(
     grp: List[Dict[str, Any]],
     shard_contexts: List[Dict[str, Any]],
 ) -> Dict[str, Any]:
-    """Classify Stage 4C recheck/patching shard difficulty for adaptive Claude Sonnet 5.5 thinking routing."""
+    """Classify Stage 4C recheck/patching shard difficulty for adaptive Claude Sonnet 5.5 (Low/Medium) routing."""
     reasons: List[str] = []
     if any(float(w.get("interval", 1.5)) <= 0.5 for w in grp):
         reasons.append("dense_0.5s_window")
@@ -1985,7 +1985,7 @@ def _classify_recheck_shard_difficulty(
     if any(len(ctx.get("adjustable_neighbors") or []) >= 2 for ctx in shard_contexts):
         reasons.append("coordinated_neighbor_shift")
     is_high = bool(reasons)
-    thinking = "High" if is_high else "Medium"
+    thinking = "Medium" if is_high else "Low"
     return {
         "difficulty": "high" if is_high else "medium",
         "recommended_thinking": thinking,

@@ -456,11 +456,11 @@ def test_v210_docs_and_version_parity():
     readme_en = (PLUGIN_ROOT / "README_EN.md").read_text(encoding="utf-8")
     voice_doc = (PLUGIN_ROOT / "skills" / "film-tv-narration" / "references" / "voice-config.md").read_text(encoding="utf-8")
 
-    assert plugin_ver == "2.10.0"
-    assert 'version = "2.10.0"' in pyproj_txt
-    assert 'WORKER_TOOLS_VERSION = "2.10.0"' in wt_txt
-    assert "v2.10.0" in skill_txt
-    assert "v2.10.0" in readme_zh and "v2.10.0" in readme_en
+    assert plugin_ver == "2.11.0"
+    assert 'version = "2.11.0"' in pyproj_txt
+    assert 'WORKER_TOOLS_VERSION = "2.11.0"' in wt_txt
+    assert "v2.11.0" in skill_txt
+    assert "v2.11.0" in readme_zh and "v2.11.0" in readme_en
 
     # verify-frames example in SKILL.md must NOT contain nonexistent --sample-fps flag
     m_vf = re.search(r"film-narration verify-frames[\s\S]{0,260}?--compact", skill_txt)

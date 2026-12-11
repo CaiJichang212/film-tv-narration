@@ -10,7 +10,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/CaiJichang212/film-tv-narration/releases"><img src="https://img.shields.io/badge/Version-v2.10.0-blue?style=flat-square" alt="Version v2.10.0" /></a>
+    <a href="https://github.com/CaiJichang212/film-tv-narration/releases"><img src="https://img.shields.io/badge/Version-v2.11.0-blue?style=flat-square" alt="Version v2.11.0" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-orange?style=flat-square" alt="License: PolyForm Noncommercial 1.0.0" /></a>
     <a href="https://github.com/CaiJichang212/film-tv-narration/stargazers"><img src="https://img.shields.io/github/stars/CaiJichang212/film-tv-narration?style=flat-square&logo=github" alt="GitHub Stars" /></a>
     <a href="https://github.com/CaiJichang212/film-tv-narration/network/members"><img src="https://img.shields.io/github/forks/CaiJichang212/film-tv-narration?style=flat-square&logo=git" alt="GitHub Forks" /></a>
@@ -37,7 +37,7 @@
 ## ✨ Key Features
 
 - **🎬 100% Standalone Pure-FFmpeg Media Engine**: Built-in Python + `ffmpeg`/`ffprobe` pipeline (media probing, zero-drift fast contact-sheet extraction, keyframe scene-cut detection, subtitle calibration & merging, MiMo/FunASR/FireRedASR transcription, deterministic script validation, concurrent audio/video mixing, opt-in 4K bilingual subtitle masking [OFF by default unless explicitly requested; skips `OST=1` by default when enabled], single-pass parallel subtitle burn-in, and Jianying draft export). Ships with `pyproject.toml` and `uv.lock` with **zero dependency on the NarratoAI main repository**.
-- **🧠 Hybrid Cross-Model Task Routing (Gemini 4 Generation + Claude Sonnet 5.5 Visual Judge)**: Runs natively on Antigravity models and built-in `search_web` (no external LLM or Tavily API keys required), avoiding expensive default tiers (`Gemini 4 Carbon` / `Claude Opus 5.5`). Uses an independent **Claude Sonnet 5.5** visual judge with difficulty-adaptive thinking levels (`Low` / `Medium` / `High`) to eliminate single-model blind spots.
+- **🧠 Hybrid Cross-Model Task Routing (Gemini 4 Generation/Baselines + Claude Sonnet 5.5 Visual Judge)**: Runs natively on Antigravity models and built-in `search_web` (no external LLM or Tavily API keys required), avoiding expensive default tiers (`Claude Sonnet 5.5 (High)` / `Gemini 4 Carbon` / `Claude Opus 5.5`). Lightweight visual baselines and Round-1 checks run on `Gemini 4 Neon (Medium)`, while core visual QA uses an independent **Claude Sonnet 5.5** judge with difficulty-adaptive thinking levels (`Low` / `Medium`) to eliminate single-model blind spots while conserving Claude token quota.
 - **🎯 Packaging-First Strategy (Stage 2.5)**: Locks high-CTR, anti-clickbait titles, complementary cover text & base frames, spoiler redlines, and opening-15s hook promises (`lint-packaging`) **before** copywriting begins, then audits hook fulfillment via `audit-copy --packaging`.
 - **⏱️ Full-Episode Subtitle Sync Audit & FPS Drift Calibration (v2.4)**: Pure FFmpeg 300–3000 Hz speech-band envelope + stdlib FFT detects `UTF-16`/`GBK` encodings, constant offsets, linear frame-rate drift (`24 ↔ 23.976 fps` = `1.001x`), and mid-episode platform cuts (`audit-subtitles` / `calibrate-subtitles --auto --verify`), with automatic non-destructive backups and `.ass`/`.ssa` style preservation.
 - **👁️ Dual Visual QA Gates (Pre-Render & Post-Render)**:
@@ -79,18 +79,18 @@ Antigravity `swarm` enforces fixed task-level routing, separating **Orchestratio
 | **Narration Copywriting** | `copywriter` | `Gemini 4 Neon` | `High` | Narrative pacing, hook payoff, and engaging scriptwriting |
 | **Sharded Script Matching** | `sm-part-1..4` | `Gemini 4 Neon` | `Medium` | Scene-cut alignment, timestamp matching, OST ratio enforcement |
 | **Script Validation Repair** | `script-repairer` | `Gemini 4 Hydrogen` / `Neon` | `Medium` → `High` | Round 1 fast JSON fixes; Round 2–3 escalated re-splits |
-| **Stage 1 Visual Baseline** | `vc-boundary` / `vc-overview-*` | `Claude Sonnet 5.5` | `Low` | Intro/outro/ad boundaries, hardcoded-subtitle status & offset, overview |
-| **Annotated Frame Extraction** | `vc-annotate-*` | `Claude Sonnet 5.5` | `Medium` | Fine-grained props, on-screen text, actions, and character mapping |
-| **Stage 4B Scene Verification** | `vf-check-*` | `Claude Sonnet 5.5` | `Medium` (auto-`High`) | Cross-model visual-semantic gate, opening-frame priority, leakage check |
-| **Stage 4C Mismatch Patching** | `vf-fix-*` | `Claude Sonnet 5.5` | `Medium` (auto-`High`) | `0.5s/0.75s/1.5s` micro-window constraint solving & `replace_with` splits |
-| **Patch Recheck & Render QA** | `vf-recheck-final` / `render-qa` | `Claude Sonnet 5.5` | `Low` (`Medium` on re-QA) | Fresh zero-history verification of patched clips and rendered output |
+| **Stage 1 Visual Baseline** | `vc-boundary` / `vc-overview-*` | `Gemini 4 Neon` | `Medium` | Intro/outro/ad boundaries, hardcoded-subtitle status & offset, overview (zero Claude quota) |
+| **Annotated Frame Extraction** | `vc-annotate-*` | `Claude Sonnet 5.5` | `Low` | Fine-grained props, on-screen text, actions, and character mapping |
+| **Stage 4B Scene Verification** | `vf-check-*` | `Claude Sonnet 5.5` | `Low` (auto-`Medium`) | Cross-model visual-semantic gate, opening-frame priority, leakage check |
+| **Stage 4C Mismatch Patching** | `vf-fix-*` | `Claude Sonnet 5.5` | `Low` (auto-`Medium`) | `0.5s/0.75s/1.5s` micro-window constraint solving & `replace_with` splits |
+| **Patch Recheck & Render QA** | `vf-recheck-final` / `render-qa` | `Gemini 4 Neon` (`Claude Sonnet 5.5` on re-QA) | `Medium` (`Claude Low` on re-QA) | Fresh zero-history verification of patched clips and rendered output |
 
 <details>
 <summary><strong>Click to expand: Claude Sonnet 5.5 Adaptive Escalation Criteria</strong></summary>
 
-- **Stage 4B (`slice-verify`) auto-escalates to `High`** when a shard has frequent flashbacks/non-monotonic jumps (`non_monotonic_jumps >= 3`) or dense short clips (`short_ost0_ratio >= 0.35` with `>= 5` clips under `2.5s`).
-- **Stage 4C (`plan-recheck`) auto-escalates to `High`** when any window uses `0.5s` dense sampling, a cross-act `--custom-window` / Hook clip (`_id <= 5`), `>= 3` clustered mismatches, `>= 2` coordinated `adjustable_neighbors`, or Round 2+ retries.
-- **Rate-Limit Safety**: On `429` or quota limits, workers gracefully fall back down the cost-safe ladder (`Claude Sonnet 5.5 (High)` → `Medium` → `Gemini 4 Neon (Medium/Low)`) without silently upgrading to expensive tiers.
+- **Stage 4B (`slice-verify`) auto-escalates to `Medium`** (standard shards default to `Low`) when a shard has frequent flashbacks/non-monotonic jumps (`non_monotonic_jumps >= 3`) or dense short clips (`short_ost0_ratio >= 0.35` with `>= 5` clips under `2.5s`).
+- **Stage 4C (`plan-recheck`) auto-escalates to `Medium`** (standard shards default to `Low`) when any window uses `0.5s` dense sampling, a cross-act `--custom-window` / Hook clip (`_id <= 5`), `>= 3` clustered mismatches, `>= 2` coordinated `adjustable_neighbors`, or Round 2+ retries.
+- **Rate-Limit Safety**: On `429` or quota limits, workers gracefully fall back down the cost-safe ladder (`Claude Sonnet 5.5 (Medium)` → `Low` → `Gemini 4 Neon (Medium/Low)`) without silently upgrading to expensive tiers.
 
 </details>
 
@@ -187,7 +187,7 @@ film-narration test-tts --text "Voice preview test." --output /tmp/preview.mp3
 
 ```text
 narratoai-film-narration/
-├── plugin.json                         # Antigravity plugin manifest (v2.10.0)
+├── plugin.json                         # Antigravity plugin manifest (v2.11.0)
 ├── pyproject.toml & uv.lock            # Standalone Python 3.11+ dependencies
 ├── LICENSE                             # PolyForm Noncommercial License 1.0.0
 ├── bin/film-narration                  # Short-prefix CLI launcher
@@ -214,6 +214,7 @@ narratoai-film-narration/
 
 | Release | Key Milestones |
 | :--- | :--- |
+| **`v2.11`** | **Cost-Optimized 1-Tier Claude Routing Downgrade**: Downgraded all `Claude Sonnet 5.5` thinking tiers by 1 level (`High → Medium`, `Medium → Low`, and former `Low` baseline/Round-1 confirmation workers to `Gemini 4 Neon (Medium)`). `slice-verify` and `plan-recheck` now default to `Low` and auto-escalate hard shards to `Medium`, preserving Cross-Model Judge accuracy while cutting Claude token quota usage. |
 | **`v2.10`** | **Opt-In Original-Subtitle Protection & Docs Sync**: Enforced default-OFF original-subtitle protection (`--subtitle-mask` only when explicitly requested by the user, plus `--no-subtitle-mask-all`); upgraded `split-episode` read-only subtitle buffer to `±45s`, added `plan-recheck` `recommended_waves` guidance, and synced all CLI/docs to `v2.10.0`. |
 | **`v2.6`–`v2.9`** | **End-to-End Speedups & Tier-1 Zero-Approval Tools**: Fast Stage 1 keyframe scene detection & outro gap anchors (`v2.6`); Stage 4 deterministic gates, `p10` min-duration parity & anti-false-positive VF parser (`v2.7`); zero-drift fast contact-sheet extraction, 4K bilingual subtitle mask (`OST=1` default skip) & `--tts-cache-dir auto` resilient TTS cache (`v2.8`); Tier-1 `_worker_tools.py` zero-approval tools, Phase B handoff overrides & Swarm anti-deadlock protocol (`v2.9`). |
 | **`v2.5`** | **Cross-Model Visual Judge**: Upgraded all Evaluation & QA visual workers to **Claude Sonnet 5.5** with difficulty-adaptive `Low`/`Medium`/`High` thinking levels driven by `slice-verify` and `plan-recheck`. |

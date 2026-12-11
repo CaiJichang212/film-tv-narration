@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-"""Unit & CLI integration tests for Batch 5 (v2.5.0 Evaluation & QA Model Routing Upgrade):
-- Adaptive Claude Sonnet 5.5 (Low / Medium / High) routing for Evaluation & QA tasks
+"""Unit & CLI integration tests for Evaluation & QA Model Routing (v2.11.0 1-tier downgrade):
+- Cost-optimized Gemini 4 Neon (Medium) baseline + adaptive Claude Sonnet 5.5 (Low / Medium) routing
 - Deterministic Stage 4B `slice-verify` shard difficulty classification (CLI + _worker_tools.py parity)
 - Deterministic Stage 4C `plan-recheck` shard difficulty classification (`0.5s` dense / Hook / cluster / neighbor shift)
-- Cross-file documentation & rules consistency guard (no stale Gemini 4 Neon (Low) primary QA routing)
+- Cross-file documentation & rules consistency guard (no stale High default or Gemini 4 Neon (Low) primary QA)
 """
 
 from __future__ import annotations
@@ -37,9 +37,9 @@ def _run_wt(*args: str, cwd: Path) -> tuple[int, dict]:
 
 
 def test_b5_vf_shard_difficulty_classification_parity(tmp_path: Path):
-    # Shard 1: standard monotonic clips (>= 4s each) -> Medium
-    # Shard 2: dense rapid-cut short OST=0 clips (< 2.5s ratio >= 0.35) -> High
-    # Shard 3: non-monotonic flashback jumps (>= 3) -> High
+    # Shard 1: standard monotonic clips (>= 4s each) -> difficulty=medium, recommended=Low
+    # Shard 2: dense rapid-cut short OST=0 clips (< 2.5s ratio >= 0.35) -> difficulty=high, recommended=Medium
+    # Shard 3: non-monotonic flashback jumps (>= 3) -> difficulty=high, recommended=Medium
     script_items = [
         # Shard 1 (IDs 1..6)
         {"_id": 1, "video_id": 1, "video_name": "ep.mp4", "timestamp": "00:00:10,000-00:00:15,000", "picture": "a", "narration": "第一句正常镜头。", "OST": 0},
@@ -89,22 +89,22 @@ def test_b5_vf_shard_difficulty_classification_parity(tmp_path: Path):
     assert cli_out["shard_count"] == 3
     s1, s2, s3 = cli_out["shards"]
     assert s1["difficulty"] == "medium"
-    assert s1["recommended_thinking"] == "Medium"
-    assert s1["recommended_model"] == "Claude Sonnet 5.5 (Medium)"
+    assert s1["recommended_thinking"] == "Low"
+    assert s1["recommended_model"] == "Claude Sonnet 5.5 (Low)"
 
     assert s2["difficulty"] == "high"
-    assert s2["recommended_thinking"] == "High"
-    assert s2["recommended_model"] == "Claude Sonnet 5.5 (High)"
+    assert s2["recommended_thinking"] == "Medium"
+    assert s2["recommended_model"] == "Claude Sonnet 5.5 (Medium)"
     assert any("short_ost0_ratio" in r for r in s2["difficulty_reasons"])
 
     assert s3["difficulty"] == "high"
-    assert s3["recommended_thinking"] == "High"
-    assert s3["recommended_model"] == "Claude Sonnet 5.5 (High)"
+    assert s3["recommended_thinking"] == "Medium"
+    assert s3["recommended_model"] == "Claude Sonnet 5.5 (Medium)"
     assert any("non_monotonic_jumps" in r for r in s3["difficulty_reasons"])
 
     # Verify vf_slice_*.json persists recommended_model
     s2_json = json.loads(Path(s2["slice_json"]).read_text(encoding="utf-8"))
-    assert s2_json["recommended_model"] == "Claude Sonnet 5.5 (High)"
+    assert s2_json["recommended_model"] == "Claude Sonnet 5.5 (Medium)"
 
     # 2. _worker_tools.py slice-verify parity
     rc, wt_out = _run_wt(
@@ -132,14 +132,16 @@ def test_b5_plan_recheck_shard_difficulty_routing(tmp_path: Path):
         [{"adjustable_neighbors": []}],
     )
     assert res_std["difficulty"] == "medium"
-    assert res_std["recommended_model"] == "Claude Sonnet 5.5 (Medium)"
+    assert res_std["recommended_thinking"] == "Low"
+    assert res_std["recommended_model"] == "Claude Sonnet 5.5 (Low)"
 
     res_dense = cli_mod._classify_recheck_shard_difficulty(
         [{"name": "win_02", "clip_ids": [25], "interval": 0.5, "custom_window": False}],
         [{"adjustable_neighbors": []}],
     )
     assert res_dense["difficulty"] == "high"
-    assert res_dense["recommended_model"] == "Claude Sonnet 5.5 (High)"
+    assert res_dense["recommended_thinking"] == "Medium"
+    assert res_dense["recommended_model"] == "Claude Sonnet 5.5 (Medium)"
     assert "dense_0.5s_window" in res_dense["difficulty_reasons"]
 
     res_hook = cli_mod._classify_recheck_shard_difficulty(
@@ -147,6 +149,7 @@ def test_b5_plan_recheck_shard_difficulty_routing(tmp_path: Path):
         [{"adjustable_neighbors": []}],
     )
     assert res_hook["difficulty"] == "high"
+    assert res_hook["recommended_model"] == "Claude Sonnet 5.5 (Medium)"
     assert "hook_or_custom_window" in res_hook["difficulty_reasons"]
 
     res_cluster = cli_mod._classify_recheck_shard_difficulty(
@@ -154,6 +157,7 @@ def test_b5_plan_recheck_shard_difficulty_routing(tmp_path: Path):
         [{"adjustable_neighbors": []}],
     )
     assert res_cluster["difficulty"] == "high"
+    assert res_cluster["recommended_model"] == "Claude Sonnet 5.5 (Medium)"
     assert "multi_clip_cluster>=3" in res_cluster["difficulty_reasons"]
 
     res_neighbors = cli_mod._classify_recheck_shard_difficulty(
@@ -161,6 +165,7 @@ def test_b5_plan_recheck_shard_difficulty_routing(tmp_path: Path):
         [{"adjustable_neighbors": [{"_id": 54}, {"_id": 56}]}],
     )
     assert res_neighbors["difficulty"] == "high"
+    assert res_neighbors["recommended_model"] == "Claude Sonnet 5.5 (Medium)"
     assert "coordinated_neighbor_shift" in res_neighbors["difficulty_reasons"]
 
     # End-to-end cmd_plan_recheck CLI check (without --extract, no video needed)
@@ -192,11 +197,11 @@ def test_b5_plan_recheck_shard_difficulty_routing(tmp_path: Path):
     res = json.loads(proc.stdout)
     assert res["shard_count"] == 2
     by_cid = {sh["clip_ids"][0]: sh for sh in res["shards"]}
-    assert by_cid[2]["recommended_model"] == "Claude Sonnet 5.5 (High)"
-    assert by_cid[30]["recommended_model"] == "Claude Sonnet 5.5 (Medium)"
+    assert by_cid[2]["recommended_model"] == "Claude Sonnet 5.5 (Medium)"
+    assert by_cid[30]["recommended_model"] == "Claude Sonnet 5.5 (Low)"
 
     shard_hook = json.loads(Path(by_cid[2]["shard_json"]).read_text(encoding="utf-8"))
-    assert shard_hook["recommended_model"] == "Claude Sonnet 5.5 (High)"
+    assert shard_hook["recommended_model"] == "Claude Sonnet 5.5 (Medium)"
     assert "hook_or_custom_window" in shard_hook["difficulty_reasons"]
 
 
@@ -207,21 +212,28 @@ def test_b5_eval_model_routing_docs_consistency():
     playbook_md = (PLUGIN_ROOT / "skills" / "film-tv-narration" / "references" / "troubleshooting-and-best-practices.md").read_text(encoding="utf-8")
     agents_md = (PLUGIN_ROOT / "rules" / "AGENTS.md").read_text(encoding="utf-8")
     readme_md = (PLUGIN_ROOT / "README.md").read_text(encoding="utf-8")
+    readme_en = (PLUGIN_ROOT / "README_EN.md").read_text(encoding="utf-8")
     plugin_json = json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))
 
-    # 1. Claude Sonnet 5.5 adaptive routing present across all docs
-    for text in (skill_md, routing_md, prompts_md, playbook_md, agents_md, readme_md, plugin_json["description"]):
+    # 1. Claude Sonnet 5.5 adaptive Low/Medium routing present across all docs
+    for text in (skill_md, routing_md, prompts_md, playbook_md, agents_md, readme_md, readme_en, plugin_json["description"]):
         assert "Claude Sonnet 5.5" in text
 
-    # 2. Gemini 4 Carbon and Claude Opus 5.5 remain excluded by default
-    for text in (skill_md, routing_md, agents_md, readme_md):
+    # 2. Gemini 4 Carbon, Claude Opus 5.5, and Claude Sonnet 5.5 (High) remain excluded by default
+    for text in (skill_md, routing_md, agents_md, readme_md, readme_en):
         assert "Gemini 4 Carbon" in text and "Claude Opus 5.5" in text
+        assert "Claude Sonnet 5.5 (High)" in text  # explicitly listed as excluded
 
-    # 3. No stale Gemini 4 Neon (Low) assigned to primary QA workers in SKILL / AGENTS / prompts / README
-    for text in (skill_md, prompts_md, agents_md, readme_md):
+    # 3. Lightweight baseline / Round-1 QA uses Gemini 4 Neon (Medium); no stale Gemini 4 Neon (Low) primary QA
+    for text in (skill_md, prompts_md, agents_md):
+        assert "Gemini 4 Neon (Medium)" in text
         assert "Gemini 4 Neon (Low)" not in text
 
-    # 4. Fallback chain in model-routing.md covers all 3 Claude Sonnet 5.5 thinking tiers
-    assert "`Claude Sonnet 5.5 (High)` -> `Claude Sonnet 5.5 (Medium)`" in routing_md
-    assert "`Claude Sonnet 5.5 (Medium)` -> `Claude Sonnet 5.5 (Low)`" in routing_md
-    assert "`Claude Sonnet 5.5 (Low)` -> `Gemini 4 Neon (Low)`" in routing_md
+    # 4. Stage 4B/4C prompt templates & SKILL assign Low / Medium (no High assignment in prompts)
+    assert "Claude Sonnet 5.5 (High)" not in prompts_md
+    assert "Claude Sonnet 5.5 (Low / Medium)" in prompts_md
+    assert "Claude Sonnet 5.5 (Low)` (auto-escalate shard to `Claude Sonnet 5.5 (Medium)`" in skill_md
+
+    # 5. Fallback chain in model-routing.md covers active Claude Sonnet 5.5 Low/Medium tiers
+    assert "`Claude Sonnet 5.5 (Medium)` -> `Claude Sonnet 5.5 (Low)` -> `Gemini 4 Neon (Medium)`" in routing_md
+    assert "`Claude Sonnet 5.5 (Low)` -> `Gemini 4 Neon (Medium)` -> `Gemini 4 Neon (Low)`" in routing_md
