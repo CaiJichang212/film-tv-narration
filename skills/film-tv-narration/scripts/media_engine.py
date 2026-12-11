@@ -25,6 +25,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from subtitle_engine import (
     build_subtitle_index,
     detect_subtitle_encoding,
+    effective_narration_cps,
     ms_to_timestamp,
     parse_script_timestamp_range,
     read_subtitle_text,
@@ -687,17 +688,19 @@ def extract_script_verification_sheets(
             txt_file = tmp_dir / f"label_{idx:04d}.txt"
             txt_file.write_text(spec["label"], encoding="utf-8")
 
-            tile_png = tmp_dir / f"tile_{idx:04d}.png"
+            tile_path = tmp_dir / f"tile_{idx:04d}.{tile_ext}"
             escaped_txt = _escape_ffmpeg_filter_path(str(txt_file))
             vf = (
                 f"scale={tile_w}:-2,pad=iw:ih+32:0:32:color=black,"
                 f"drawbox=x=0:y=0:w=iw:h=32:color=black@0.9:t=fill,"
                 f"drawtext={font_opt}textfile='{escaped_txt}':fontcolor=white:fontsize=14:x=8:y=9"
             )
-            subprocess.run(
-                [
-                    "ffmpeg",
-                    "-y",
+
+            def _build_verify_cmd(use_hwaccel: bool) -> List[str]:
+                cmd = ["ffmpeg", "-y"]
+                if use_hwaccel and sys.platform == "darwin":
+                    cmd.extend(["-hwaccel", "videotoolbox"])
+                cmd.extend([
                     "-ss",
                     f"{spec['sample_second']:.3f}",
                     "-i",
@@ -706,15 +709,17 @@ def extract_script_verification_sheets(
                     "1",
                     "-vf",
                     vf,
-                    "-c:v",
-                    "png",
-                    str(tile_png),
-                ],
-                capture_output=True,
-                text=True,
+                    *tile_codec,
+                    str(tile_path),
+                ])
+                return cmd
+
+            _run_ffmpeg_with_hwaccel(
+                _build_verify_cmd,
+                try_hwaccel=(video_widths.get(spec["src_video"], 0) >= 2560),
                 check=True,
             )
-            return (tile_png, spec)
+            return (tile_path, spec)
 
         tile_tasks = list(enumerate(sample_specs))
         workers = _resolve_extract_workers(len(tile_tasks), max_workers)
@@ -726,7 +731,7 @@ def extract_script_verification_sheets(
 
         tile_h = probe_video(str(tile_records[0][0]))["height"]
 
-        blank_png = tmp_dir / "blank.png"
+        blank_tile = tmp_dir / f"blank.{tile_ext}"
         subprocess.run(
             [
                 "ffmpeg",
@@ -737,9 +742,8 @@ def extract_script_verification_sheets(
                 f"color=c=black:s={tile_w}x{tile_h or 392}:d=0.1",
                 "-frames:v",
                 "1",
-                "-c:v",
-                "png",
-                str(blank_png),
+                *tile_codec,
+                str(blank_tile),
             ],
             capture_output=True,
             text=True,
@@ -757,7 +761,7 @@ def extract_script_verification_sheets(
             _sheet_num, batch, sheet_path = job
             _write_contact_sheet_image(
                 [b[0] for b in batch],
-                blank_png,
+                blank_tile,
                 per_sheet=per_sheet,
                 cols=cols,
                 tile_w=tile_w,
@@ -1546,13 +1550,37 @@ def batch_extract_recheck_sheets(
     """Extract micro-window contact sheets for multiple mismatched clip windows in one CLI call."""
     out_root = Path(output_dir).expanduser().resolve()
     out_root.mkdir(parents=True, exist_ok=True)
-    results: List[Dict[str, Any]] = []
-    total_sheets = 0
+    if not windows:
+        return {
+            "output_dir": str(out_root),
+            "window_count": 0,
+            "total_sheet_count": 0,
+            "windows": [],
+        }
 
-    for idx, win in enumerate(windows, start=1):
+    default_src = str(Path(video_path).expanduser().resolve())
+    meta_cache: Dict[str, Dict[str, Any]] = {default_src: probe_video(default_src)}
+    for win in windows:
+        raw_vid = win.get("video")
+        if raw_vid:
+            win_src = str(Path(str(raw_vid)).expanduser().resolve())
+            if win_src not in meta_cache:
+                meta_cache[win_src] = probe_video(win_src)
+
+    cues: Optional[List[Any]] = None
+    if subtitles_path and Path(subtitles_path).expanduser().exists():
+        sub_text_raw = read_subtitle_text(Path(subtitles_path).expanduser().resolve())
+        cues = build_subtitle_index(sub_text_raw, list(meta_cache.keys()))
+
+    win_parallel = min(4, max(1, len(windows)))
+    total_budget = int(max_workers) if (max_workers and int(max_workers) > 0) else min(8, max(2, os.cpu_count() or 4))
+    sub_workers = max(1, total_budget // win_parallel)
+
+    def _run_window(task: Tuple[int, Dict[str, Any]]) -> Dict[str, Any]:
+        idx, win = task
         raw_name = str(win.get("name") or f"win_{idx:02d}").strip()
         safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name).strip("_") or f"win_{idx:02d}"
-        win_video = str(win.get("video") or video_path)
+        win_video = str(Path(str(win.get("video") or default_src)).expanduser().resolve())
         start_sec = float(win.get("start", 0.0))
         end_sec = float(win["end"]) if win.get("end") is not None else None
         interval_sec = float(win.get("interval", 1.5))
@@ -1569,22 +1597,29 @@ def batch_extract_recheck_sheets(
             tile_width=tile_width,
             image_format=image_format,
             jpeg_quality=jpeg_quality,
-            max_workers=max_workers,
+            max_workers=sub_workers,
+            meta=meta_cache[win_video],
+            subtitle_cues=cues,
         )
-        total_sheets += len(sheets)
-        results.append(
-            {
-                "name": safe_name,
-                "clip_ids": win.get("clip_ids") or [],
-                "start": start_sec,
-                "end": end_sec,
-                "interval": interval_sec,
-                "output_dir": str(win_dir),
-                "sheet_count": len(sheets),
-                "sheets": [s["sheet_path"] for s in sheets],
-            }
-        )
+        return {
+            "name": safe_name,
+            "clip_ids": win.get("clip_ids") or [],
+            "start": start_sec,
+            "end": end_sec,
+            "interval": interval_sec,
+            "output_dir": str(win_dir),
+            "sheet_count": len(sheets),
+            "sheets": [s["sheet_path"] for s in sheets],
+        }
 
+    indexed_windows = list(enumerate(windows, start=1))
+    if win_parallel == 1:
+        results = [_run_window(t) for t in indexed_windows]
+    else:
+        with ThreadPoolExecutor(max_workers=win_parallel) as pool:
+            results = list(pool.map(_run_window, indexed_windows))
+
+    total_sheets = sum(int(r["sheet_count"]) for r in results)
     return {
         "output_dir": str(out_root),
         "window_count": len(results),
@@ -2189,6 +2224,34 @@ def _resolve_target_fps(video_meta_cache: Dict[str, Dict[str, Any]]) -> str:
     return "30"
 
 
+def _resolve_subtitle_mask_geometry(
+    width: int,
+    height: int,
+    *,
+    mask_y: Optional[float] = None,
+    mask_height: Optional[float] = None,
+    mask_blur: int = 0,
+) -> Tuple[int, int, int, int, int]:
+    """Return clamped (mx, my, mw, mh, blur) for bottom hardcoded-subtitle blur mask."""
+    is_portrait = height > width
+    default_y = 0.79 if is_portrait else 0.78
+    default_h = 0.16 if is_portrait else 0.18
+    y_ratio = max(0.0, min(0.95, float(mask_y) if mask_y is not None else default_y))
+    h_ratio = max(0.02, min(0.50, float(mask_height) if mask_height is not None else default_h))
+    if y_ratio + h_ratio > 0.99:
+        h_ratio = max(0.02, 0.99 - y_ratio)
+        if y_ratio + h_ratio > 0.99:
+            y_ratio = max(0.0, 0.99 - h_ratio)
+    mx = int(width * (0.08 if is_portrait else 0.10))
+    my = int(height * y_ratio)
+    mw = max(4, int(width * (0.84 if is_portrait else 0.80)))
+    mh = max(4, int(height * h_ratio))
+    raw_blur = int(mask_blur or 0)
+    blur = raw_blur if raw_blur > 0 else max(14, int(round((20 if is_portrait else 18) * height / 1080.0)))
+    blur = max(1, min(blur, max(1, min(mw, mh) // 2 - 1)))
+    return mx, my, mw, mh, blur
+
+
 def _build_clip_video_filter_args(
     base_vf: str,
     *,
@@ -2201,21 +2264,20 @@ def _build_clip_video_filter_args(
 
     mask_enabled = bool(single_pass_cfg.get("subtitle_mask_enabled"))
     has_ass = clip_ass_path is not None and clip_ass_path.exists()
-    if not mask_enabled:
+    if not mask_enabled or (clip_ass_path is None and not bool(single_pass_cfg.get("subtitle_mask_ost1", False))):
         vf_parts = [base_vf]
         if has_ass:
             vf_parts.append(f"ass='{_escape_ffmpeg_filter_path(str(clip_ass_path))}'")
         vf_parts.append("format=yuv420p")
         return ["-vf", ",".join(vf_parts)], "0:v:0"
 
-    width = int(single_pass_cfg["width"])
-    height = int(single_pass_cfg["height"])
-    is_portrait = height > width
-    mx = int(width * (0.08 if is_portrait else 0.10))
-    my = int(height * (0.79 if is_portrait else 0.78))
-    mw = int(width * (0.84 if is_portrait else 0.80))
-    mh = int(height * (0.16 if is_portrait else 0.14))
-    blur = 20 if is_portrait else 14
+    mx, my, mw, mh, blur = _resolve_subtitle_mask_geometry(
+        int(single_pass_cfg["width"]),
+        int(single_pass_cfg["height"]),
+        mask_y=single_pass_cfg.get("subtitle_mask_y"),
+        mask_height=single_pass_cfg.get("subtitle_mask_height"),
+        mask_blur=int(single_pass_cfg.get("subtitle_mask_blur") or 0),
+    )
 
     graph = [
         f"[0:v]{base_vf},split[base][toblur]",
@@ -2257,6 +2319,9 @@ def _render_single_clip(
     ost = int(item.get("OST", 0))
     narration = str(item.get("narration") or "").strip()
     clip_out = clips_dir / f"clip_{idx:04d}.mp4"
+
+    src_width = int(meta.get("width", 0) or 0)
+    try_hwaccel = src_width >= 2560
 
     if ost == 0:
         tts_file = audio_dir / f"tts_{idx:04d}.mp3"
@@ -2307,38 +2372,42 @@ def _render_single_clip(
         )
         atempo_chain = build_atempo_filter_chain(tts_atempo_rate)
         af_parts = [p for p in (atempo_chain, f"volume={tts_volume:.2f}", f"apad=whole_dur={final_clip_dur:.3f}") if p]
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-ss",
-            f"{start_sec:.3f}",
-            "-t",
-            f"{source_take:.3f}",
-            "-i",
-            src_video,
-            "-i",
-            str(tts_file),
-            *v_filter_args,
-            "-af",
-            ",".join(af_parts),
-            "-map",
-            v_map,
-            "-map",
-            "1:a:0",
-            "-t",
-            f"{final_clip_dur:.3f}",
-            *video_enc_args,
-            "-c:a",
-            "aac",
-            "-ar",
-            "48000",
-            "-ac",
-            "2",
-            "-threads",
-            str(threads),
-            str(clip_out),
-        ]
-        subprocess.run(cmd, capture_output=True, text=True, check=True)
+        def _build_ost0_cmd(use_hwaccel: bool) -> List[str]:
+            cmd = ["ffmpeg", "-y"]
+            if use_hwaccel and sys.platform == "darwin":
+                cmd.extend(["-hwaccel", "videotoolbox"])
+            cmd.extend([
+                "-ss",
+                f"{start_sec:.3f}",
+                "-t",
+                f"{source_take:.3f}",
+                "-i",
+                src_video,
+                "-i",
+                str(tts_file),
+                *v_filter_args,
+                "-af",
+                ",".join(af_parts),
+                "-map",
+                v_map,
+                "-map",
+                "1:a:0",
+                "-t",
+                f"{final_clip_dur:.3f}",
+                *video_enc_args,
+                "-c:a",
+                "aac",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-threads",
+                str(threads),
+                str(clip_out),
+            ])
+            return cmd
+
+        _run_ffmpeg_with_hwaccel(_build_ost0_cmd, try_hwaccel=try_hwaccel, check=True)
         actual_dur_ms = int(round(probe_media_duration(clip_out) * 1000))
         return {
             "idx": idx,
@@ -2362,68 +2431,70 @@ def _render_single_clip(
         single_pass_cfg=single_pass_cfg,
         clip_ass_path=None,
     )
-    if has_audio:
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-ss",
-            f"{start_sec:.3f}",
-            "-t",
-            f"{target_dur:.3f}",
-            "-i",
-            src_video,
-            *v_filter_args,
-            "-af",
-            f"volume={original_volume:.2f}",
-            "-map",
-            v_map,
-            "-map",
-            "0:a:0",
-            *video_enc_args,
-            "-c:a",
-            "aac",
-            "-ar",
-            "48000",
-            "-ac",
-            "2",
-            "-threads",
-            str(threads),
-            str(clip_out),
-        ]
-    else:
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-ss",
-            f"{start_sec:.3f}",
-            "-t",
-            f"{target_dur:.3f}",
-            "-i",
-            src_video,
-            "-f",
-            "lavfi",
-            "-t",
-            f"{target_dur:.3f}",
-            "-i",
-            "anullsrc=channel_layout=stereo:sample_rate=48000",
-            *v_filter_args,
-            "-map",
-            v_map,
-            "-map",
-            "1:a:0",
-            "-shortest",
-            *video_enc_args,
-            "-c:a",
-            "aac",
-            "-ar",
-            "48000",
-            "-ac",
-            "2",
-            "-threads",
-            str(threads),
-            str(clip_out),
-        ]
-    subprocess.run(cmd, capture_output=True, text=True, check=True)
+    def _build_ost1_cmd(use_hwaccel: bool) -> List[str]:
+        cmd = ["ffmpeg", "-y"]
+        if use_hwaccel and sys.platform == "darwin":
+            cmd.extend(["-hwaccel", "videotoolbox"])
+        if has_audio:
+            cmd.extend([
+                "-ss",
+                f"{start_sec:.3f}",
+                "-t",
+                f"{target_dur:.3f}",
+                "-i",
+                src_video,
+                *v_filter_args,
+                "-af",
+                f"volume={original_volume:.2f}",
+                "-map",
+                v_map,
+                "-map",
+                "0:a:0",
+                *video_enc_args,
+                "-c:a",
+                "aac",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-threads",
+                str(threads),
+                str(clip_out),
+            ])
+        else:
+            cmd.extend([
+                "-ss",
+                f"{start_sec:.3f}",
+                "-t",
+                f"{target_dur:.3f}",
+                "-i",
+                src_video,
+                "-f",
+                "lavfi",
+                "-t",
+                f"{target_dur:.3f}",
+                "-i",
+                "anullsrc=channel_layout=stereo:sample_rate=48000",
+                *v_filter_args,
+                "-map",
+                v_map,
+                "-map",
+                "1:a:0",
+                "-shortest",
+                *video_enc_args,
+                "-c:a",
+                "aac",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-threads",
+                str(threads),
+                str(clip_out),
+            ])
+        return cmd
+
+    _run_ffmpeg_with_hwaccel(_build_ost1_cmd, try_hwaccel=try_hwaccel, check=True)
     actual_dur_ms = int(round(probe_media_duration(clip_out) * 1000))
     return {
         "idx": idx,
@@ -2471,8 +2542,9 @@ def _percentile(sorted_vals: Sequence[float], q: float) -> float:
 
 
 def _compute_predicted_ost_ratio(script_items: Sequence[Dict[str, Any]]) -> float:
-    ost1_src_ms = 0
-    total_src_ms = 0
+    """Compute raw source-duration OST=1 percentage across script items."""
+    ost0_ms = 0
+    ost1_ms = 0
     for item in script_items:
         ts = str(item.get("timestamp") or "").strip()
         if not ts:
@@ -2482,12 +2554,49 @@ def _compute_predicted_ost_ratio(script_items: Sequence[Dict[str, Any]]) -> floa
         except Exception:
             continue
         dur_ms = max(0, int(e_ms) - int(s_ms))
-        total_src_ms += dur_ms
         if int(item.get("OST", 0)) == 1:
-            ost1_src_ms += dur_ms
-    if total_src_ms <= 0:
+            ost1_ms += dur_ms
+        else:
+            ost0_ms += dur_ms
+    total_ms = ost0_ms + ost1_ms
+    if total_ms <= 0:
         return 0.0
-    return round((ost1_src_ms / float(total_src_ms)) * 100.0, 1)
+    return round((ost1_ms / float(total_ms)) * 100.0, 1)
+
+
+def _compute_post_trim_predicted_ost_ratio(
+    script_items: Sequence[Dict[str, Any]],
+    *,
+    expected_cps: float = 0.0,
+    voice_rate: float = 0.0,
+) -> float:
+    """Compute post-trim effective OST=1 percentage (matching validate-script)."""
+    eff_cps = (
+        float(expected_cps)
+        if (expected_cps and float(expected_cps) > 0)
+        else (effective_narration_cps(float(voice_rate)) if (voice_rate and float(voice_rate) > 0) else effective_narration_cps())
+    )
+    eff_ost0_s = 0.0
+    eff_ost1_s = 0.0
+    for item in script_items:
+        ts = str(item.get("timestamp") or "").strip()
+        if not ts:
+            continue
+        try:
+            s_ms, e_ms, _ = parse_script_timestamp_range(ts)
+        except Exception:
+            continue
+        dur_s = max(0, int(e_ms) - int(s_ms)) / 1000.0
+        if int(item.get("OST", 0)) == 1:
+            eff_ost1_s += dur_s
+        else:
+            nar_chars = len(re.sub(r"\s+", "", str(item.get("narration") or "")))
+            est_tts_s = nar_chars / max(0.1, eff_cps)
+            eff_ost0_s += min(dur_s, est_tts_s)
+    eff_total_s = eff_ost0_s + eff_ost1_s
+    if eff_total_s <= 0.0:
+        return 0.0
+    return round((eff_ost1_s / eff_total_s) * 100.0, 1)
 
 
 def compute_render_telemetry(
@@ -2530,6 +2639,7 @@ def compute_render_telemetry(
         "actual_cps_mean": actual_cps_mean,
         "actual_cps_p10": actual_cps_p10,
         "ost_ratio_predicted": ost_ratio_predicted,
+        "ost_ratio_post_trim_predicted": _compute_post_trim_predicted_ost_ratio(script_items),
         "ost_ratio_actual": ost_ratio_actual,
         "freeze_frame_ids": freeze_frame_ids,
     }
@@ -2583,6 +2693,7 @@ def inspect_tts_cache_coverage(
         "tts_reuse_hits": reuse_hits,
         "hit_rate_percent": round((hits / float(ost0_total)) * 100.0, 1) if ost0_total > 0 else 0.0,
         "ost_ratio_predicted": _compute_predicted_ost_ratio(script_items),
+        "ost_ratio_post_trim_predicted": _compute_post_trim_predicted_ost_ratio(script_items, voice_rate=speed),
     }
 
 
@@ -2656,6 +2767,10 @@ def render_narration_video(
     bgm_volume: float = 0.2,
     subtitle_enabled: bool = True,
     subtitle_mask_enabled: bool = False,
+    subtitle_mask_y: Optional[float] = None,
+    subtitle_mask_height: Optional[float] = None,
+    subtitle_mask_blur: int = 0,
+    subtitle_mask_all: bool = False,
     font_name: str = "Hiragino Sans GB",
     font_size: int = 0,
     threads: int = 0,
@@ -2697,6 +2812,10 @@ def render_narration_video(
             "height": height,
             "subtitle_enabled": subtitle_enabled,
             "subtitle_mask_enabled": subtitle_mask_enabled,
+            "subtitle_mask_y": subtitle_mask_y,
+            "subtitle_mask_height": subtitle_mask_height,
+            "subtitle_mask_blur": int(subtitle_mask_blur or 0),
+            "subtitle_mask_ost1": bool(subtitle_mask_all),
             "font_name": font_name,
             "font_size": resolved_fs,
             "margin_v": auto_mv,
@@ -2724,6 +2843,11 @@ def render_narration_video(
         max(1, int(clip_workers))
         if clip_workers and int(clip_workers) > 0
         else min(8, max(4, os.cpu_count() or 4))
+    )
+    eff_threads = (
+        int(threads)
+        if int(threads or 0) > 0
+        else max(1, (os.cpu_count() or 8) // max(1, resolved_clip_workers))
     )
 
     # Stage A + B (Pipeline Overlap): OST=1 and cached-TTS clips render immediately while fresh TTS streams into clip_pool
@@ -2773,7 +2897,7 @@ def render_narration_video(
                         target_fps=target_fps,
                         tts_volume=tts_volume,
                         original_volume=original_volume,
-                        threads=threads,
+                        threads=eff_threads,
                         video_enc_args=video_enc_args,
                         tts_atempo_rate=atempo_r,
                         single_pass_cfg=single_pass_cfg,
@@ -2972,12 +3096,13 @@ def render_narration_video(
             if need_video_filter:
                 v_curr = "[0:v]"
                 if subtitle_mask_enabled:
-                    is_portrait = height > width
-                    mx = int(width * (0.08 if is_portrait else 0.10))
-                    my = int(height * (0.79 if is_portrait else 0.78))
-                    mw = int(width * (0.84 if is_portrait else 0.80))
-                    mh = int(height * (0.16 if is_portrait else 0.14))
-                    blur = 20 if is_portrait else 14
+                    mx, my, mw, mh, blur = _resolve_subtitle_mask_geometry(
+                        width,
+                        height,
+                        mask_y=subtitle_mask_y,
+                        mask_height=subtitle_mask_height,
+                        mask_blur=subtitle_mask_blur,
+                    )
                     filter_parts.append(
                         f"{v_curr}split[base][toblur];"
                         f"[toblur]crop={mw}:{mh}:{mx}:{my},boxblur={blur}:1[blurred];"
@@ -3047,6 +3172,10 @@ def render_narration_video(
         "font_size_effective": resolved_fs,
         "subtitle_enabled": subtitle_enabled,
         "subtitle_mask_enabled": subtitle_mask_enabled,
+        "subtitle_mask_y": subtitle_mask_y,
+        "subtitle_mask_height": subtitle_mask_height,
+        "subtitle_mask_blur": int(subtitle_mask_blur or 0),
+        "subtitle_mask_all": bool(subtitle_mask_all),
         "no_upscale": no_upscale,
         "single_pass": single_pass_active,
         "tts_workers": resolved_tts_workers,
@@ -3236,22 +3365,28 @@ def build_stage5_render_qa(
     n_samples = max(2, int(sample_count))
     ost0_mids: List[float] = []
     ost1_mids: List[float] = []
+    ts_to_ost: Dict[float, int] = {}
+    clip_ranges: List[Tuple[int, int, int]] = []
 
     if clip_manifest:
         cursor_ms = 0
         for clip in clip_manifest:
             dur_ms = max(100, int(clip.get("duration_ms", 0)))
+            ost_val = 1 if int(clip.get("ost", 0)) == 1 else 0
+            clip_ranges.append((cursor_ms, cursor_ms + dur_ms, ost_val))
             mid_sec = round(min(max(0.2, (cursor_ms + dur_ms * 0.5) / 1000.0), max(0.2, duration - 0.2)), 2)
-            if int(clip.get("ost", 0)) == 1:
+            if ost_val == 1:
                 ost1_mids.append(mid_sec)
             else:
                 ost0_mids.append(mid_sec)
+            ts_to_ost[mid_sec] = ost_val
             cursor_ms += dur_ms
     elif subtitles_path and Path(subtitles_path).expanduser().exists():
         cues = build_subtitle_index(read_subtitle_text(Path(subtitles_path).expanduser().resolve()), [str(src)])
         for cue in cues:
             mid_sec = round(min(max(0.2, (cue.start_ms + cue.end_ms) / 2000.0), max(0.2, duration - 0.2)), 2)
             ost0_mids.append(mid_sec)
+            ts_to_ost[mid_sec] = 0
         # Detect gaps >= 3s between subtitle cues (typical OST=1 raw-dialogue windows)
         for idx in range(len(cues) - 1):
             gap_ms = cues[idx + 1].start_ms - cues[idx].end_ms
@@ -3259,6 +3394,7 @@ def build_stage5_render_qa(
                 gap_mid = round((cues[idx].end_ms + cues[idx + 1].start_ms) / 2000.0, 2)
                 if 0.2 < gap_mid < max(0.3, duration - 0.2):
                     ost1_mids.append(gap_mid)
+                    ts_to_ost[gap_mid] = 1
 
     picked: List[float] = []
     if ost0_mids or ost1_mids:
@@ -3266,6 +3402,15 @@ def build_stage5_render_qa(
         ost0_target = min(len(ost0_mids), n_samples - ost1_target)
         picked.extend(_pick_evenly(ost0_mids, ost0_target))
         picked.extend(_pick_evenly(ost1_mids, ost1_target))
+
+    def _infer_ost_at(ts_sec: float) -> int:
+        if ts_sec in ts_to_ost:
+            return ts_to_ost[ts_sec]
+        ts_ms = int(round(ts_sec * 1000))
+        for s_ms, e_ms, ost_v in clip_ranges:
+            if s_ms <= ts_ms < e_ms:
+                return ost_v
+        return 0
 
     # Deduplicate and top up evenly across video if fewer than requested
     unique_ts = sorted({round(t, 2) for t in picked if 0.0 <= t <= max(0.1, duration)})
@@ -3276,10 +3421,16 @@ def build_stage5_render_qa(
             cand = round(step * (i + 1), 2)
             if all(abs(cand - u) >= 0.4 for u in unique_ts):
                 unique_ts.append(cand)
+                if cand not in ts_to_ost:
+                    ts_to_ost[cand] = _infer_ost_at(cand)
             if len(unique_ts) >= n_samples:
                 break
         unique_ts = sorted(unique_ts)[:n_samples]
 
+    timestamp_labels = {
+        ts: ("[OST=1 原声]" if ts_to_ost.get(ts, 0) == 1 else "[OST=0]")
+        for ts in unique_ts
+    }
     sheet_details = extract_contact_sheets(
         str(src),
         output_dir,
@@ -3291,6 +3442,8 @@ def build_stage5_render_qa(
         image_format=image_format,
         jpeg_quality=jpeg_quality,
         max_workers=max_workers,
+        timestamp_labels=timestamp_labels,
+        meta=meta,
     )
 
     return {
@@ -3301,6 +3454,14 @@ def build_stage5_render_qa(
         "audio_codec": meta.get("audio_codec", ""),
         "sync_audit": effective_audit,
         "sampled_timestamps": unique_ts,
+        "sampled_frames": [
+            {
+                "timestamp": ts,
+                "ost": ts_to_ost.get(ts, 0),
+                "note": "original_sound" if ts_to_ost.get(ts, 0) == 1 else "narration",
+            }
+            for ts in unique_ts
+        ],
         "sheet_count": len(sheet_details),
         "sheets": [s["sheet_path"] for s in sheet_details],
         "sheet_details": sheet_details,

@@ -9,12 +9,69 @@ import asyncio
 import base64
 import random
 import subprocess
+import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, TypeVar
 
 import requests
+
+_T = TypeVar("_T")
+_THREAD_LOCAL = threading.local()
+_ORIG_REQUESTS_POST = requests.post
+_ORIG_REQUESTS_GET = requests.get
+
+
+def _get_http_session() -> requests.Session:
+    """Return a per-thread reusable requests.Session for connection pooling across TTS clips."""
+    sess = getattr(_THREAD_LOCAL, "http_session", None)
+    if sess is None:
+        sess = requests.Session()
+        _THREAD_LOCAL.http_session = sess
+    return sess
+
+
+def _http_post(url: str, **kwargs: Any) -> requests.Response:
+    if requests.post is not _ORIG_REQUESTS_POST:
+        return requests.post(url, **kwargs)
+    return _get_http_session().post(url, **kwargs)
+
+
+def _http_get(url: str, **kwargs: Any) -> requests.Response:
+    if requests.get is not _ORIG_REQUESTS_GET:
+        return requests.get(url, **kwargs)
+    return _get_http_session().get(url, **kwargs)
+
+
+def _retry_tts(
+    fn: Callable[[], _T],
+    retries: int = 2,
+    base_delay: float = 1.0,
+) -> _T:
+    """Execute TTS callable with exponential backoff + jitter on transient network/subprocess errors."""
+    max_attempts = max(1, int(retries) + 1)
+    last_exc: Optional[Exception] = None
+    for attempt in range(max_attempts):
+        try:
+            return fn()
+        except (ValueError, FileNotFoundError):
+            raise
+        except requests.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else 0
+            if 400 <= status < 500 and status not in {408, 429}:
+                raise
+            last_exc = exc
+        except Exception as exc:
+            msg = str(exc)
+            if isinstance(exc, RuntimeError) and ("requires '" in msg or "is missing" in msg):
+                raise
+            last_exc = exc
+        if attempt + 1 < max_attempts:
+            delay = min(16.0, float(base_delay) * (2**attempt) + random.uniform(0.0, 0.35))
+            time.sleep(delay)
+    assert last_exc is not None
+    raise last_exc
 
 
 def _synthesize_mimo_tts(text: str, voice_name: str, output_file: Path, options: Dict[str, Any]) -> None:
@@ -57,7 +114,7 @@ def _synthesize_mimo_tts(text: str, voice_name: str, output_file: Path, options:
     audio_bytes: Optional[bytes] = None
     for attempt in range(retries):
         try:
-            resp = requests.post(endpoint, headers=headers, json=payload, timeout=timeout)
+            resp = _http_post(endpoint, headers=headers, json=payload, timeout=timeout)
             resp.raise_for_status()
             data = resp.json()
             audio_b64 = (
@@ -150,7 +207,7 @@ def _synthesize_doubao_tts(
             "operation": "query",
         },
     }
-    resp = requests.post(url, headers=headers, json=payload, timeout=60)
+    resp = _http_post(url, headers=headers, json=payload, timeout=60)
     resp.raise_for_status()
     data = resp.json()
     audio_b64 = data.get("data", "")
@@ -166,7 +223,7 @@ def _synthesize_qwen3_tts(text: str, voice_name: str, output_file: Path, options
         raise RuntimeError("Qwen3 TTS requires 'api_key' (DashScope API Key).")
     voice = str(voice_name or "Cherry").replace("qwen3:", "").strip()
     model = str(options.get("model_name", "qwen3-tts-flash") or "qwen3-tts-flash")
-    resp = requests.post(
+    resp = _http_post(
         "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
         json={"model": model, "input": {"text": text.strip(), "voice": voice}},
@@ -177,7 +234,7 @@ def _synthesize_qwen3_tts(text: str, voice_name: str, output_file: Path, options
     audio_url = data.get("output", {}).get("audio", {}).get("url", "")
     if not audio_url:
         raise RuntimeError(f"Qwen3 TTS did not return audio URL: {str(data)[:200]}")
-    audio_resp = requests.get(audio_url, timeout=60)
+    audio_resp = _http_get(audio_url, timeout=60)
     audio_resp.raise_for_status()
     output_file.parent.mkdir(parents=True, exist_ok=True)
     output_file.write_bytes(audio_resp.content)
@@ -201,7 +258,7 @@ def _synthesize_azure_speech(
         f"<speak version='1.0' xml:lang='zh-CN'>"
         f"<voice name='{voice}'><prosody rate='{rate_pct:+d}%'>{text.strip()}</prosody></voice></speak>"
     )
-    resp = requests.post(
+    resp = _http_post(
         f"https://{region}.tts.speech.microsoft.com/cognitiveservices/v1",
         headers={
             "Ocp-Apim-Subscription-Key": key,
@@ -246,7 +303,7 @@ def _synthesize_local_http_tts(
         if options.get("emotion"):
             form_data["emotion"] = str(options["emotion"])
         with Path(ref_audio).open("rb") as fh:
-            resp = requests.post(endpoint, data=form_data, files={"reference_audio": fh}, timeout=120)
+            resp = _http_post(endpoint, data=form_data, files={"reference_audio": fh}, timeout=120)
         resp.raise_for_status()
         output_file.parent.mkdir(parents=True, exist_ok=True)
         output_file.write_bytes(resp.content)
@@ -260,7 +317,7 @@ def _synthesize_local_http_tts(
     }
     if ref_audio:
         payload["reference_audio"] = ref_audio
-    resp = requests.post(api_url, json=payload, timeout=120)
+    resp = _http_post(api_url, json=payload, timeout=120)
     resp.raise_for_status()
     output_file.parent.mkdir(parents=True, exist_ok=True)
     output_file.write_bytes(resp.content)
@@ -326,20 +383,22 @@ def synthesize_tts(
     out = Path(output_file).expanduser().resolve()
     engine = str(engine_id or "").strip().lower()
 
+    retries = max(0, int(options.get("retries", 2) if options.get("retries") is not None else 2))
+
     if engine in {"mimo_tts", "mimo-tts"}:
         _synthesize_mimo_tts(text, voice_name, out, options)
         if apply_atempo:
             _apply_atempo(out, rate)
     elif engine == "edge_tts":
-        _synthesize_edge_tts(text, voice_name, out, rate=rate, pitch=pitch)
+        _retry_tts(lambda: _synthesize_edge_tts(text, voice_name, out, rate=rate, pitch=pitch), retries=retries)
     elif engine == "doubaotts":
-        _synthesize_doubao_tts(text, voice_name, out, options, rate=rate)
+        _retry_tts(lambda: _synthesize_doubao_tts(text, voice_name, out, options, rate=rate), retries=retries)
     elif engine == "qwen3_tts":
-        _synthesize_qwen3_tts(text, voice_name, out, options)
+        _retry_tts(lambda: _synthesize_qwen3_tts(text, voice_name, out, options), retries=retries)
     elif engine == "azure_speech":
-        _synthesize_azure_speech(text, voice_name, out, options, rate=rate)
+        _retry_tts(lambda: _synthesize_azure_speech(text, voice_name, out, options, rate=rate), retries=retries)
     elif engine in {"soulvoice", "indextts", "indextts_macos", "indextts2", "omnivoice", "voxcpm_05b", "voxcpm_2b"}:
-        _synthesize_local_http_tts(engine, text, voice_name, out, options, rate=rate)
+        _retry_tts(lambda: _synthesize_local_http_tts(engine, text, voice_name, out, options, rate=rate), retries=retries)
     else:
         raise ValueError(f"Unsupported TTS engine: {engine_id}")
 

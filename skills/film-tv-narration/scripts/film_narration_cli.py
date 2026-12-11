@@ -3823,7 +3823,9 @@ def cmd_test_tts(args: argparse.Namespace) -> None:
     )
 
 
-_PROTECTED_PROFILE_BOOL_KEYS = frozenset({"subtitle_mask_enabled", "no_upscale", "subtitle_enabled"})
+_PROTECTED_PROFILE_BOOL_KEYS = frozenset(
+    {"subtitle_mask_enabled", "subtitle_mask_all", "no_upscale", "subtitle_enabled"}
+)
 _VF_HARDCODED_RE = re.compile(r"(?:\*\*)?Hardcoded\s+Subtitles(?:\*\*)?\s*:\s*([^\n]+)", re.IGNORECASE)
 
 
@@ -3837,7 +3839,7 @@ def _parse_hardcoded_subtitles_from_vf(vf_path: Optional[Path]) -> Optional[bool
     m = _VF_HARDCODED_RE.search(text)
     if not m:
         return None
-    val = m.group(1).strip().strip("*`").lower()
+    val = m.group(1).strip().strip("*`_ ").lower()
     if re.match(r"^(yes|true|1|有|是)\b", val):
         return True
     if re.match(r"^(no|false|0|无|否)\b", val):
@@ -3872,6 +3874,7 @@ def _resolve_effective_subtitle_mask(
 
     hardcoded_detected = _parse_hardcoded_subtitles_from_vf(vf_path)
 
+    profile_ropts: Dict[str, Any] = {}
     profile_mask: Optional[bool] = None
     sp_arg = getattr(args, "series_profile", "") or getattr(args, "save_series_profile", "") or ""
     if sp_arg:
@@ -3879,11 +3882,12 @@ def _resolve_effective_subtitle_mask(
         if sp_p.exists():
             try:
                 pdata = json.loads(sp_p.read_text(encoding="utf-8"))
-                raw_pm = (pdata.get("render_options") or {}).get("subtitle_mask_enabled")
+                profile_ropts = dict(pdata.get("render_options") or {})
+                raw_pm = profile_ropts.get("subtitle_mask_enabled")
                 if isinstance(raw_pm, bool):
                     profile_mask = raw_pm
             except Exception:
-                pass
+                profile_ropts = {}
 
     auto_enabled = False
     inherited = False
@@ -3920,6 +3924,40 @@ def _resolve_effective_subtitle_mask(
             effective = False
             reason = "default_off"
 
+    cli_mask_y = getattr(args, "subtitle_mask_y", None)
+    cli_mask_h = getattr(args, "subtitle_mask_height", None)
+    cli_mask_blur = getattr(args, "subtitle_mask_blur", None)
+    cli_mask_all = getattr(args, "subtitle_mask_all", None)
+
+    eff_mask_y = (
+        float(cli_mask_y)
+        if cli_mask_y is not None
+        else (float(profile_ropts["subtitle_mask_y"]) if profile_ropts.get("subtitle_mask_y") is not None else None)
+    )
+    eff_mask_h = (
+        float(cli_mask_h)
+        if cli_mask_h is not None
+        else (
+            float(profile_ropts["subtitle_mask_height"])
+            if profile_ropts.get("subtitle_mask_height") is not None
+            else None
+        )
+    )
+    eff_mask_blur = (
+        int(cli_mask_blur)
+        if cli_mask_blur is not None
+        else (
+            int(profile_ropts["subtitle_mask_blur"])
+            if profile_ropts.get("subtitle_mask_blur") is not None
+            else None
+        )
+    )
+    eff_mask_all = (
+        bool(cli_mask_all)
+        if cli_mask_all is not None
+        else bool(profile_ropts.get("subtitle_mask_all", False))
+    )
+
     return {
         "enabled": effective,
         "explicit": explicit,
@@ -3928,6 +3966,10 @@ def _resolve_effective_subtitle_mask(
         "hardcoded_detected": hardcoded_detected,
         "vf_path": str(vf_path) if vf_path else "",
         "reason": reason,
+        "subtitle_mask_y": eff_mask_y,
+        "subtitle_mask_height": eff_mask_h,
+        "subtitle_mask_blur": eff_mask_blur,
+        "subtitle_mask_all": eff_mask_all,
     }
 
 
@@ -4088,6 +4130,23 @@ def _run_render_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             "tts_cache_coverage": cache_cov,
         }
 
+    render_opts_payload: Dict[str, Any] = {
+        "tts_engine": engine_id,
+        "voice_name": voice_name,
+        "voice_rate": rate,
+        "voice_pitch": pitch,
+        "tts_cache_dir": tts_cache_dir,
+        "subtitle_mask_explicit": bool(mask_info["explicit"]),
+        "subtitle_mask_auto_enabled": bool(mask_info["auto_enabled"]),
+        "subtitle_mask_all": bool(mask_info.get("subtitle_mask_all", False)),
+    }
+    if mask_info.get("subtitle_mask_y") is not None:
+        render_opts_payload["subtitle_mask_y"] = mask_info["subtitle_mask_y"]
+    if mask_info.get("subtitle_mask_height") is not None:
+        render_opts_payload["subtitle_mask_height"] = mask_info["subtitle_mask_height"]
+    if mask_info.get("subtitle_mask_blur") is not None:
+        render_opts_payload["subtitle_mask_blur"] = mask_info["subtitle_mask_blur"]
+
     result = render_narration_video(
         script_items=script_items,
         video_paths=video_paths,
@@ -4102,6 +4161,10 @@ def _run_render_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
         bgm_volume=float(getattr(args, "bgm_volume", 0.2)),
         subtitle_enabled=not bool(getattr(args, "no_subtitles", False)),
         subtitle_mask_enabled=bool(mask_info["enabled"]),
+        subtitle_mask_y=mask_info.get("subtitle_mask_y"),
+        subtitle_mask_height=mask_info.get("subtitle_mask_height"),
+        subtitle_mask_blur=mask_info.get("subtitle_mask_blur"),
+        subtitle_mask_all=bool(mask_info.get("subtitle_mask_all", False)),
         font_name=getattr(args, "font_name", "Hiragino Sans GB"),
         font_size=int(getattr(args, "font_size", 0)),
         threads=int(getattr(args, "threads", 0)),
@@ -4117,15 +4180,7 @@ def _run_render_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
         tts_atempo_rate=inline_atempo_rate,
         reuse_tts_unscaled=reuse_tts_unscaled,
         single_pass=use_single_pass,
-        render_options={
-            "tts_engine": engine_id,
-            "voice_name": voice_name,
-            "voice_rate": rate,
-            "voice_pitch": pitch,
-            "tts_cache_dir": tts_cache_dir,
-            "subtitle_mask_explicit": bool(mask_info["explicit"]),
-            "subtitle_mask_auto_enabled": bool(mask_info["auto_enabled"]),
-        },
+        render_options=render_opts_payload,
     )
     result["tts_engine"] = engine_id
     result["voice_name"] = voice_name
@@ -4144,6 +4199,8 @@ def _run_render_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
         explicit_bools: List[str] = []
         if mask_info["explicit"]:
             explicit_bools.append("subtitle_mask_enabled")
+        if getattr(args, "subtitle_mask_all", None) is not None:
+            explicit_bools.append("subtitle_mask_all")
         if bool(getattr(args, "no_subtitles", False)):
             explicit_bools.append("subtitle_enabled")
         if bool(getattr(args, "no_upscale", False)):
@@ -4278,11 +4335,25 @@ def cmd_series_profile(args: argparse.Namespace) -> None:
             existing["last_episode_summary"] = summary
 
     cli_mask = getattr(args, "subtitle_mask", None)
+    mask_ropts: Dict[str, Any] = {}
+    mask_explicit_keys: List[str] = []
     if cli_mask is not None:
+        mask_ropts["subtitle_mask_enabled"] = bool(cli_mask)
+        mask_explicit_keys.append("subtitle_mask_enabled")
+    if getattr(args, "subtitle_mask_y", None) is not None:
+        mask_ropts["subtitle_mask_y"] = float(args.subtitle_mask_y)
+    if getattr(args, "subtitle_mask_height", None) is not None:
+        mask_ropts["subtitle_mask_height"] = float(args.subtitle_mask_height)
+    if getattr(args, "subtitle_mask_blur", None) is not None:
+        mask_ropts["subtitle_mask_blur"] = int(args.subtitle_mask_blur)
+    if getattr(args, "subtitle_mask_all", None) is not None:
+        mask_ropts["subtitle_mask_all"] = bool(args.subtitle_mask_all)
+        mask_explicit_keys.append("subtitle_mask_all")
+    if mask_ropts:
         existing = _safe_merge_series_profile(
             existing,
-            {"subtitle_mask_enabled": bool(cli_mask)},
-            explicit_bool_keys=["subtitle_mask_enabled"],
+            mask_ropts,
+            explicit_bool_keys=mask_explicit_keys,
             episode_label=getattr(args, "episode", "") or "",
         )
 
@@ -4791,6 +4862,10 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--subtitle-mask", dest="subtitle_mask", action="store_true", default=None, help="Enable bottom black subtitle mask (auto-enabled if visual_verification.md reports Hardcoded Subtitles: yes)")
         p.add_argument("--no-subtitle-mask", dest="subtitle_mask", action="store_false", help="Explicitly disable bottom subtitle mask (use with --allow-no-subtitle-mask if hardcoded subtitles exist)")
         p.add_argument("--allow-no-subtitle-mask", action="store_true", help="Allow rendering without subtitle mask even when visual_verification.md reports Hardcoded Subtitles: yes")
+        p.add_argument("--subtitle-mask-y", type=float, default=None, help="Normalized Y ratio (0..1) or pixel Y for bottom subtitle mask")
+        p.add_argument("--subtitle-mask-height", type=float, default=None, help="Normalized height ratio (0..1) or pixel height for bottom subtitle mask")
+        p.add_argument("--subtitle-mask-blur", type=int, default=None, help="Gaussian/box blur strength for bottom subtitle mask (when supported by renderer)")
+        p.add_argument("--subtitle-mask-all", action="store_true", default=None, help="Apply subtitle mask across all clips (including OST=1)")
         p.add_argument("--visual-verification", default="", help="Optional path to visual_verification.md for hardcoded-subtitle auto-mask gate")
         p.add_argument("--series-profile", default="", help="Optional existing series_profile.json to inherit confirmed defaults such as subtitle_mask_enabled")
         p.add_argument("--episode-label", default="", help="Optional episode identifier recorded as updated_by_episode in series_profile.json")
@@ -4867,6 +4942,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_sprof.add_argument("--from-manifest", default="", help="Import render_options & summary from a prior render_manifest.json")
     p_sprof.add_argument("--subtitle-mask", dest="subtitle_mask", action="store_true", default=None, help="Explicitly set render_options.subtitle_mask_enabled=true")
     p_sprof.add_argument("--no-subtitle-mask", dest="subtitle_mask", action="store_false", help="Explicitly set render_options.subtitle_mask_enabled=false")
+    p_sprof.add_argument("--subtitle-mask-y", type=float, default=None, help="Set render_options.subtitle_mask_y")
+    p_sprof.add_argument("--subtitle-mask-height", type=float, default=None, help="Set render_options.subtitle_mask_height")
+    p_sprof.add_argument("--subtitle-mask-blur", type=int, default=None, help="Set render_options.subtitle_mask_blur")
+    p_sprof.add_argument("--subtitle-mask-all", action="store_true", default=None, help="Set render_options.subtitle_mask_all=true")
     p_sprof.add_argument("--episode", default="", help="Episode identifier recorded as updated_by_episode")
     p_sprof.add_argument("--set", dest="set_kv", action="append", default=[], help="Set key=value (supports render_options.key=val)")
     p_sprof.set_defaults(func=cmd_series_profile)
