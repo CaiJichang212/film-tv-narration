@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from subtitle_engine import (
+    VIDEO_HEADER_RE,
     build_subtitle_index,
     detect_subtitle_encoding,
     effective_narration_cps,
@@ -328,6 +329,7 @@ def extract_contact_sheets(
     timestamp_labels: Optional[Dict[float, str]] = None,
     meta: Optional[Dict[str, Any]] = None,
     subtitle_cues: Optional[Sequence[Any]] = None,
+    video_id: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """Extract tiled contact sheets (compact JPEG by default or lossless PNG) with timestamp & subtitle bars."""
     src = Path(video_path).expanduser().resolve()
@@ -383,7 +385,13 @@ def extract_contact_sheets(
 
         def _build_header(ts: float) -> Tuple[str, str]:
             ts_ms = int(round(ts * 1000))
-            matched = [c.text for c in cues if c.end_ms >= ts_ms - 1000 and c.start_ms <= ts_ms + 1000]
+            matched = [
+                c.text
+                for c in cues
+                if (video_id is None or getattr(c, "video_id", None) is None or c.video_id == video_id)
+                and c.end_ms >= ts_ms - 1000
+                and c.start_ms <= ts_ms + 1000
+            ]
             sub_snippet = " / ".join(matched).strip()
             if len(sub_snippet) > 28:
                 sub_snippet = sub_snippet[:27] + "…"
@@ -473,6 +481,10 @@ def extract_contact_sheets(
             raw_dir.mkdir(parents=True, exist_ok=True)
             iv = float(interval_seconds)
             extract_span = span_sec + 0.05
+            grid_expr = (
+                f"gte(t,-0.0005)*(isnan(prev_selected_t)"
+                f"+gt(floor((t+0.0005)/{iv:.6f}),floor((prev_selected_t+0.0005)/{iv:.6f})))"
+            )
 
             def _build_contiguous_cmd(use_hwaccel: bool) -> List[str]:
                 cmd = ["ffmpeg", "-y"]
@@ -486,18 +498,19 @@ def extract_contact_sheets(
                     "-i",
                     str(src),
                     "-vf",
-                    f"fps=1/{iv:.6f},scale={tile_w}:-2",
+                    f"select='{grid_expr}',scale={tile_w}:-2",
+                    "-fps_mode",
+                    "passthrough",
                     "-start_number",
                     "0",
-                    "-q:v",
-                    "3",
-                    str(raw_dir / "tile_%04d.jpg"),
+                    *tile_codec,
+                    str(raw_dir / f"tile_%04d.{tile_ext}"),
                 ])
                 return cmd
 
             proc_raw, _ = _run_ffmpeg_with_hwaccel(_build_contiguous_cmd, try_hwaccel=True, check=False)
             if proc_raw.returncode == 0:
-                raw_tiles = sorted(raw_dir.glob("tile_*.jpg"))
+                raw_tiles = sorted(raw_dir.glob(f"tile_*.{tile_ext}"))
 
         if raw_tiles:
             paired_count = min(len(raw_tiles), len(ts_list))
@@ -859,7 +872,7 @@ def detect_scene_cuts(
     else:
         eff_workers = 1
 
-    def _run_scene_chunk(cs: float, ce: Optional[float]) -> Tuple[List[float], bool]:
+    def _run_scene_chunk(cs: float, ce: Optional[float]) -> Tuple[List[float], bool, int]:
         def _build_cmd(use_hwaccel: bool) -> List[str]:
             cmd = ["ffmpeg", "-hide_banner", "-v", "info"]
             if use_keyframe_fast:
@@ -889,28 +902,32 @@ def detect_scene_cuts(
         )
         offset = cs if cs > 0 else 0.0
         pts_list = [round(offset + float(match.group(1)), 2) for match in _SHOWINFO_PTS_RE.finditer(proc.stderr or "")]
-        return pts_list, chunk_hw
+        return pts_list, chunk_hw, int(proc.returncode)
 
     all_pts: List[float] = []
     used_hwaccel = False
+    chunk_returncodes: List[int] = []
+    chunk_overlap = 5.0 if use_keyframe_fast else 1.0
     if eff_workers > 1 and span > 600.0 and e0 is not None:
         chunk_count = eff_workers
         step = span / eff_workers
         chunk_bounds: List[Tuple[float, float]] = []
         for i in range(eff_workers):
-            chunk_start = max(s0, s0 + i * step - (1.0 if i > 0 else 0.0))
-            chunk_end = min(e0, s0 + (i + 1) * step + (1.0 if i < eff_workers - 1 else 0.0))
+            chunk_start = max(s0, s0 + i * step - (chunk_overlap if i > 0 else 0.0))
+            chunk_end = min(e0, s0 + (i + 1) * step + (chunk_overlap if i < eff_workers - 1 else 0.0))
             chunk_bounds.append((chunk_start, chunk_end))
         with ThreadPoolExecutor(max_workers=eff_workers) as pool:
             chunk_results = list(pool.map(lambda b: _run_scene_chunk(b[0], b[1]), chunk_bounds))
-        for pts_list, chunk_hw in chunk_results:
+        for pts_list, chunk_hw, rc in chunk_results:
             all_pts.extend(pts_list)
+            chunk_returncodes.append(rc)
             if chunk_hw:
                 used_hwaccel = True
     else:
         chunk_count = 1
-        pts_list, used_hwaccel = _run_scene_chunk(s0, e0 if (e0 is not None and e0 > s0) else None)
+        pts_list, used_hwaccel, rc = _run_scene_chunk(s0, e0 if (e0 is not None and e0 > s0) else None)
         all_pts.extend(pts_list)
+        chunk_returncodes.append(rc)
 
     all_pts.sort()
     cuts: List[Dict[str, Any]] = []
@@ -919,7 +936,7 @@ def detect_scene_cuts(
         if ts - last_ts >= min_gap:
             cuts.append({"seconds": ts, "hms": _format_hms(ts)})
             last_ts = ts
-    return {
+    result: Dict[str, Any] = {
         "video": str(src),
         "threshold": thr,
         "effective_threshold": eff_thr,
@@ -932,6 +949,12 @@ def detect_scene_cuts(
         "cut_count": len(cuts),
         "cuts": cuts,
     }
+    if chunk_returncodes and all(rc != 0 for rc in chunk_returncodes):
+        result["warning"] = (
+            f"All {len(chunk_returncodes)} ffmpeg scene-detection chunk(s) failed "
+            f"(exit codes: {chunk_returncodes}); detected cuts may be incomplete."
+        )
+    return result
 
 
 _SILENCE_START_RE = re.compile(r"silence_start:\s*([0-9]+(?:\.[0-9]+)?)")
@@ -1568,9 +1591,35 @@ def batch_extract_recheck_sheets(
                 meta_cache[win_src] = probe_video(win_src)
 
     cues: Optional[List[Any]] = None
+    cue_video_ids: set[int] = set()
+    header_name_to_vid: Dict[str, int] = {}
+    header_name_lower_to_vid: Dict[str, int] = {}
+    header_stem_lower_to_vid: Dict[str, int] = {}
     if subtitles_path and Path(subtitles_path).expanduser().exists():
         sub_text_raw = read_subtitle_text(Path(subtitles_path).expanduser().resolve())
         cues = build_subtitle_index(sub_text_raw, list(meta_cache.keys()))
+        for line in sub_text_raw.splitlines():
+            hdr_match = VIDEO_HEADER_RE.match(line.strip())
+            if hdr_match:
+                hdr_vid = int(hdr_match.group("video_id"))
+                cue_video_ids.add(hdr_vid)
+                hdr_name = str(hdr_match.group("video_name") or "").strip()
+                if hdr_name:
+                    hdr_base = os.path.basename(hdr_name)
+                    header_name_to_vid.setdefault(hdr_base, hdr_vid)
+                    header_name_lower_to_vid.setdefault(hdr_base.lower(), hdr_vid)
+                    header_stem_lower_to_vid.setdefault(Path(hdr_base).stem.lower(), hdr_vid)
+        for c in cues:
+            c_vid = getattr(c, "video_id", None)
+            if c_vid is not None:
+                c_vid_int = int(c_vid)
+                cue_video_ids.add(c_vid_int)
+                c_vname = str(getattr(c, "video_name", "") or "").strip()
+                if c_vname:
+                    c_base = os.path.basename(c_vname)
+                    header_name_to_vid.setdefault(c_base, c_vid_int)
+                    header_name_lower_to_vid.setdefault(c_base.lower(), c_vid_int)
+                    header_stem_lower_to_vid.setdefault(Path(c_base).stem.lower(), c_vid_int)
 
     win_parallel = min(4, max(1, len(windows)))
     total_budget = int(max_workers) if (max_workers and int(max_workers) > 0) else min(8, max(2, os.cpu_count() or 4))
@@ -1585,6 +1634,28 @@ def batch_extract_recheck_sheets(
         end_sec = float(win["end"]) if win.get("end") is not None else None
         interval_sec = float(win.get("interval", 1.5))
         win_dir = out_root / safe_name
+
+        win_video_id: Optional[int] = None
+        win_cues: Optional[Sequence[Any]] = cues
+        if cues is not None and len(cue_video_ids) > 1:
+            raw_win_vid = win.get("video_id")
+            if raw_win_vid is not None:
+                try:
+                    parsed_vid = int(raw_win_vid)
+                    if parsed_vid >= 1:
+                        win_video_id = parsed_vid
+                except (TypeError, ValueError):
+                    win_video_id = None
+            if win_video_id is None:
+                win_base = os.path.basename(win_video)
+                win_video_id = (
+                    header_name_to_vid.get(win_base)
+                    or header_name_lower_to_vid.get(win_base.lower())
+                    or header_stem_lower_to_vid.get(Path(win_base).stem.lower())
+                )
+            if win_video_id is None:
+                win_cues = []
+
         sheets = extract_contact_sheets(
             win_video,
             str(win_dir),
@@ -1599,7 +1670,8 @@ def batch_extract_recheck_sheets(
             jpeg_quality=jpeg_quality,
             max_workers=sub_workers,
             meta=meta_cache[win_video],
-            subtitle_cues=cues,
+            subtitle_cues=win_cues,
+            video_id=win_video_id,
         )
         return {
             "name": safe_name,
@@ -1757,16 +1829,21 @@ def extract_boundary_prep_sheets(
         if cues:
             cues_sorted = sorted(cues, key=lambda c: (c.start_ms, c.end_ms))
             first_sub_sec = cues_sorted[0].start_ms / 1000.0
-            last_sub_sec = max(c.end_ms for c in cues_sorted) / 1000.0
+            prefix_max_end_ms: List[int] = []
+            running_max = 0
+            for c in cues_sorted:
+                running_max = max(running_max, int(c.end_ms))
+                prefix_max_end_ms.append(running_max)
+            last_sub_sec = prefix_max_end_ms[-1] / 1000.0
             effective_last_dialogue_sec = last_sub_sec
             for i in range(len(cues_sorted) - 2, -1, -1):
                 trailing_span = last_sub_sec - (cues_sorted[i + 1].start_ms / 1000.0)
                 if trailing_span > 90.0:
                     break
-                gap_sec = (cues_sorted[i + 1].start_ms - cues_sorted[i].end_ms) / 1000.0
+                gap_sec = (cues_sorted[i + 1].start_ms - prefix_max_end_ms[i]) / 1000.0
                 if gap_sec >= 45.0:
                     outro_gap_detected = True
-                    effective_last_dialogue_sec = cues_sorted[i].end_ms / 1000.0
+                    effective_last_dialogue_sec = prefix_max_end_ms[i] / 1000.0
                     break
 
     if duration <= 300.0:
@@ -2236,8 +2313,18 @@ def _resolve_subtitle_mask_geometry(
     is_portrait = height > width
     default_y = 0.79 if is_portrait else 0.78
     default_h = 0.16 if is_portrait else 0.18
-    y_ratio = max(0.0, min(0.95, float(mask_y) if mask_y is not None else default_y))
-    h_ratio = max(0.02, min(0.50, float(mask_height) if mask_height is not None else default_h))
+    if mask_y is not None:
+        raw_y = float(mask_y)
+        y_ratio = (raw_y / float(height)) if (raw_y > 1.0 and height > 0) else raw_y
+    else:
+        y_ratio = default_y
+    if mask_height is not None:
+        raw_h = float(mask_height)
+        h_ratio = (raw_h / float(height)) if (raw_h > 1.0 and height > 0) else raw_h
+    else:
+        h_ratio = default_h
+    y_ratio = max(0.0, min(0.95, y_ratio))
+    h_ratio = max(0.02, min(0.50, h_ratio))
     if y_ratio + h_ratio > 0.99:
         h_ratio = max(0.02, 0.99 - y_ratio)
         if y_ratio + h_ratio > 0.99:
@@ -2257,6 +2344,7 @@ def _build_clip_video_filter_args(
     *,
     single_pass_cfg: Optional[Dict[str, Any]] = None,
     clip_ass_path: Optional[Path] = None,
+    is_ost1: Optional[bool] = None,
 ) -> Tuple[List[str], str]:
     """Return (ffmpeg_filter_args, v_map_label) supporting optional single-pass mask + ASS burn-in."""
     if not single_pass_cfg:
@@ -2264,7 +2352,8 @@ def _build_clip_video_filter_args(
 
     mask_enabled = bool(single_pass_cfg.get("subtitle_mask_enabled"))
     has_ass = clip_ass_path is not None and clip_ass_path.exists()
-    if not mask_enabled or (clip_ass_path is None and not bool(single_pass_cfg.get("subtitle_mask_ost1", False))):
+    skip_for_ost1 = bool(is_ost1) if is_ost1 is not None else (clip_ass_path is None)
+    if not mask_enabled or (skip_for_ost1 and not bool(single_pass_cfg.get("subtitle_mask_ost1", False))):
         vf_parts = [base_vf]
         if has_ass:
             vf_parts.append(f"ass='{_escape_ffmpeg_filter_path(str(clip_ass_path))}'")
@@ -2369,6 +2458,7 @@ def _render_single_clip(
             base_vf,
             single_pass_cfg=single_pass_cfg,
             clip_ass_path=clip_ass_path,
+            is_ost1=False,
         )
         atempo_chain = build_atempo_filter_chain(tts_atempo_rate)
         af_parts = [p for p in (atempo_chain, f"volume={tts_volume:.2f}", f"apad=whole_dur={final_clip_dur:.3f}") if p]
@@ -2430,6 +2520,7 @@ def _render_single_clip(
         base_vf,
         single_pass_cfg=single_pass_cfg,
         clip_ass_path=None,
+        is_ost1=True,
     )
     def _build_ost1_cmd(use_hwaccel: bool) -> List[str]:
         cmd = ["ffmpeg", "-y"]
@@ -2607,6 +2698,7 @@ def compute_render_telemetry(
     tts_cache_hits: int = 0,
     tts_cache_misses: int = 0,
     tts_reuse_hits: int = 0,
+    voice_rate: float = 0.0,
 ) -> Dict[str, Any]:
     """Compute standardized Stage 5 render telemetry for render_manifest.json and speed calibration."""
     ost0_ms = sum(int(c.get("duration_ms") or 0) for c in clip_manifest if int(c.get("ost", 0)) == 0)
@@ -2639,7 +2731,7 @@ def compute_render_telemetry(
         "actual_cps_mean": actual_cps_mean,
         "actual_cps_p10": actual_cps_p10,
         "ost_ratio_predicted": ost_ratio_predicted,
-        "ost_ratio_post_trim_predicted": _compute_post_trim_predicted_ost_ratio(script_items),
+        "ost_ratio_post_trim_predicted": _compute_post_trim_predicted_ost_ratio(script_items, voice_rate=voice_rate),
         "ost_ratio_actual": ost_ratio_actual,
         "freeze_frame_ids": freeze_frame_ids,
     }
@@ -3082,7 +3174,13 @@ def render_narration_video(
 
         # Build final post-processing filter graph (optional subtitle mask, subtitle burn-in, BGM mix)
         t_burn_start = time.monotonic()
-        need_video_filter = bool(subtitle_mask_enabled or (subtitle_enabled and subtitle_cues))
+        ost0_mask_ranges = [
+            f"between(t,{int(c['start_ms']) / 1000.0:.3f},{(int(c['start_ms']) + int(c['duration_ms'])) / 1000.0:.3f})"
+            for c in clip_manifest
+            if int(c.get("ost", 0)) == 0 and int(c.get("duration_ms") or 0) > 0
+        ]
+        apply_two_pass_mask = bool(subtitle_mask_enabled and (subtitle_mask_all or ost0_mask_ranges))
+        need_video_filter = bool(apply_two_pass_mask or (subtitle_enabled and subtitle_cues))
 
         if not need_video_filter and not has_bgm:
             shutil.copy2(merged_video, out_video)
@@ -3095,7 +3193,7 @@ def render_narration_video(
             v_map = "0:v:0"
             if need_video_filter:
                 v_curr = "[0:v]"
-                if subtitle_mask_enabled:
+                if apply_two_pass_mask:
                     mx, my, mw, mh, blur = _resolve_subtitle_mask_geometry(
                         width,
                         height,
@@ -3103,10 +3201,15 @@ def render_narration_video(
                         mask_height=subtitle_mask_height,
                         mask_blur=subtitle_mask_blur,
                     )
+                    if subtitle_mask_all:
+                        overlay_filter = f"[base][blurred]overlay={mx}:{my}[vmasked]"
+                    else:
+                        enable_expr = "+".join(ost0_mask_ranges)
+                        overlay_filter = f"[base][blurred]overlay={mx}:{my}:enable='{enable_expr}'[vmasked]"
                     filter_parts.append(
                         f"{v_curr}split[base][toblur];"
                         f"[toblur]crop={mw}:{mh}:{mx}:{my},boxblur={blur}:1[blurred];"
-                        f"[base][blurred]overlay={mx}:{my}[vmasked]"
+                        f"{overlay_filter}"
                     )
                     v_curr = "[vmasked]"
                 if subtitle_enabled and subtitle_cues:
@@ -3256,6 +3359,7 @@ def render_narration_video(
         tts_cache_hits=tts_cache_hits,
         tts_cache_misses=tts_cache_misses,
         tts_reuse_hits=tts_reuse_hits,
+        voice_rate=cache_speed,
     )
     final_duration_sec = round(fmt_dur or probe_media_duration(out_video), 3)
     telemetry_summary = (
@@ -3384,6 +3488,7 @@ def build_stage5_render_qa(
     elif subtitles_path and Path(subtitles_path).expanduser().exists():
         cues = build_subtitle_index(read_subtitle_text(Path(subtitles_path).expanduser().resolve()), [str(src)])
         for cue in cues:
+            clip_ranges.append((cue.start_ms, cue.end_ms, 0))
             mid_sec = round(min(max(0.2, (cue.start_ms + cue.end_ms) / 2000.0), max(0.2, duration - 0.2)), 2)
             ost0_mids.append(mid_sec)
             ts_to_ost[mid_sec] = 0
@@ -3391,6 +3496,7 @@ def build_stage5_render_qa(
         for idx in range(len(cues) - 1):
             gap_ms = cues[idx + 1].start_ms - cues[idx].end_ms
             if gap_ms >= 3000:
+                clip_ranges.append((cues[idx].end_ms, cues[idx + 1].start_ms, 1))
                 gap_mid = round((cues[idx].end_ms + cues[idx + 1].start_ms) / 2000.0, 2)
                 if 0.2 < gap_mid < max(0.3, duration - 0.2):
                     ost1_mids.append(gap_mid)
@@ -3425,7 +3531,7 @@ def build_stage5_render_qa(
                     ts_to_ost[cand] = _infer_ost_at(cand)
             if len(unique_ts) >= n_samples:
                 break
-        unique_ts = sorted(unique_ts)[:n_samples]
+    unique_ts = sorted(unique_ts)[:n_samples]
 
     timestamp_labels = {
         ts: ("[OST=1 原声]" if ts_to_ost.get(ts, 0) == 1 else "[OST=0]")

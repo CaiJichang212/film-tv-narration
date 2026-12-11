@@ -153,8 +153,9 @@ def test_p2_9_render_telemetry_and_dry_run_cli(tmp_path: Path):
     )
     res = cli_mod._run_render_pipeline(args)
     assert res["dry_run"] is True
-    assert res["subtitle_mask_gate"]["enabled"] is True
-    assert res["subtitle_mask_gate"]["auto_enabled"] is True
+    assert res["subtitle_mask_gate"]["enabled"] is False
+    assert res["subtitle_mask_gate"]["auto_enabled"] is False
+    assert res["subtitle_mask_gate"]["hardcoded_detected"] is True
     assert res["tts_cache_dir"] == str((tmp_path / ".tts_cache").resolve())
     assert res["tts_cache_coverage"]["ost0_clip_count"] == 3
 

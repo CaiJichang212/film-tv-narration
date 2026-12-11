@@ -341,7 +341,7 @@ def test_v26_stage5_qa_emits_ost_labels(tmp_path: Path):
 def test_v26_worker_tools_new_subcommands_and_run_state_override(tmp_path: Path):
     # 1. Version check
     proc_v = subprocess.run([sys.executable, str(WORKER_TOOLS), "--version"], capture_output=True, text=True, check=True)
-    assert "2.9.0" in proc_v.stdout
+    assert "2.10.0" in proc_v.stdout
 
     # 2. assemble-visual-notes
     p1 = tmp_path / "vc_boundary.md"
@@ -376,7 +376,7 @@ def test_v26_worker_tools_new_subcommands_and_run_state_override(tmp_path: Path)
     )
     assert rc_cs == 0 and res_cs["valid"] is True
 
-    # 5. run-state save detects hardcoded subtitle conflict vs series_profile
+    # 5. run-state save records hardcoded subtitle informational note without forcing mask override
     sp = tmp_path / "series_profile.json"
     sp.write_text(json.dumps({"render_options": {"subtitle_mask_enabled": False, "tts_engine": "mimo_tts", "voice_name": "白桦", "voice_rate": 1.2}}), encoding="utf-8")
     rs = tmp_path / "run_state.json"
@@ -388,7 +388,8 @@ def test_v26_worker_tools_new_subcommands_and_run_state_override(tmp_path: Path)
     )
     assert rc_rs == 0
     handoff_txt = Path(res_rs["handoff_path"]).read_text(encoding="utf-8")
-    assert "override series_profile=False" in handoff_txt
+    assert "override series_profile=False" not in handoff_txt
+    assert "默认不遮罩原字幕" in handoff_txt
     assert "30%" in handoff_txt and "2160p" in handoff_txt
 
 

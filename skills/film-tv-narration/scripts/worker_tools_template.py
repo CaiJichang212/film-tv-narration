@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import sys
 from pathlib import Path
@@ -25,14 +26,14 @@ try:
 except ImportError:
     tomllib = None  # type: ignore[assignment]
 
-WORKER_TOOLS_VERSION = "2.9.0"
+WORKER_TOOLS_VERSION = "2.10.0"
 _EXPECTED_CPS_AT_1_2X = 5.65
 _P10_SAFE_CPS_AT_1_2X = 4.85
 _P10_FREEZE_RATIO_LIMIT = 1.50
 _WARN_RATIO_LIMIT = 1.30
 _OVERLONG_TRIM_RATIO = 1.35
 _OVERLONG_TRIM_MIN_SEC = 6.0
-_PROTECTED_PROFILE_BOOL_KEYS = frozenset({"subtitle_mask_enabled", "no_upscale", "subtitle_enabled"})
+_PROTECTED_PROFILE_BOOL_KEYS = frozenset({"subtitle_mask_enabled", "subtitle_mask_all", "no_upscale", "subtitle_enabled"})
 _CALIBRATED_HEADER_RE = re.compile(r"^#\s*(?:Calibrated\s+(?:offset|scale)|Offset\s+applied)\s*:", re.IGNORECASE | re.MULTILINE)
 _SRT_ARROW_RE = re.compile(r"(?P<start>\d{2}:\d{2}:\d{2}[,.]\d{3})\s*-->\s*(?P<end>\d{2}:\d{2}:\d{2}[,.]\d{3})")
 
@@ -87,22 +88,24 @@ def _normalize_hardcoded_subtitles(raw: Optional[str]) -> Optional[str]:
     cleaned = str(raw).strip().strip("*`_ \t\r").lower()
     if not cleaned:
         return None
-    if re.match(r"^(?:yes|true|1|有|是)(?:\b|$|[\s(（,:：])", cleaned):
+    if re.match(r"^(?:(?:yes|true|1)(?:\b|$|[\s(（,:：])|(?:有|是)(?!否))", cleaned):
         return "yes"
-    if re.match(r"^(?:no|false|0|无|否)(?:\b|$|[\s(（,:：])", cleaned):
+    if re.match(r"^(?:(?:no|false|0)(?:\b|$|[\s(（,:：])|(?:无|否|没有))", cleaned):
         return "no"
     return "unknown"
 
 
 def _extract_hardcoded_subtitles(text: str) -> Optional[str]:
-    first_match: Optional[str] = None
+    best: Optional[str] = None
     for m in _HARDCODED_SUBTITLES_RE.finditer(text or ""):
         norm = _normalize_hardcoded_subtitles(m.group(1))
-        if norm in ("yes", "no"):
-            return norm
-        if first_match is None and norm is not None:
-            first_match = norm
-    return first_match
+        if norm == "yes":
+            return "yes"
+        if norm == "no":
+            best = "no"
+        elif norm is not None and best is None:
+            best = norm
+    return best
 
 
 def _merge_hardcoded_subtitles(current: Optional[str], incoming: Optional[str]) -> Optional[str]:
@@ -636,6 +639,7 @@ def _validate_script_stdlib(
     expected_cps: float = 0.0,
     p10_safe_cps: float = 0.0,
     output_path: str = "",
+    require_opening_ost0: bool = True,
 ) -> Dict[str, Any]:
     eff_expected_cps, eff_p10_cps = _resolve_cps_pair(voice_rate, expected_cps=expected_cps, p10_safe_cps=p10_safe_cps)
     errors: List[str] = []
@@ -704,7 +708,7 @@ def _validate_script_stdlib(
         except (TypeError, ValueError):
             errors.append(f"_id={cid}: OST must be 0 or 1")
             ost = 0
-        if idx == 1 and ost == 1:
+        if require_opening_ost0 and idx == 1 and ost == 1:
             errors.append("_id=1: first clip must be OST=0 opening hook")
 
         nar = str(it.get("narration") or "").strip()
@@ -766,7 +770,16 @@ def _validate_script_stdlib(
     if copy_path and Path(copy_path).expanduser().exists():
         cp = Path(copy_path).expanduser().resolve()
         copy_text = cp.read_text(encoding="utf-8")
-        script_text = "".join(str(it.get("narration") or "") for it in items if int(it.get("OST", 0)) == 0)
+
+        def _safe_ost(obj: Any) -> int:
+            if not isinstance(obj, dict):
+                return -1
+            try:
+                return int(obj.get("OST", 0))
+            except (TypeError, ValueError):
+                return -1
+
+        script_text = "".join(str(it.get("narration") or "") for it in items if _safe_ost(it) == 0)
         c_norm = re.sub(r"[^\w\u4e00-\u9fff]", "", copy_text)
         s_norm = re.sub(r"[^\w\u4e00-\u9fff]", "", script_text)
         cov = round(len(s_norm) / max(1, len(c_norm)), 4)
@@ -841,6 +854,22 @@ def cmd_check_shard(args: argparse.Namespace) -> None:
         sub_path_str = str(sub_p)
         sub_blocks_count = len(parsed_blocks)
 
+    write_range_arg = (getattr(args, "write_range", "") or "").strip()
+    wr_start_ms = 0
+    wr_end_ms: Optional[int] = None
+    if write_range_arg:
+        wr_start_ms, wr_end_ms = _parse_write_range_ms(write_range_arg)
+
+    shard_index = int(getattr(args, "shard_index", 0) or 0)
+    if shard_index > 1:
+        is_first_shard = False
+    elif shard_index == 1:
+        is_first_shard = True
+    elif write_range_arg:
+        is_first_shard = wr_start_ms <= 60_000
+    else:
+        is_first_shard = True
+
     res = _validate_script_stdlib(
         items,
         subtitles_path=sub_path_str,
@@ -850,6 +879,7 @@ def cmd_check_shard(args: argparse.Namespace) -> None:
         voice_rate=float(args.voice_rate),
         expected_cps=float(getattr(args, "expected_cps", 0.0) or 0.0),
         p10_safe_cps=float(getattr(args, "p10_safe_cps", 0.0) or 0.0),
+        require_opening_ost0=is_first_shard,
     )
     # Preserve check-shard strict copy error behavior when --copy is passed
     if args.copy and res.get("copy_audit") and not res["copy_audit"]["exact_match"]:
@@ -858,9 +888,8 @@ def cmd_check_shard(args: argparse.Namespace) -> None:
             f"Copy mismatch: script={res['copy_audit']['script_norm_chars']} vs copy={res['copy_audit']['copy_norm_chars']} normalized chars"
         )
 
-    write_range_arg = (getattr(args, "write_range", "") or "").strip()
     if write_range_arg:
-        wr_start_ms, wr_end_ms = _parse_write_range_ms(write_range_arg)
+        allow_hook = is_first_shard or bool(getattr(args, "allow_hook_clips", False))
         tol_ms = 5000
         far_ms = 60_000
         wr_violations: List[Dict[str, Any]] = []
@@ -871,8 +900,8 @@ def cmd_check_shard(args: argparse.Namespace) -> None:
                 cid = int(it.get("_id", idx))
             except (TypeError, ValueError):
                 cid = idx
-            if cid <= 5:
-                continue  # Allow Hook clips (_id <= 5) anywhere
+            if cid <= 5 and allow_hook:
+                continue  # Allow Hook clips (_id <= 5) on first shard or when explicitly allowed
             try:
                 s_ms, e_ms = _parse_script_range_ms(it.get("timestamp", ""))
             except ValueError:
@@ -1022,14 +1051,12 @@ def _render_phase_b_handoff_md(state: Dict[str, Any], state_path: Path) -> str:
     videos = state.get("videos") or []
     videos_str = ", ".join(str(v) for v in videos) if videos else "<video_path>"
     profile_info = ""
-    prof_sub_mask: Any = None
     sp_path = state.get("series_profile") or ""
     if sp_path and Path(sp_path).exists():
         try:
             pdata = json.loads(Path(sp_path).read_text(encoding="utf-8"))
             ropts = pdata.get("render_options") or {}
             if ropts:
-                prof_sub_mask = ropts.get("subtitle_mask_enabled")
                 profile_info = (
                     f"- **Series Profile Defaults**: engine=`{ropts.get('tts_engine', 'auto')}`, "
                     f"voice=`{ropts.get('voice_name', 'auto')}`, rate=`{ropts.get('voice_rate', 'auto')}`, "
@@ -1048,10 +1075,6 @@ def _render_phase_b_handoff_md(state: Dict[str, Any], state_path: Path) -> str:
         except Exception:
             vn_hardcoded = None
 
-    subtitle_mask_override = ""
-    if vn_hardcoded == "yes" and prof_sub_mask is False:
-        subtitle_mask_override = "subtitle_mask=True (override series_profile=False per visual_notes.md)"
-
     startup_lines = [
         "请继续执行影视解说工作流 Phase B（Stage 4 剪辑匹配/视觉核验 + Stage 5 渲染与 QA）。",
         f"请直接读取状态文件：{state_path}",
@@ -1069,8 +1092,8 @@ def _render_phase_b_handoff_md(state: Dict[str, Any], state_path: Path) -> str:
         startup_lines.append(f"配音音色方案：{state['voice_summary']}")
     if state.get("render_notes"):
         startup_lines.append(f"渲染备注：{state['render_notes']}")
-    if subtitle_mask_override:
-        startup_lines.append(f"⚠️ 字幕遮罩覆盖：{subtitle_mask_override}")
+    if vn_hardcoded == "yes":
+        startup_lines.append("原片硬字幕提示：visual_notes.md 检测到原片含硬字幕（默认不遮罩原字幕，仅在用户明确要求时传 --subtitle-mask）")
     startup_lines.append(
         f"优先使用沙箱内零审批工具 python3 {work_dir}/_worker_tools.py 执行纯文本/JSON 子命令，重型媒体命令统一使用裸前缀 film-narration <subcmd>。"
     )
@@ -1105,8 +1128,8 @@ def _render_phase_b_handoff_md(state: Dict[str, Any], state_path: Path) -> str:
         lines.append(f"- **Voice Summary**: `{state['voice_summary']}`")
     if state.get("render_notes"):
         lines.append(f"- **Render Notes**: `{state['render_notes']}`")
-    if subtitle_mask_override:
-        lines.append(f"- **Subtitle Mask Override**: `{subtitle_mask_override}`")
+    if vn_hardcoded == "yes":
+        lines.append("- **Hardcoded Subtitles Note**: `visual_notes.md` reports `Hardcoded Subtitles: yes` (默认不遮罩原字幕，仅在用户明确要求时传 `--subtitle-mask`).")
     if profile_info:
         lines.append(profile_info.rstrip("\n"))
     return "\n".join(lines) + "\n"
@@ -1236,11 +1259,25 @@ def cmd_series_profile(args: argparse.Namespace) -> None:
         if mdata.get("summary"):
             existing["last_episode_summary"] = mdata["summary"]
     cli_mask = getattr(args, "subtitle_mask", None)
+    mask_ropts: Dict[str, Any] = {}
+    mask_explicit_keys: List[str] = []
     if cli_mask is not None:
+        mask_ropts["subtitle_mask_enabled"] = bool(cli_mask)
+        mask_explicit_keys.append("subtitle_mask_enabled")
+    if getattr(args, "subtitle_mask_y", None) is not None:
+        mask_ropts["subtitle_mask_y"] = float(args.subtitle_mask_y)
+    if getattr(args, "subtitle_mask_height", None) is not None:
+        mask_ropts["subtitle_mask_height"] = float(args.subtitle_mask_height)
+    if getattr(args, "subtitle_mask_blur", None) is not None:
+        mask_ropts["subtitle_mask_blur"] = int(args.subtitle_mask_blur)
+    if getattr(args, "subtitle_mask_all", None) is not None:
+        mask_ropts["subtitle_mask_all"] = bool(args.subtitle_mask_all)
+        mask_explicit_keys.append("subtitle_mask_all")
+    if mask_ropts:
         existing = _safe_merge_series_profile(
             existing,
-            {"subtitle_mask_enabled": bool(cli_mask)},
-            explicit_bool_keys=["subtitle_mask_enabled"],
+            mask_ropts,
+            explicit_bool_keys=mask_explicit_keys,
             episode_label=getattr(args, "episode", "") or "",
         )
     for k, v in _parse_kv_options(args.set_kv).items():
@@ -1325,11 +1362,14 @@ def cmd_slice_verify(args: argparse.Namespace) -> None:
     clips_per_sheet = max(1, int(args.clips_per_sheet))
 
     manifest_path = sheets_dir / "verify_manifest.json"
+    mdata: Dict[str, Any] = {}
     sheet_entries: List[Tuple[str, List[int]]] = []
     manifest_partial = False
     if manifest_path.exists():
         try:
-            mdata = json.loads(manifest_path.read_text(encoding="utf-8"))
+            loaded_mdata = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_mdata, dict):
+                mdata = loaded_mdata
             manifest_partial = bool(mdata.get("partial", False))
             for sh in mdata.get("sheets") or []:
                 sp = str(sh.get("sheet_path") or "").strip()
@@ -1344,6 +1384,7 @@ def cmd_slice_verify(args: argparse.Namespace) -> None:
                         cids.append(cid)
                 sheet_entries.append((sp, cids))
         except Exception:
+            mdata = {}
             sheet_entries = []
 
     allow_partial = bool(getattr(args, "allow_partial", False)) or manifest_partial
@@ -1372,9 +1413,19 @@ def cmd_slice_verify(args: argparse.Namespace) -> None:
             slice_path.write_text(json.dumps({"shard_id": shard_idx, "sheet_paths": sheet_paths_str, "clip_ids": shard_cids, **diff_meta, "clips": shard_clips}, ensure_ascii=False, indent=2), encoding="utf-8")
             shards.append({"shard_id": shard_idx, "slice_json": str(slice_path), "clip_count": len(shard_clips), "clip_ids": shard_cids, "sheet_count": len(sheet_paths_str), "sheets": sheet_paths_str, **diff_meta})
             cursor += count
-        missing_ids = sorted(set(by_id.keys()) - covered_ids)
-        if missing_ids and not allow_partial:
-            _emit({"status": "error", "message": f"verify_manifest.json missed {len(missing_ids)} script clips (IDs: {missing_ids[:10]})"}, exit_code=1)
+        if allow_partial:
+            if not covered_ids:
+                _emit({"status": "error", "message": "verify_manifest.json covered 0 script clips; re-run verify-frames"}, exit_code=1)
+            req_ids_raw = mdata.get("requested_clip_ids")
+            if isinstance(req_ids_raw, list) and req_ids_raw:
+                expected_ids = {int(x) for x in req_ids_raw if int(x) in by_id}
+            else:
+                expected_ids = set(covered_ids)
+        else:
+            expected_ids = set(by_id.keys())
+        missing_ids = sorted(expected_ids - covered_ids)
+        if missing_ids:
+            _emit({"status": "error", "message": f"verify_manifest.json missed {len(missing_ids)} script clips (IDs: {missing_ids[:10]}); re-run verify-frames"}, exit_code=1)
         out_payload: Dict[str, Any] = {
             "status": "ok",
             "script": str(script_path),
@@ -1431,10 +1482,12 @@ def _parse_vf_markdown_rows(text: str, *, source: str = "") -> Tuple[Dict[int, D
     rows: Dict[int, Dict[str, str]] = {}
     hardcoded = _extract_hardcoded_subtitles(text)
     col_map: Optional[Dict[str, Optional[int]]] = None
+    skip_table = False
 
     for line in text.splitlines():
         s = line.strip()
         if not s.startswith("|"):
+            skip_table = False
             continue
         cells = [c.strip() for c in s.strip("|").split("|")]
         if len(cells) < 3:
@@ -1443,15 +1496,27 @@ def _parse_vf_markdown_rows(text: str, *, source: str = "") -> Tuple[Dict[int, D
             continue
 
         hdr_norm = [re.sub(r"[*`_]", "", c).strip().lower() for c in cells]
-        id_idx = next((i for i, h in enumerate(hdr_norm) if h in {"_id", "id", "clip", "clip_id", "片段", "序号"} or "_id" in h), None)
+        id_idx = next(
+            (
+                i
+                for i, h in enumerate(hdr_norm)
+                if (h in {"_id", "id", "clip", "clip_id", "片段", "序号"} or (len(h) <= 16 and "_id" in h and " " not in h))
+                and not re.search(r"\d", cells[i])
+            ),
+            None,
+        )
         st_idx = next((i for i, h in enumerate(hdr_norm) if any(k in h for k in ("status", "result", "verdict", "visual match", "match", "状态", "结论", "结果", "核验"))), None)
-        if id_idx is not None and (st_idx is not None or hdr_norm[0] in {"_id", "id", "clip"}):
+        if id_idx is not None and st_idx is not None:
+            skip_table = False
             ost_idx = next((i for i, h in enumerate(hdr_norm) if "ost" in h or "原声" in h), None)
             obs_idx = next((i for i, h in enumerate(hdr_norm) if any(k in h for k in ("observed", "scene", "visual", "画面", "观察", "描述")) and i != st_idx), None)
             act_idx = next((i for i, h in enumerate(hdr_norm) if any(k in h for k in ("action", "issue", "suggest", "note", "处理", "建议", "问题", "备注"))), None)
-            if st_idx is None:
-                st_idx = 1 if len(cells) == 3 else 2
             col_map = {"id": id_idx, "ost": ost_idx, "status": st_idx, "observed": obs_idx, "action": act_idx}
+            continue
+        if id_idx is not None and st_idx is None:
+            skip_table = True
+            continue
+        if skip_table:
             continue
 
         eff = col_map
@@ -2448,14 +2513,15 @@ def cmd_voice_config_show(args: argparse.Namespace) -> None:
             _emit({"status": "error", "message": "Python 3.11+ tomllib is required to parse voice_config.toml"}, exit_code=1)
         with profile_path.open("rb") as fh:
             raw_profile = tomllib.load(fh)
-    _emit(
-        {
-            "status": "ok",
-            "profile_path": str(profile_path),
-            "exists": exists,
-            "profile": _redact_recursive(raw_profile),
-        }
-    )
+    payload: Dict[str, Any] = {
+        "status": "ok",
+        "profile_path": str(profile_path),
+        "exists": exists,
+        "profile": _redact_recursive(raw_profile),
+    }
+    if not exists:
+        payload["effective_engine_hint"] = "mimo_tts (env)" if os.environ.get("MIMO_TTS_API_KEY") else "edge_tts (default)"
+    _emit(payload)
 
 
 def main() -> None:
@@ -2498,6 +2564,8 @@ def main() -> None:
     p_cs.add_argument("--expected-cps", type=float, default=0.0)
     p_cs.add_argument("--p10-safe-cps", type=float, default=0.0)
     p_cs.add_argument("--target-ost-ratio", type=float, default=30.0)
+    p_cs.add_argument("--allow-hook-clips", action="store_true")
+    p_cs.add_argument("--shard-index", type=int, default=0)
     p_cs.set_defaults(func=cmd_check_shard)
 
     p_vs = sub.add_parser("validate-script")
@@ -2566,6 +2634,11 @@ def main() -> None:
     p_sp.add_argument("--from-manifest", default="")
     p_sp.add_argument("--subtitle-mask", dest="subtitle_mask", action="store_true", default=None)
     p_sp.add_argument("--no-subtitle-mask", dest="subtitle_mask", action="store_false")
+    p_sp.add_argument("--subtitle-mask-y", type=float, default=None)
+    p_sp.add_argument("--subtitle-mask-height", type=float, default=None)
+    p_sp.add_argument("--subtitle-mask-blur", type=int, default=None)
+    p_sp.add_argument("--subtitle-mask-all", dest="subtitle_mask_all", action="store_true", default=None)
+    p_sp.add_argument("--no-subtitle-mask-all", dest="subtitle_mask_all", action="store_false")
     p_sp.add_argument("--episode", default="")
     p_sp.add_argument("--set", dest="set_kv", action="append", default=[])
     p_sp.set_defaults(func=cmd_series_profile)

@@ -180,7 +180,7 @@ Distilled directly from NarratoAI's `app/services/prompts/film_tv_narration/` mo
 1. **Scene & Subject Match (Evidence-Grounded)**: Do the sampled frames actually show the scene, location, character, or action described in `narration` / `picture` (at least scene-level match)? Cross-check faces/costumes against any attached character/actor CSV (or `shared_actor_jpgs/` for `vc-overview-*`, without projecting future-episode characters) and cite concrete visible cues (who/where/prop) in `Observed Scene`; flag any wrong location, wrong character, or unrelated subplot cut.
 2. **Opening-Frame Priority (`OST=0`)**: Frame `[1/2]` (~20% into the clip) must already depict the matching scene. If `[1/2]` is still the previous scene/transition and the target scene only appears in `[2/2]`, flag `MISMATCH` because short TTS audio trims from the tail.
 3. **No Non-Plot Leakage**: Flag `MISMATCH` if any frame shows an intro, outro, credits, title card, sponsor/ad, next-episode preview, or pure black/transition frame.
-4. **Hardcoded Subtitle & SRT Offset Observation**: Report whether the source video has burned-in original subtitles in the lower area (and whether `--subtitle-mask` should be enabled or omitted). For Stage 1 boundary/overview visual workers, also report `Hardcoded-vs-External SRT Offset (s)` whenever burned-in subtitles differ from the external SRT header timestamps by `>= 1s`.
+4. **Hardcoded Subtitle & SRT Offset Observation**: Report whether the source video has burned-in original subtitles in the lower area (`Hardcoded Subtitles: yes/no`) for framing/clearance awareness (**default policy**: original video subtitles are NEVER covered/masked by default — `--subtitle-mask` stays OFF unless explicitly requested by the user). For Stage 1 boundary/overview visual workers, also report `Hardcoded-vs-External SRT Offset (s)` whenever burned-in subtitles differ from the external SRT header timestamps by `>= 1s`.
 
 **Output Format**:
 Write a concise Markdown report to the assigned report path (e.g., `<work_dir>/vf_part_k.md` or `<work_dir>/visual_verification.md`) containing:
@@ -245,7 +245,7 @@ Write a concise Markdown report to the assigned report path (e.g., `<work_dir>/v
 
 **Checklist**:
 1. **CJK Subtitle Glyphs**: Confirm burned-in narration subtitles render cleanly in Chinese with zero tofu boxes (`□`), clipping, or garbled characters.
-2. **Framing & Hardcoded-Subtitle Clearance**: Confirm aspect ratio, black-bar layout (`--video-y`), and zero overlap between narration subtitles and source hardcoded subtitles.
+2. **Framing & Hardcoded-Subtitle Clearance**: Confirm aspect ratio, black-bar layout (`--video-y`), and zero overlap between narration subtitles and source hardcoded subtitles (note: original video subtitles are intentionally left uncovered by default unless the user explicitly requested `--subtitle-mask`).
 3. **Subtitle-to-Scene Sync**: Confirm the header timestamp/subtitle snippet matches the on-screen burned-in subtitle and visual scene. Note that QA contact sheet tiles carry `[OST=0]` or `[OST=1 原声]` labels: `[OST=0]` tiles show narration subtitles, while **`[OST=1 原声]` tiles intentionally preserve original subtitles without narration mask or burned narration subtitles (do NOT flag as FAIL)**.
 4. **No Artifacts or Leakage**: Confirm no intro/outro/credits/title-card leakage, stretched aspect ratio, or unexpected solid black frames.
 

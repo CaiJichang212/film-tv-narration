@@ -10,7 +10,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/CaiJichang212/film-tv-narration/releases"><img src="https://img.shields.io/badge/Version-v2.5.0-blue?style=flat-square" alt="Version v2.5.0" /></a>
+    <a href="https://github.com/CaiJichang212/film-tv-narration/releases"><img src="https://img.shields.io/badge/Version-v2.10.0-blue?style=flat-square" alt="Version v2.10.0" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-orange?style=flat-square" alt="License: PolyForm Noncommercial 1.0.0" /></a>
     <a href="https://github.com/CaiJichang212/film-tv-narration/stargazers"><img src="https://img.shields.io/github/stars/CaiJichang212/film-tv-narration?style=flat-square&logo=github" alt="GitHub Stars" /></a>
     <a href="https://github.com/CaiJichang212/film-tv-narration/network/members"><img src="https://img.shields.io/github/forks/CaiJichang212/film-tv-narration?style=flat-square&logo=git" alt="GitHub Forks" /></a>
@@ -36,7 +36,7 @@
 
 ## ✨ Key Features
 
-- **🎬 100% Standalone Pure-FFmpeg Media Engine**: Built-in Python + `ffmpeg`/`ffprobe` pipeline (media probing, keyframe/contact-sheet extraction, scene-cut detection, subtitle calibration & merging, MiMo/FunASR/FireRedASR transcription, deterministic script validation, concurrent audio/video mixing, automatic hardcoded-subtitle masking, single-pass parallel subtitle burn-in, and Jianying draft export). Ships with `pyproject.toml` and `uv.lock` with **zero dependency on the NarratoAI main repository**.
+- **🎬 100% Standalone Pure-FFmpeg Media Engine**: Built-in Python + `ffmpeg`/`ffprobe` pipeline (media probing, zero-drift fast contact-sheet extraction, keyframe scene-cut detection, subtitle calibration & merging, MiMo/FunASR/FireRedASR transcription, deterministic script validation, concurrent audio/video mixing, opt-in 4K bilingual subtitle masking [OFF by default unless explicitly requested; skips `OST=1` by default when enabled], single-pass parallel subtitle burn-in, and Jianying draft export). Ships with `pyproject.toml` and `uv.lock` with **zero dependency on the NarratoAI main repository**.
 - **🧠 Hybrid Cross-Model Task Routing (Gemini 4 Generation + Claude Sonnet 5.5 Visual Judge)**: Runs natively on Antigravity models and built-in `search_web` (no external LLM or Tavily API keys required), avoiding expensive default tiers (`Gemini 4 Carbon` / `Claude Opus 5.5`). Uses an independent **Claude Sonnet 5.5** visual judge with difficulty-adaptive thinking levels (`Low` / `Medium` / `High`) to eliminate single-model blind spots.
 - **🎯 Packaging-First Strategy (Stage 2.5)**: Locks high-CTR, anti-clickbait titles, complementary cover text & base frames, spoiler redlines, and opening-15s hook promises (`lint-packaging`) **before** copywriting begins, then audits hook fulfillment via `audit-copy --packaging`.
 - **⏱️ Full-Episode Subtitle Sync Audit & FPS Drift Calibration (v2.4)**: Pure FFmpeg 300–3000 Hz speech-band envelope + stdlib FFT detects `UTF-16`/`GBK` encodings, constant offsets, linear frame-rate drift (`24 ↔ 23.976 fps` = `1.001x`), and mid-episode platform cuts (`audit-subtitles` / `calibrate-subtitles --auto --verify`), with automatic non-destructive backups and `.ass`/`.ssa` style preservation.
@@ -46,8 +46,8 @@
 - **🎙️ Smart Default + 12 Pluggable TTS Engines**: Auto-enables **Xiaomi MiMo TTS** (`mimo-v2.5-tts`) if `config/mimo_tts.env` is present; otherwise falls back to zero-config **Microsoft Edge TTS** out of the box. Switch anytime to Doubao (Volcengine), Qwen3 TTS, Azure Speech, SoulVoice, or local zero-shot voice cloning (IndexTTS / OmniVoice / VoxCPM).
 - **⚡ Production-Grade Engineering & Context Hygiene**:
   - **Zero-Image Coordinator & Silent Batch Convergence**: Keeps main Coordinator peak context `< 90k` tokens; automatically saves `run_state.json` and `phase_b_handoff.md` at Checkpoint 2 for seamless Phase A → Phase B dual-session handoff on long episodes.
-  - **Zero-Friction macOS Sandbox Tiering**: Pure-stdlib checks run zero-approval inside the sandbox via `<work_dir>/_worker_tools.py`, while heavy media commands use the bare `film-narration <subcmd>` launcher for single-approval session reuse.
-  - **Multi-Episode Continuity & Incremental Re-Renders**: Reuse series-wide framing/voice/actor caches via `series_profile.json` and skip redundant TTS synthesis on revisions via `--reuse-tts-script`.
+  - **Tier-1 `_worker_tools.py` Zero-Approval Sandbox Tiering**: Pure-stdlib checks and sharding tools run zero-approval inside the macOS sandbox via `<work_dir>/_worker_tools.py`, while heavy media commands use the bare `film-narration <subcmd>` launcher for single-approval session reuse.
+  - **Multi-Episode Continuity & Content-Addressed TTS Cache**: Reuse series-wide framing/voice/actor caches via `series_profile.json` and skip redundant TTS synthesis on revisions via `--tts-cache-dir auto` content-addressed caching (with `--reuse-tts-script` compatibility).
 
 ---
 
@@ -177,7 +177,7 @@ film-narration test-tts --text "Voice preview test." --output /tmp/preview.mp3
 | **Stage 1 Prep & Sync** | `audit-subtitles`, `calibrate-subtitles`, `detect-srt-offset`, `stage1-prep`, `probe`, `transcribe`, `prepare-subtitles`, `detect-scenes`, `extract-frames`, `extract-sheets`, `compress-images` | Batch encoding/offset/FPS-drift/mid-cut sync calibration, parallel prep, hardware scene detection, frame & sheet extraction |
 | **Stage 2.5–3 Packaging & Copy** | `lint-packaging`, `audit-copy` | Deterministic title/cover/spoiler/hook scoring and narration copy redline audit |
 | **Stage 4 Sharding & Visual QA** | `split-episode`, `merge-scripts`, `validate-script`, `verify-frames`, `slice-verify`, `plan-recheck`, `batch-recheck-sheets`, `apply-patches`, `assemble-vf-report` | 2/4-shard semantic alignment, script merging, dual-CPS anti-freeze validation, visual verification slicing, adaptive micro-window patching with `id_remap.json` |
-| **Stage 5 Render & Delivery** | `render`, `stage5-qa`, `export-jianying` | Concurrent TTS + hardware render, auto subtitle-mask gate, `sync_audit`, post-render visual QA, Jianying draft export |
+| **Stage 5 Render & Delivery** | `render`, `stage5-qa`, `export-jianying` | Concurrent TTS + hardware render, opt-in subtitle masking (OFF by default; `OST=1` skipped by default), `--tts-cache-dir auto`, `sync_audit`, post-render visual QA, Jianying draft export |
 | **State & Config** | `voice-config`, `test-tts`, `series-profile`, `run-state`, `emit-worker-tools` | Voice management, multi-episode profile continuity, Phase A → B handoff state, sandbox helper sync |
 
 </details>
@@ -187,7 +187,7 @@ film-narration test-tts --text "Voice preview test." --output /tmp/preview.mp3
 
 ```text
 narratoai-film-narration/
-├── plugin.json                         # Antigravity plugin manifest (v2.5.0)
+├── plugin.json                         # Antigravity plugin manifest (v2.10.0)
 ├── pyproject.toml & uv.lock            # Standalone Python 3.11+ dependencies
 ├── LICENSE                             # PolyForm Noncommercial License 1.0.0
 ├── bin/film-narration                  # Short-prefix CLI launcher
@@ -214,9 +214,11 @@ narratoai-film-narration/
 
 | Release | Key Milestones |
 | :--- | :--- |
+| **`v2.10`** | **Opt-In Original-Subtitle Protection & Docs Sync**: Enforced default-OFF original-subtitle protection (`--subtitle-mask` only when explicitly requested by the user, plus `--no-subtitle-mask-all`); upgraded `split-episode` read-only subtitle buffer to `±45s`, added `plan-recheck` `recommended_waves` guidance, and synced all CLI/docs to `v2.10.0`. |
+| **`v2.6`–`v2.9`** | **End-to-End Speedups & Tier-1 Zero-Approval Tools**: Fast Stage 1 keyframe scene detection & outro gap anchors (`v2.6`); Stage 4 deterministic gates, `p10` min-duration parity & anti-false-positive VF parser (`v2.7`); zero-drift fast contact-sheet extraction, 4K bilingual subtitle mask (`OST=1` default skip) & `--tts-cache-dir auto` resilient TTS cache (`v2.8`); Tier-1 `_worker_tools.py` zero-approval tools, Phase B handoff overrides & Swarm anti-deadlock protocol (`v2.9`). |
 | **`v2.5`** | **Cross-Model Visual Judge**: Upgraded all Evaluation & QA visual workers to **Claude Sonnet 5.5** with difficulty-adaptive `Low`/`Medium`/`High` thinking levels driven by `slice-verify` and `plan-recheck`. |
 | **`v2.4`** | **Subtitle Sync Audit & FPS Drift Calibration**: Added `audit-subtitles`, `calibrate-subtitles`, and `detect-srt-offset` (300–3000 Hz speech-band FFT) to fix `1.001x` FPS drift, platform cuts, and `UTF-16/GBK` encodings. |
-| **`v2.1`–`v2.3`** | **P0/P1/P2 Speedup & Quality Gate Packs**: Silent Batch Convergence, sandbox-tiered `_worker_tools.py`, single-pass parallel subtitle burn-in, hardcoded-subtitle auto-mask, `series_profile.json` continuity, dual-CPS anti-freeze gate, and `id_remap.json` patch safety. |
+| **`v2.1`–`v2.3`** | **P0/P1/P2 Speedup & Quality Gate Packs**: Silent Batch Convergence, sandbox-tiered `_worker_tools.py`, single-pass parallel subtitle burn-in, hardcoded-subtitle mask & `series_profile.json` continuity, dual-CPS anti-freeze gate, and `id_remap.json` patch safety. |
 | **`v2.0`** | **Packaging-First (Stage 2.5)**: Introduced `film-packager`, packaging methodology, `lint-packaging` deterministic scoring, and cover base-frame extraction merged into Checkpoint 1. |
 | **`v1.3`–`v1.5`** | **Long-Episode Stability & Smart Alignment**: Anti-stall governance, Phase A → B dual-session handoff (`run_state.json`), IDF semantic-anchor 2/4 sharding, and LPT visual shard bin-packing. |
 | **`v1.0`–`v1.2`** | **Standalone Foundation**: Pure FFmpeg media pipeline, Stage 4 visual scene verification & micro-window repair loop, and Stage 5 `sync_audit` + `render-qa`. |

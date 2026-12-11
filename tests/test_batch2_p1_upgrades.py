@@ -188,24 +188,36 @@ def test_p1_7_hardcoded_subtitles_auto_mask_gate(tmp_path: Path, capsys):
     )
 
     parser = cli_mod.build_parser()
-    # 1. Omitted --subtitle-mask when Hardcoded Subtitles: yes -> auto-enables mask & logs [AUTO-MASK]
+    # 1. Omitted --subtitle-mask when Hardcoded Subtitles: yes -> remains OFF by default (opt-in policy) & logs [INFO]
     ns = parser.parse_args(["render", "--script", str(script_p), "--videos", str(tmp_path / "ep02.mp4")])
     assert ns.subtitle_mask is None
     gate = cli_mod._resolve_effective_subtitle_mask(ns, script_p, tmp_path / "render_build")
-    assert gate["enabled"] is True
-    assert gate["auto_enabled"] is True
+    assert gate["enabled"] is False
+    assert gate["auto_enabled"] is False
     assert gate["explicit"] is False
+    assert gate["hardcoded_detected"] is True
+    assert gate["reason"] == "default_off"
     err_out = capsys.readouterr().err
-    assert "[AUTO-MASK]" in err_out
+    assert "[INFO]" in err_out
 
-    # 2. Explicit --no-subtitle-mask + --allow-no-subtitle-mask -> allows disabling
-    ns_allow = parser.parse_args([
+    # 2. Explicit --subtitle-mask enables mask (and --no-subtitle-mask explicitly keeps it disabled)
+    ns_on = parser.parse_args([
         "render", "--script", str(script_p), "--videos", str(tmp_path / "ep02.mp4"),
-        "--no-subtitle-mask", "--allow-no-subtitle-mask",
+        "--subtitle-mask",
     ])
-    gate_allow = cli_mod._resolve_effective_subtitle_mask(ns_allow, script_p, tmp_path / "render_build")
-    assert gate_allow["enabled"] is False
-    assert gate_allow["explicit"] is True
+    gate_on = cli_mod._resolve_effective_subtitle_mask(ns_on, script_p, tmp_path / "render_build")
+    assert gate_on["enabled"] is True
+    assert gate_on["explicit"] is True
+    assert gate_on["reason"] == "explicit_cli"
+
+    ns_off = parser.parse_args([
+        "render", "--script", str(script_p), "--videos", str(tmp_path / "ep02.mp4"),
+        "--no-subtitle-mask",
+    ])
+    gate_off = cli_mod._resolve_effective_subtitle_mask(ns_off, script_p, tmp_path / "render_build")
+    assert gate_off["enabled"] is False
+    assert gate_off["explicit"] is True
+    assert gate_off["reason"] == "explicit_no_mask"
 
 
 def test_p1_7_series_profile_tri_state_no_clobber_and_episode_label(tmp_path: Path):

@@ -86,7 +86,6 @@ def _synthesize_mimo_tts(text: str, voice_name: str, output_file: Path, options:
     endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
     model = str(options.get("model", "mimo-v2.5-tts") or "mimo-v2.5-tts")
     timeout = int(options.get("timeout", 90) or 90)
-    retries = max(1, int(options.get("retries", 2) or 2) + 1)
     style_instruction = str(options.get("style_instruction", "") or "").strip()
 
     ext = output_file.suffix.lstrip(".").lower()
@@ -110,30 +109,20 @@ def _synthesize_mimo_tts(text: str, voice_name: str, output_file: Path, options:
         "Content-Type": "application/json",
     }
 
-    last_error: Optional[Exception] = None
-    audio_bytes: Optional[bytes] = None
-    for attempt in range(retries):
-        try:
-            resp = _http_post(endpoint, headers=headers, json=payload, timeout=timeout)
-            resp.raise_for_status()
-            data = resp.json()
-            audio_b64 = (
-                data.get("choices", [{}])[0]
-                .get("message", {})
-                .get("audio", {})
-                .get("data", "")
-            )
-            if not audio_b64:
-                raise RuntimeError(f"MiMo TTS response missing audio data: {str(data)[:200]}")
-            audio_bytes = base64.b64decode(audio_b64)
-            break
-        except Exception as exc:
-            last_error = exc
-            if attempt + 1 < retries:
-                time.sleep(min(8.0, 0.5 * (2**attempt) + random.uniform(0.0, 0.35)))
-
+    resp = _http_post(endpoint, headers=headers, json=payload, timeout=timeout)
+    resp.raise_for_status()
+    data = resp.json()
+    audio_b64 = (
+        (data.get("choices") or [{}])[0]
+        .get("message", {})
+        .get("audio", {})
+        .get("data", "")
+    )
+    if not audio_b64:
+        raise RuntimeError(f"MiMo TTS response missing audio data: {str(data)[:200]}")
+    audio_bytes = base64.b64decode(audio_b64)
     if not audio_bytes:
-        raise RuntimeError(f"MiMo TTS synthesis failed: {last_error}")
+        raise RuntimeError("MiMo TTS response decoded to empty audio data.")
 
     output_file.parent.mkdir(parents=True, exist_ok=True)
     output_file.write_bytes(audio_bytes)
@@ -386,7 +375,7 @@ def synthesize_tts(
     retries = max(0, int(options.get("retries", 2) if options.get("retries") is not None else 2))
 
     if engine in {"mimo_tts", "mimo-tts"}:
-        _synthesize_mimo_tts(text, voice_name, out, options)
+        _retry_tts(lambda: _synthesize_mimo_tts(text, voice_name, out, options), retries=retries)
         if apply_atempo:
             _apply_atempo(out, rate)
     elif engine == "edge_tts":

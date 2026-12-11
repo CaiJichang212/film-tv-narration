@@ -13,7 +13,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/CaiJichang212/film-tv-narration/releases"><img src="https://img.shields.io/badge/Version-v2.5.0-blue?style=flat-square" alt="Version v2.5.0" /></a>
+    <a href="https://github.com/CaiJichang212/film-tv-narration/releases"><img src="https://img.shields.io/badge/Version-v2.10.0-blue?style=flat-square" alt="Version v2.10.0" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-orange?style=flat-square" alt="License: PolyForm Noncommercial 1.0.0" /></a>
     <a href="https://github.com/CaiJichang212/film-tv-narration/stargazers"><img src="https://img.shields.io/github/stars/CaiJichang212/film-tv-narration?style=flat-square&logo=github" alt="GitHub Stars" /></a>
     <a href="https://github.com/CaiJichang212/film-tv-narration/network/members"><img src="https://img.shields.io/github/forks/CaiJichang212/film-tv-narration?style=flat-square&logo=git" alt="GitHub Forks" /></a>
@@ -39,18 +39,18 @@
 
 ## ✨ 核心特性
 
-- **🎬 100% 独立轻量媒体引擎**：内置纯 Python + `ffmpeg`/`ffprobe` 媒体管线（探针、抽帧、场景转场检测、字幕合成与校准、MiMo/FunASR/FireRedASR 转写、确定性脚本校验、并发剪辑混音、原片硬字幕自动遮罩、单遍并发烧录字幕、剪映草稿导出），自带 `pyproject.toml` 与 `uv.lock`，**零依赖 NarratoAI 主仓库**。
+- **🎬 100% 独立轻量媒体引擎**：内置纯 Python + `ffmpeg`/`ffprobe` 媒体管线（探针、零漂移高速联系表抽帧、关键帧场景转场检测、字幕合成与校准、MiMo/FunASR/FireRedASR 转写、确定性脚本校验、并发剪辑混音、按需启用的 4K 双语硬字幕遮罩 [默认不覆盖原字幕，开启时 `OST=1` 默认跳过]、单遍并发烧录字幕、剪映草稿导出），自带 `pyproject.toml` 与 `uv.lock`，**零依赖 NarratoAI 主仓库**。
 - **🧠 固定高性价比跨模型路由（Gemini 4 生成 + Claude Sonnet 5.5 异构视觉评审）**：原生调用 Antigravity 模型与内置 `search_web`（无需外部 LLM Key 或 Tavily Key），默认不调用昂贵的 `Gemini 4 Carbon` 与 `Claude Opus 5.5`；通过独立视觉评审模型（Cross-Model Judge）消除单模型盲区，并按分片难度自动切换 `Low / Medium / High` 思考等级。
 - **🎯 Packaging-First 包装前置（Stage 2.5）**：在动笔写解说词之前，先锁定高 CTR、反标题党的标题、封面短字与构图底帧、剧透红线及前 15 秒开篇钩子（`lint-packaging` 确定性评分），并在文案阶段通过 `audit-copy --packaging` 校验开篇兑现度，避免返工。
 - **⏱️ 全片级字幕同步体检与帧率漂移校准（v2.4）**：基于 300–3000 Hz 语音频段包络 + 纯 stdlib FFT，快速批量检测 `UTF-16/GBK` 编码、全局偏移、`24 ↔ 23.976 fps`（`1.001x`）线性帧率漂移及平台删减跳变（`audit-subtitles` / `calibrate-subtitles --auto --verify`），自动无损备份并完整保留 `.ass/.ssa` 样式特效。
 - **👁️ 渲染前 + 渲染后双视觉门禁闭环**：
   - **渲染前（Stage 4B/4C）**：强制全量抽帧核验（`verify-frames` + `slice-verify`）→ 错配片段自适应 `0.5s / 0.75s / 1.5s` 微窗聚类精修（`plan-recheck` + `apply-patches` + `id_remap.json` 防拆分幽灵 ID 漂移）→ 复检达标（`N/N PASS`）方可放行渲染。
-  - **渲染后（Stage 5）**：自动执行 `sync_audit` 音画流对齐审计与 `render-qa` 视觉抽检（中文字形清晰度、画幅构图、硬字幕遮罩、音画同步）。
+  - **渲染后（Stage 5）**：自动执行 `sync_audit` 音画流对齐审计与 `render-qa` 视觉抽检（中文字形清晰度、画幅构图、硬字幕避让/按需遮罩、音画同步）。
 - **🎙️ 智能默认 + 12 种 TTS 语音引擎**：检测到 `config/mimo_tts.env` 自动启用 **小米 MiMo 独立语音**（`mimo-v2.5-tts`）；未配置时自动回退为零配置开箱即用的 **Edge TTS**，并支持随时切换豆包、通义千问 Qwen3、Azure Speech、SoulVoice 及本地 IndexTTS / OmniVoice / VoxCPM 语音克隆。
 - **⚡ 工程级稳定性与速度优化**：
   - **Zero-Image Coordinator & Silent Batch Convergence**：主控会话不直接读取图片或大体积报告，峰值上下文控制在 `< 90k` tokens；长剧集在 Checkpoint 2 自动持久化 `run_state.json` 与 `phase_b_handoff.md`，支持 Phase A / Phase B 双会话无缝交接。
-  - **macOS 沙盒零审批双层执行**：纯标准库校验命令经 `<work_dir>/_worker_tools.py` 沙盒内免审批执行；重型媒体命令统一通过短前缀 `film-narration <subcmd>` 一次授权全局复用。
-  - **多集系列复用与增量重渲染**：`series_profile.json` 跨集继承画幅/音色/原声比/演员图缓存，修订版支持 `--reuse-tts-script` 复用已有配音，节省时间与费用。
+  - **Tier-1 `_worker_tools.py` 沙盒零审批双层执行**：纯标准库校验与分片工具经 `<work_dir>/_worker_tools.py` 在 macOS 沙盒内免审批执行；重型媒体命令统一通过短前缀 `film-narration <subcmd>` 一次授权全局复用。
+  - **多集系列复用与内容寻址 TTS 缓存**：`series_profile.json` 跨集继承画幅/音色/原声比/演员图缓存；修订版默认支持 `--tts-cache-dir auto` 内容寻址缓存（兼容 `--reuse-tts-script`）秒级复用已有配音，节省时间与费用。
 
 ---
 
@@ -187,7 +187,7 @@ film-narration test-tts --text "试听测试" --output /tmp/preview.mp3
 | **Stage 1 准备与校准** | `audit-subtitles`, `calibrate-subtitles`, `detect-srt-offset`, `stage1-prep`, `probe`, `transcribe`, `prepare-subtitles`, `detect-scenes`, `extract-frames`, `extract-sheets`, `compress-images` | 批量字幕编码/偏移/帧率漂移/删减体检与校准、一键并行预处理、硬件转场检测、抽帧与图集压缩 |
 | **Stage 2.5–3 包装与文案** | `lint-packaging`, `audit-copy` | 标题/封面/防剧透/开篇钩子确定性评分与文案红线审计 |
 | **Stage 4 分片与视觉闭环** | `split-episode`, `merge-scripts`, `validate-script`, `verify-frames`, `slice-verify`, `plan-recheck`, `batch-recheck-sheets`, `apply-patches`, `assemble-vf-report` | 2/4 分片对齐、合并重编号、双 CPS 防定格校验、全量抽帧分片、微窗聚类精修、防幽灵 ID 补丁合入 |
-| **Stage 5 渲染与交付** | `render`, `stage5-qa`, `export-jianying` | 并发 TTS + 硬件加速渲染、硬字幕自动遮罩、`sync_audit`、成片视觉抽检、剪映草稿导出 |
+| **Stage 5 渲染与交付** | `render`, `stage5-qa`, `export-jianying` | 并发 TTS + 硬件加速渲染、按需原片字幕遮罩（默认不覆盖，`OST=1` 默认跳过）、`--tts-cache-dir auto`、`sync_audit`、成片视觉抽检、剪映草稿导出 |
 | **状态与配置管理** | `voice-config`, `test-tts`, `series-profile`, `run-state`, `emit-worker-tools` | 语音配置与试听、多集系列参数复用、双会话交接状态持久化、沙盒无依赖辅助脚本同步 |
 
 </details>
@@ -197,7 +197,7 @@ film-narration test-tts --text "试听测试" --output /tmp/preview.mp3
 
 ```text
 narratoai-film-narration/
-├── plugin.json                         # Antigravity 插件清单（v2.5.0）
+├── plugin.json                         # Antigravity 插件清单（v2.10.0）
 ├── pyproject.toml & uv.lock            # 独立 Python 3.11+ 依赖定义
 ├── bin/film-narration                  # 短前缀 CLI 启动器
 ├── assets/logo.svg                     # 插件矢量图标
@@ -223,9 +223,11 @@ narratoai-film-narration/
 
 | 版本 | 核心里程碑 |
 | :--- | :--- |
+| **`v2.10`** | **默认原字幕保护与全链路对齐**：确立**默认不覆盖视频原字幕**策略（`--subtitle-mask` 默认关闭，仅在用户明确要求时开启，并新增 `--no-subtitle-mask-all` 清除项）；`split-episode` 只读字幕缓冲升级至 `±45s`、`plan-recheck` 支持超限波次建议（`recommended_waves`），并完成全线 CLI/文档同步。 |
+| **`v2.6`–`v2.9`** | **全链路提速与零审批工具体系**：Stage 1 关键帧级高速转场检测与片尾留白锚点（`v2.6`）；Stage 4 确定性门禁、`p10` 最短时长对齐与 VF 防误报解析（`v2.7`）；Stage 4B/4C/5 零漂移高速联系表抽帧、4K 双语字幕遮罩（`OST=1` 默认跳过）与 `--tts-cache-dir auto` 内容寻址容错缓存（`v2.8`）；Tier-1 `_worker_tools.py` 沙盒零审批工具集、Phase B 交接覆盖与 Swarm 防死锁协议（`v2.9`）。 |
 | **`v2.5`** | **异构视觉评审升级**：全线 Evaluation & QA 视觉节点升级为 **Claude Sonnet 5.5 自适应思考等级（`Low`/`Medium`/`High`）**，由 `slice-verify` / `plan-recheck` 自动识别高难分片并按需升级。 |
 | **`v2.4`** | **全片级字幕同步体检与帧率漂移校准**：新增 `audit-subtitles` / `calibrate-subtitles` / `detect-srt-offset`（300–3000 Hz 语音频段 + FFT），解决 `24 ↔ 23.976 fps`（`1.001x`）线性漂移、平台删减跳变与 `UTF-16/GBK` 编码问题。 |
-| **`v2.1`–`v2.3`** | **工程提速与质量门禁三连包（P0/P1/P2）**：`Silent Batch Convergence`、`<work_dir>/_worker_tools.py` 沙盒零审批双层执行、单遍并发烧录、硬字幕自动遮罩、`series_profile.json` 跨集复用、双 CPS 防定格门禁、`id_remap.json` 补丁防偏移。 |
+| **`v2.1`–`v2.3`** | **工程提速与质量门禁三连包（P0/P1/P2）**：`Silent Batch Convergence`、`<work_dir>/_worker_tools.py` 沙盒零审批双层执行、单遍并发烧录、硬字幕遮罩与 `series_profile.json` 跨集复用、双 CPS 防定格门禁、`id_remap.json` 补丁防偏移。 |
 | **`v2.0`** | **Packaging-First（Stage 2.5）**：新增 `film-packager` 子代理、包装方法论、`lint-packaging` 确定性评分与封面底帧抽取，与 Checkpoint 1 合并锁死标题与开篇钩子。 |
 | **`v1.3`–`v1.5`** | **长剧集稳定与智能对齐**：防卡死机制、Phase A → Phase B 双会话无缝交接（`run_state.json`）、IDF 语义锚点分片（2/4 分片自适应）、LPT 视觉任务均衡打包。 |
 | **`v1.0`–`v1.2`** | **独立插件奠基**：纯 FFmpeg 媒体管线、Stage 4 全量视觉核验与微窗精修闭环、Stage 5 渲染后 `sync_audit` 与 `render-qa` 视觉质检。 |

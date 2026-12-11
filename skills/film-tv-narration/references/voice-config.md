@@ -17,16 +17,16 @@ Copy `config/mimo_tts.env.example` to `config/mimo_tts.env` inside the plugin di
 
 ```bash
 # 1. Inspect current voice configuration (secrets are automatically masked)
-film_narration_cli.py voice-config show
+film-narration voice-config show
 
 # 2. List all supported TTS engines
-film_narration_cli.py voice-config list-engines
+film-narration voice-config list-engines
 
 # 3. Import MiMo speech config from config/mimo_tts.env (or custom --source-env)
-film_narration_cli.py voice-config import-from-mimo-env
+film-narration voice-config import-from-mimo-env
 
 # 4. Configure active engine and parameters
-film_narration_cli.py voice-config set \
+film-narration voice-config set \
   --engine <engine_id> \
   --voice-name <voice_id_or_ref_audio> \
   --rate 1.0 \
@@ -34,7 +34,7 @@ film_narration_cli.py voice-config set \
   --option key=value
 
 # 5. Synthesize a short preview clip to verify voice quality before full render
-film_narration_cli.py test-tts \
+film-narration test-tts \
   --text "他以为自己终于逃出了那间房，可真正的危险才刚刚醒来。" \
   --output /tmp/voice_preview.mp3
 ```
@@ -68,7 +68,7 @@ film_narration_cli.py test-tts \
 During `render`, `test-tts`, or `export-jianying`, override the saved voice profile for a single run without modifying `voice_config.toml`:
 
 ```bash
-film_narration_cli.py render \
+film-narration render \
   --script script_validated.json \
   --videos movie.mp4 \
   --tts-engine edge_tts \

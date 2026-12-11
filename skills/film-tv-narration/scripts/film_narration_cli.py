@@ -807,13 +807,15 @@ def cmd_validate_script(args: argparse.Namespace) -> None:
 
 
 def cmd_detect_scenes(args: argparse.Namespace) -> None:
+    raw_sfps = getattr(args, "sample_fps", None)
+    eff_sample_fps = 3.0 if raw_sfps is None else max(0.0, float(raw_sfps))
     result = detect_scene_cuts(
         args.video,
         threshold=args.threshold,
         min_gap_seconds=args.min_gap,
         start_seconds=args.start,
         end_seconds=args.end,
-        sample_fps=float(getattr(args, "sample_fps", 3.0) or 3.0),
+        sample_fps=eff_sample_fps,
         max_workers=int(getattr(args, "scene_workers", 0) or 0),
     )
     saved_output: Optional[str] = None
@@ -3014,47 +3016,132 @@ def cmd_apply_patches(args: argparse.Namespace) -> None:
     _emit(payload)
 
 
-_VF_ID_HEADERS = frozenset({"_id", "id", "clip", "片段"})
+_VF_ID_HEADERS = frozenset({"_id", "id", "clip", "clip_id", "clip id", "片段", "序号", "片段id", "片段_id"})
 _VF_OST_HEADERS = frozenset({"ost", "原声"})
-_VF_STATUS_HEADERS = frozenset({"status", "verdict", "visual match", "match", "result", "状态", "结果"})
-_VF_OBSERVED_HEADERS = frozenset({"observed", "observed scene", "scene", "visual", "画面"})
-_VF_ACTION_HEADERS = frozenset({"issue & suggested action", "action", "issue", "note", "notes", "备注", "建议"})
-_VF_VALID_STATUS_TOKENS = ("PASS", "OK", "MISMATCH", "FAIL", "SKIP")
+_VF_STATUS_HEADERS = frozenset({"status", "verdict", "visual match", "match", "result", "状态", "结论", "结果", "核验"})
+_VF_OBSERVED_HEADERS = frozenset({"observed", "observed scene", "scene", "visual", "画面", "观察", "描述"})
+_VF_ACTION_HEADERS = frozenset({"issue & suggested action", "action", "issue", "note", "notes", "处理", "备注", "建议", "问题"})
+_VF_STATUS_TOKEN_RE = re.compile(r"(?<![A-Z])(?:PASS(?:ED)?|OK|MISMATCH(?:ED)?|FAIL(?:ED)?|SKIP(?:PED)?)(?![A-Z])")
+_VF_MISMATCH_TOKEN_RE = re.compile(r"(?<![A-Z])(?:MISMATCH(?:ED)?|FAIL(?:ED)?)(?![A-Z])")
+_VF_SKIP_TOKEN_RE = re.compile(r"(?<![A-Z])SKIP(?:PED)?(?![A-Z])")
+_VF_HARDCODED_RE = re.compile(r"(?:\*\*)?Hardcoded\s+Subtitles(?:\*\*)?\s*[:：]\s*([^\n]+)", re.IGNORECASE)
+_EXCLUSION_HINT_RE = re.compile(
+    r"(?:\*\*)?(?:Hard\s+Exclusion\s+Ranges?|Exclusion\s+Hints?|Exclude\s+Ranges?|硬排除(?:区间)?|片头(?:排除)?|片尾(?:排除)?)(?:\*\*)?\s*[:：]\s*([^\n]+)",
+    re.IGNORECASE,
+)
+
+
+def _read_text_auto_encoding(path: Path) -> str:
+    raw = path.read_bytes()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig", errors="replace")
+    if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
+        return raw.decode("utf-16", errors="replace")
+    for enc in ("utf-8", "gb18030", "gbk", "utf-16"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def _normalize_hardcoded_subtitles(raw: Optional[str]) -> Optional[str]:
+    if raw is None:
+        return None
+    cleaned = str(raw).strip().strip("*`_ \t\r").lower()
+    if not cleaned:
+        return None
+    if re.match(r"^(?:(?:yes|true|1)(?:\b|$|[\s(（,:：])|(?:有|是)(?!否))", cleaned):
+        return "yes"
+    if re.match(r"^(?:(?:no|false|0)(?:\b|$|[\s(（,:：])|(?:无|否|没有))", cleaned):
+        return "no"
+    return "unknown"
+
+
+def _extract_hardcoded_subtitles(text: str) -> Optional[str]:
+    has_no = False
+    first_unknown: Optional[str] = None
+    for m in _VF_HARDCODED_RE.finditer(text or ""):
+        norm = _normalize_hardcoded_subtitles(m.group(1))
+        if norm == "yes":
+            return "yes"
+        if norm == "no":
+            has_no = True
+        elif norm is not None and first_unknown is None:
+            first_unknown = norm
+    if has_no:
+        return "no"
+    return first_unknown
 
 
 def _parse_vf_markdown_rows(text: str) -> tuple[Dict[int, Dict[str, str]], Optional[str]]:
     rows: Dict[int, Dict[str, str]] = {}
-    hardcoded: Optional[str] = None
-    m_hc = re.search(r"(?:\*\*)?Hardcoded\s+Subtitles(?:\*\*)?\s*:\s*([^\n]+)", text, re.IGNORECASE)
-    if m_hc:
-        raw_hc = m_hc.group(1).strip().strip("*`_ ").lower()
-        if re.match(r"^(yes|true|1|有|是)\b", raw_hc):
-            hardcoded = "yes"
-        elif re.match(r"^(no|false|0|无|否)\b", raw_hc):
-            hardcoded = "no"
-        else:
-            hardcoded = "unknown"
+    hardcoded = _extract_hardcoded_subtitles(text)
 
     col_map: Optional[Dict[str, Optional[int]]] = None
+    skip_table = False
 
     for line in text.splitlines():
         s = line.strip()
         if not s.startswith("|"):
+            skip_table = False
             continue
         cells = [c.strip() for c in s.strip("|").split("|")]
-        if not cells or all((not c or set(c) <= {"-", ":"}) for c in cells):
+        if not cells or all((not c or set(c) <= {"-", ":", " "}) for c in cells):
             continue
 
-        norm_hdrs = [re.sub(r"\s+", " ", c.strip().strip("*` ").lower()) for c in cells]
-        id_idx = next((i for i, h in enumerate(norm_hdrs) if h in _VF_ID_HEADERS), None)
-        ost_idx = next((i for i, h in enumerate(norm_hdrs) if h in _VF_OST_HEADERS), None)
-        status_idx = next((i for i, h in enumerate(norm_hdrs) if h in _VF_STATUS_HEADERS), None)
-        obs_idx = next((i for i, h in enumerate(norm_hdrs) if h in _VF_OBSERVED_HEADERS), None)
-        act_idx = next((i for i, h in enumerate(norm_hdrs) if h in _VF_ACTION_HEADERS), None)
+        norm_hdrs = [re.sub(r"\s+", " ", re.sub(r"[*`_]", "", c)).strip().lower() for c in cells]
+        id_idx = next(
+            (
+                i
+                for i, h in enumerate(norm_hdrs)
+                if h in _VF_ID_HEADERS or (len(h) <= 16 and "_id" in h and not re.search(r"\d", h))
+            ),
+            None,
+        )
+        ost_idx = next(
+            (i for i, h in enumerate(norm_hdrs) if h in _VF_OST_HEADERS or (len(h) <= 16 and ("ost" in h or "原声" in h))),
+            None,
+        )
+        status_idx = next(
+            (
+                i
+                for i, h in enumerate(norm_hdrs)
+                if i != id_idx
+                and (
+                    h in _VF_STATUS_HEADERS
+                    or (
+                        len(h) <= 24
+                        and not _VF_STATUS_TOKEN_RE.search(h.upper())
+                        and any(k in h for k in ("status", "result", "verdict", "visual match", "match", "状态", "结论", "结果", "核验"))
+                    )
+                )
+            ),
+            None,
+        )
+        obs_idx = next(
+            (
+                i
+                for i, h in enumerate(norm_hdrs)
+                if i != status_idx
+                and (
+                    h in _VF_OBSERVED_HEADERS
+                    or (len(h) <= 24 and any(k in h for k in ("observed", "scene", "visual", "画面", "观察", "描述")))
+                )
+            ),
+            None,
+        )
+        act_idx = next(
+            (
+                i
+                for i, h in enumerate(norm_hdrs)
+                if h in _VF_ACTION_HEADERS
+                or (len(h) <= 32 and any(k in h for k in ("action", "issue", "suggest", "note", "notes", "处理", "建议", "问题", "备注")))
+            ),
+            None,
+        )
 
-        if id_idx is not None and (
-            status_idx is not None or ost_idx is not None or obs_idx is not None or act_idx is not None
-        ):
+        if id_idx is not None and status_idx is not None:
             col_map = {
                 "id": id_idx,
                 "ost": ost_idx,
@@ -3062,6 +3149,12 @@ def _parse_vf_markdown_rows(text: str) -> tuple[Dict[int, Dict[str, str]], Optio
                 "observed": obs_idx,
                 "action": act_idx,
             }
+            skip_table = False
+            continue
+        if id_idx is not None and status_idx is None:
+            skip_table = True
+            continue
+        if skip_table:
             continue
 
         if len(cells) < 3:
@@ -3070,7 +3163,7 @@ def _parse_vf_markdown_rows(text: str) -> tuple[Dict[int, Dict[str, str]], Optio
         if col_map is not None:
             cmap = col_map
         elif len(cells) == 3:
-            cmap = {"id": 0, "ost": None, "status": 1, "observed": None, "action": 2}
+            cmap = {"id": 0, "ost": None, "status": 1, "observed": 2, "action": None}
         else:
             cmap = {"id": 0, "ost": 1, "status": 2, "observed": 3, "action": 4 if len(cells) > 4 else None}
 
@@ -3088,15 +3181,20 @@ def _parse_vf_markdown_rows(text: str) -> tuple[Dict[int, Dict[str, str]], Optio
         if c_status_idx is None or c_status_idx >= len(cells):
             raise ValueError(f"Missing status column for clip _id={cid} in row: {s}")
         status_cell = cells[c_status_idx].strip()
-        status_upper = status_cell.upper()
-        if not any(tok in status_upper for tok in _VF_VALID_STATUS_TOKENS):
+        status_clean = re.sub(r"[*`_]", "", status_cell).strip().upper()
+        if not _VF_STATUS_TOKEN_RE.search(status_clean):
             raise ValueError(f"Invalid status '{status_cell}' for clip _id={cid} in row: {s}")
 
-        status = "MISMATCH" if ("MISMATCH" in status_upper or "FAIL" in status_upper) else "PASS"
+        if _VF_MISMATCH_TOKEN_RE.search(status_clean):
+            status = "MISMATCH"
+        elif _VF_SKIP_TOKEN_RE.search(status_clean):
+            status = "SKIP"
+        else:
+            status = "PASS"
         c_ost_idx = cmap["ost"]
         c_obs_idx = cmap["observed"]
         c_act_idx = cmap["action"]
-        ost_raw = cells[c_ost_idx].strip() if (c_ost_idx is not None and c_ost_idx < len(cells)) else "0"
+        ost_raw = cells[c_ost_idx].strip() if (c_ost_idx is not None and c_ost_idx < len(cells)) else ""
         observed = cells[c_obs_idx].strip() if (c_obs_idx is not None and c_obs_idx < len(cells)) else ""
         action = cells[c_act_idx].strip() if (c_act_idx is not None and c_act_idx < len(cells)) else ""
         rows[cid] = {
@@ -3110,13 +3208,13 @@ def _parse_vf_markdown_rows(text: str) -> tuple[Dict[int, Dict[str, str]], Optio
 
 
 def _merge_hardcoded_obs(cur: Optional[str], incoming: Optional[str]) -> Optional[str]:
-    if incoming in {"yes", "no"}:
-        if cur not in {"yes", "no"}:
-            return incoming
-        return cur
-    if not cur and incoming:
-        return incoming
-    return cur
+    c = _normalize_hardcoded_subtitles(cur)
+    inc = _normalize_hardcoded_subtitles(incoming)
+    if c == "yes" or inc == "yes":
+        return "yes"
+    if c == "no" or inc == "no":
+        return "no"
+    return c or inc
 
 
 def cmd_assemble_vf_report(args: argparse.Namespace) -> None:
@@ -3206,7 +3304,7 @@ def cmd_assemble_vf_report(args: argparse.Namespace) -> None:
         merged_rows = {k: v for k, v in merged_rows.items() if k in valid_ids}
 
     sorted_ids = sorted(merged_rows.keys())
-    mismatched_ids = [cid for cid in sorted_ids if merged_rows[cid]["status"] != "PASS"]
+    mismatched_ids = [cid for cid in sorted_ids if merged_rows[cid]["status"] not in ("PASS", "SKIP")]
     passed_count = len(sorted_ids) - len(mismatched_ids)
     total_count = len(sorted_ids)
 
@@ -3250,6 +3348,57 @@ def cmd_assemble_vf_report(args: argparse.Namespace) -> None:
         out_payload["warning"] = count_shift_warning
 
     _emit(out_payload)
+
+
+def cmd_assemble_visual_notes(args: argparse.Namespace) -> None:
+    """Deterministically merge visual_notes_part_*.md into visual_notes.md with unified hardcoded-subtitle merging."""
+    part_paths = [Path(p).expanduser().resolve() for p in args.parts]
+    hardcoded_obs: Optional[str] = None
+    exclusion_hints: List[str] = []
+    sections: List[str] = []
+
+    for p in part_paths:
+        if not p.exists():
+            _emit({"status": "error", "message": f"Visual notes part not found: {p}"}, exit_code=1)
+        txt = _read_text_auto_encoding(p)
+        hc = _extract_hardcoded_subtitles(txt)
+        hardcoded_obs = _merge_hardcoded_obs(hardcoded_obs, hc)
+        for m in _EXCLUSION_HINT_RE.finditer(txt):
+            hint = m.group(1).strip().strip("*`_ ")
+            if hint and hint.lower() not in {"none", "n/a", "na", "tbd", "unknown", "无", "待定"} and hint not in exclusion_hints:
+                exclusion_hints.append(hint)
+        body = re.sub(r"^\s*#\s+Visual\s+(?:Baseline\s+)?Notes\s*\n+", "", txt.strip(), flags=re.IGNORECASE).strip()
+        if args.compact:
+            body = re.sub(r"\n{3,}", "\n\n", body)
+        sections.append(f"## {p.stem}\n\n{body}" if body else f"## {p.stem}")
+
+    hc_val = hardcoded_obs or "unknown"
+    header_lines = [
+        "# Visual Baseline Notes",
+        "",
+        f"- **Hardcoded Subtitles**: {hc_val}",
+    ]
+    if args.exclude_ranges:
+        header_lines.append(f"- **Hard Exclusion Ranges**: {args.exclude_ranges}")
+    if exclusion_hints:
+        header_lines.append(f"- **Exclusion Hints**: {'; '.join(exclusion_hints)}")
+    md_out = "\n".join(header_lines) + "\n\n---\n\n" + "\n\n".join(sections).strip() + "\n"
+    if args.compact:
+        md_out = re.sub(r"\n{3,}", "\n\n", md_out)
+
+    out_path = Path(args.output).expanduser().resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(md_out, encoding="utf-8")
+
+    payload: Dict[str, Any] = {
+        "status": "ok",
+        "output": str(out_path),
+        "part_count": len(part_paths),
+        "hardcoded_subtitles": hc_val,
+    }
+    if exclusion_hints and not args.compact:
+        payload["exclusion_hints"] = exclusion_hints
+    _emit(payload)
 
 
 _OST_META_CLICHES = (
@@ -3564,7 +3713,8 @@ def cmd_stage1_prep(args: argparse.Namespace) -> None:
 
     cpu_n = max(2, os.cpu_count() or 4)
     req_scene_workers = int(getattr(args, "scene_workers", 0) or 0)
-    req_sample_fps = float(getattr(args, "sample_fps", 3.0) or 3.0)
+    raw_sfps = getattr(args, "sample_fps", None)
+    eff_sample_fps = 3.0 if raw_sfps is None else max(0.0, float(raw_sfps))
     has_overview = bool(args.overview_interval and args.overview_interval > 0)
     has_images = bool(args.annotate_dir or args.actors_dir)
     if req_scene_workers > 0:
@@ -3573,12 +3723,12 @@ def cmd_stage1_prep(args: argparse.Namespace) -> None:
         boundary_workers = max(1, min(4, cpu_n - overview_workers))
     elif has_overview:
         overview_workers = max(1, min(3, cpu_n // 3))
-        eff_scene_workers = max(2, cpu_n - overview_workers - (1 if has_images else 0))
-        boundary_workers = max(2, cpu_n - overview_workers - (1 if has_images else 0))
+        eff_scene_workers = min(6, max(2, cpu_n - overview_workers - (1 if has_images else 0)))
+        boundary_workers = min(6, max(2, cpu_n - overview_workers - (1 if has_images else 0)))
     else:
         overview_workers = 0
-        eff_scene_workers = max(2, cpu_n - 1) if has_images else 0
-        boundary_workers = max(2, cpu_n - 1) if has_images else 0
+        eff_scene_workers = min(4, max(2, cpu_n // 2))
+        boundary_workers = min(6, max(2, cpu_n - (1 if has_images else 0)))
 
     def _run_scenes_and_boundaries() -> Tuple[Dict[str, Any], Path, Dict[str, Any], float, float]:
         ts0 = time.monotonic()
@@ -3586,7 +3736,7 @@ def cmd_stage1_prep(args: argparse.Namespace) -> None:
             video_path,
             threshold=args.scene_threshold,
             min_gap_seconds=args.scene_min_gap,
-            sample_fps=req_sample_fps,
+            sample_fps=eff_sample_fps,
             max_workers=eff_scene_workers,
         )
         t_sc = round(time.monotonic() - ts0, 2)
@@ -3684,7 +3834,7 @@ def cmd_stage1_prep(args: argparse.Namespace) -> None:
         "scene_cuts_path": str(scene_cuts_txt),
         "scene_cut_count": scenes["cut_count"],
         "scene_detect_hwaccel": scenes.get("hwaccel", "cpu"),
-        "scene_detect_sample_fps": scenes.get("sample_fps", req_sample_fps),
+        "scene_detect_sample_fps": scenes.get("sample_fps", eff_sample_fps),
         "scene_detect_chunk_count": scenes.get("chunk_count", 1),
         "boundaries": boundary_res,
         "worker_tools_path": worker_tools_path,
@@ -3826,23 +3976,19 @@ def cmd_test_tts(args: argparse.Namespace) -> None:
 _PROTECTED_PROFILE_BOOL_KEYS = frozenset(
     {"subtitle_mask_enabled", "subtitle_mask_all", "no_upscale", "subtitle_enabled"}
 )
-_VF_HARDCODED_RE = re.compile(r"(?:\*\*)?Hardcoded\s+Subtitles(?:\*\*)?\s*:\s*([^\n]+)", re.IGNORECASE)
 
 
 def _parse_hardcoded_subtitles_from_vf(vf_path: Optional[Path]) -> Optional[bool]:
     if not vf_path or not vf_path.exists():
         return None
     try:
-        text = vf_path.read_text(encoding="utf-8")
+        text = _read_text_auto_encoding(vf_path)
     except OSError:
         return None
-    m = _VF_HARDCODED_RE.search(text)
-    if not m:
-        return None
-    val = m.group(1).strip().strip("*`_ ").lower()
-    if re.match(r"^(yes|true|1|有|是)\b", val):
+    norm = _extract_hardcoded_subtitles(text)
+    if norm == "yes":
         return True
-    if re.match(r"^(no|false|0|无|否)\b", val):
+    if norm == "no":
         return False
     return None
 
@@ -3852,9 +3998,8 @@ def _resolve_effective_subtitle_mask(
     script_path: Path,
     work_dir: Path,
 ) -> Dict[str, Any]:
-    """Resolve tri-state subtitle_mask with hardcoded-subtitle auto-gating and series_profile inheritance."""
+    """Resolve tri-state subtitle_mask with strict opt-in default-off policy (never auto-masks original subtitles)."""
     cli_mask = getattr(args, "subtitle_mask", None)
-    allow_no_mask = bool(getattr(args, "allow_no_subtitle_mask", False))
 
     vf_path: Optional[Path] = None
     explicit_vf = getattr(args, "visual_verification", "") or ""
@@ -3875,7 +4020,6 @@ def _resolve_effective_subtitle_mask(
     hardcoded_detected = _parse_hardcoded_subtitles_from_vf(vf_path)
 
     profile_ropts: Dict[str, Any] = {}
-    profile_mask: Optional[bool] = None
     sp_arg = getattr(args, "series_profile", "") or getattr(args, "save_series_profile", "") or ""
     if sp_arg:
         sp_p = Path(sp_arg).expanduser().resolve()
@@ -3883,9 +4027,6 @@ def _resolve_effective_subtitle_mask(
             try:
                 pdata = json.loads(sp_p.read_text(encoding="utf-8"))
                 profile_ropts = dict(pdata.get("render_options") or {})
-                raw_pm = profile_ropts.get("subtitle_mask_enabled")
-                if isinstance(raw_pm, bool):
-                    profile_mask = raw_pm
             except Exception:
                 profile_ropts = {}
 
@@ -3896,33 +4037,16 @@ def _resolve_effective_subtitle_mask(
         effective = True
         reason = "explicit_cli"
     elif cli_mask is False:
-        if hardcoded_detected is True and not allow_no_mask:
-            effective = True
-            auto_enabled = True
-            reason = "auto_hardcoded_subtitles"
-            print(
-                "[AUTO-MASK] Detected hardcoded subtitles in visual_verification.md; enabling --subtitle-mask",
-                file=sys.stderr,
-            )
-        else:
-            effective = False
-            reason = "explicit_no_mask"
+        effective = False
+        reason = "explicit_no_mask"
     else:
-        if hardcoded_detected is True and not allow_no_mask:
-            effective = True
-            auto_enabled = True
-            reason = "auto_hardcoded_subtitles"
+        effective = False
+        reason = "default_off"
+        if hardcoded_detected is True:
             print(
-                "[AUTO-MASK] Detected hardcoded subtitles in visual_verification.md; enabling --subtitle-mask",
+                "[INFO] Detected hardcoded subtitles in visual_verification.md; subtitle mask remains OFF by default unless user explicitly passes --subtitle-mask.",
                 file=sys.stderr,
             )
-        elif profile_mask is True and not allow_no_mask:
-            effective = True
-            inherited = True
-            reason = "inherited_series_profile"
-        else:
-            effective = False
-            reason = "default_off"
 
     cli_mask_y = getattr(args, "subtitle_mask_y", None)
     cli_mask_h = getattr(args, "subtitle_mask_height", None)
@@ -3952,11 +4076,7 @@ def _resolve_effective_subtitle_mask(
             else None
         )
     )
-    eff_mask_all = (
-        bool(cli_mask_all)
-        if cli_mask_all is not None
-        else bool(profile_ropts.get("subtitle_mask_all", False))
-    )
+    eff_mask_all = bool(cli_mask_all) if cli_mask_all is not None else False
 
     return {
         "enabled": effective,
@@ -4378,10 +4498,11 @@ def _render_phase_b_handoff_markdown(state: Dict[str, Any], state_path: Path) ->
     videos_str = ", ".join(str(v) for v in videos) if videos else "<video_path>"
 
     vn_path_str = str(state.get("visual_notes") or "").strip()
-    vn_hardcoded = _parse_hardcoded_subtitles_from_vf(Path(vn_path_str).expanduser()) if vn_path_str else None
+    vn_cand = Path(vn_path_str).expanduser() if vn_path_str else (Path(work_dir) / "visual_notes.md")
+    vn_hardcoded = _parse_hardcoded_subtitles_from_vf(vn_cand)
 
     profile_info = ""
-    override_warning = ""
+    hardcoded_note = ""
     sp_path = state.get("series_profile") or ""
     ropts: Dict[str, Any] = {}
     if sp_path and Path(sp_path).exists():
@@ -4392,23 +4513,16 @@ def _render_phase_b_handoff_markdown(state: Dict[str, Any], state_path: Path) ->
             ropts = {}
 
     sp_mask_val = ropts.get("subtitle_mask_enabled", "unset")
-    mask_override = bool(vn_hardcoded is True and sp_mask_val is False)
-    mask_display = (
-        "True (override series_profile=False per visual_notes.md)"
-        if mask_override
-        else str(sp_mask_val)
-    )
-    if mask_override:
-        override_warning = (
-            "- ⚠️ **Hardcoded Subtitle Override**: `visual_notes.md` reports `Hardcoded Subtitles: yes`, "
-            "overriding `series_profile.json` (`subtitle_mask_enabled: false`) -> "
-            "`subtitle_mask=True (override series_profile=False per visual_notes.md)`."
+    if vn_hardcoded is True:
+        hardcoded_note = (
+            "- **Hardcoded Subtitles Note**: `visual_notes.md` reports `Hardcoded Subtitles: yes` "
+            "(默认不遮罩原字幕，仅在用户明确要求时传 `--subtitle-mask`)."
         )
     if ropts:
         profile_info = (
             f"- **Series Profile Defaults**: engine=`{ropts.get('tts_engine', 'auto')}`, "
             f"voice=`{ropts.get('voice_name', 'auto')}`, rate=`{ropts.get('voice_rate', 'auto')}`, "
-            f"subtitle_mask=`{mask_display}`, "
+            f"subtitle_mask=`{sp_mask_val}`, "
             f"quality=`{ropts.get('quality', '1080p')}`\n"
         )
 
@@ -4429,8 +4543,6 @@ def _render_phase_b_handoff_markdown(state: Dict[str, Any], state_path: Path) ->
         prompt_lines.append(f"配音方案：{state['voice_summary']}")
     if state.get("render_notes"):
         prompt_lines.append(f"渲染备注：{state['render_notes']}")
-    if mask_override:
-        prompt_lines.append("字幕遮罩：subtitle_mask=True (override series_profile=False per visual_notes.md)")
     prompt_lines.append(
         f"优先使用沙箱内零审批工具 python3 {work_dir}/_worker_tools.py 执行纯文本/JSON 子命令，重型媒体命令统一使用裸前缀 film-narration <subcmd>。"
     )
@@ -4458,17 +4570,17 @@ def _render_phase_b_handoff_markdown(state: Dict[str, Any], state_path: Path) ->
         f"- **Series Profile**: `{sp_path}`",
     ]
     if state.get("ost_ratio"):
-        lines.append(f"- **Target OST Ratio**: `{state['ost_ratio']}`")
+        lines.append(f"- **OST Ratio**: `{state['ost_ratio']}`")
     if state.get("quality"):
-        lines.append(f"- **Target Quality**: `{state['quality']}`")
+        lines.append(f"- **Quality**: `{state['quality']}`")
     if state.get("voice_summary"):
         lines.append(f"- **Voice Summary**: `{state['voice_summary']}`")
     if state.get("render_notes"):
         lines.append(f"- **Render Notes**: `{state['render_notes']}`")
     if profile_info:
         lines.append(profile_info.rstrip("\n"))
-    if override_warning:
-        lines.append(override_warning)
+    if hardcoded_note:
+        lines.append(hardcoded_note)
     return "\n".join(lines) + "\n"
 
 
@@ -4809,6 +4921,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_asm_vf.add_argument("--output", required=True)
     p_asm_vf.set_defaults(func=cmd_assemble_vf_report)
 
+    p_asm_vn = sub.add_parser("assemble-visual-notes", help="Merge visual_notes_part_*.md into visual_notes.md with unified hardcoded-subtitle merging")
+    p_asm_vn.add_argument("--parts", nargs="+", required=True)
+    p_asm_vn.add_argument("--output", required=True)
+    p_asm_vn.add_argument("--exclude-ranges", default="")
+    p_asm_vn.add_argument("--compact", action="store_true")
+    p_asm_vn.set_defaults(func=cmd_assemble_visual_notes)
+
     p_audit = sub.add_parser("audit-copy", help="Deterministic Stage 3 Pre-Checkpoint 2 audit for narration copy")
     p_audit.add_argument("--copy", required=True)
     p_audit.add_argument("--subtitles", default="", help="Optional combined_subtitles.txt to cross-check proper noun frequency")
@@ -4913,15 +5032,16 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--bgm-file", default="")
         p.add_argument("--bgm-volume", type=float, default=0.2)
         p.add_argument("--no-subtitles", action="store_true")
-        p.add_argument("--subtitle-mask", dest="subtitle_mask", action="store_true", default=None, help="Enable bottom black subtitle mask (auto-enabled if visual_verification.md reports Hardcoded Subtitles: yes)")
-        p.add_argument("--no-subtitle-mask", dest="subtitle_mask", action="store_false", help="Explicitly disable bottom subtitle mask (use with --allow-no-subtitle-mask if hardcoded subtitles exist)")
-        p.add_argument("--allow-no-subtitle-mask", action="store_true", help="Allow rendering without subtitle mask even when visual_verification.md reports Hardcoded Subtitles: yes")
+        p.add_argument("--subtitle-mask", dest="subtitle_mask", action="store_true", default=None, help="Explicitly enable bottom subtitle mask (default: OFF unless explicitly requested)")
+        p.add_argument("--no-subtitle-mask", dest="subtitle_mask", action="store_false", help="Explicitly disable bottom subtitle mask (default: OFF)")
+        p.add_argument("--allow-no-subtitle-mask", action="store_true", help="Legacy compatibility flag (subtitle mask is OFF by default unless --subtitle-mask is explicitly passed)")
         p.add_argument("--subtitle-mask-y", type=float, default=None, help="Normalized Y ratio (0..1) or pixel Y for bottom subtitle mask")
         p.add_argument("--subtitle-mask-height", type=float, default=None, help="Normalized height ratio (0..1) or pixel height for bottom subtitle mask")
         p.add_argument("--subtitle-mask-blur", type=int, default=None, help="Gaussian/box blur strength for bottom subtitle mask (when supported by renderer)")
-        p.add_argument("--subtitle-mask-all", action="store_true", default=None, help="Apply subtitle mask across all clips (including OST=1)")
-        p.add_argument("--visual-verification", default="", help="Optional path to visual_verification.md for hardcoded-subtitle auto-mask gate")
-        p.add_argument("--series-profile", default="", help="Optional existing series_profile.json to inherit confirmed defaults such as subtitle_mask_enabled")
+        p.add_argument("--subtitle-mask-all", dest="subtitle_mask_all", action="store_true", default=None, help="Explicitly apply subtitle mask across all clips including OST=1 (default: OFF)")
+        p.add_argument("--no-subtitle-mask-all", dest="subtitle_mask_all", action="store_false", help="Explicitly disable subtitle mask on OST=1 clips (default: OFF)")
+        p.add_argument("--visual-verification", default="", help="Optional path to visual_verification.md (informational hardcoded-subtitle notice only; never auto-enables mask)")
+        p.add_argument("--series-profile", default="", help="Optional existing series_profile.json to inherit confirmed defaults (never auto-enables subtitle_mask)")
         p.add_argument("--episode-label", default="", help="Optional episode identifier recorded as updated_by_episode in series_profile.json")
         p.add_argument("--font-name", default="Hiragino Sans GB")
         p.add_argument(
@@ -4994,12 +5114,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_sprof.add_argument("action", choices=["show", "save"])
     p_sprof.add_argument("--path", required=True, help="Path to <drama>_series_profile.json")
     p_sprof.add_argument("--from-manifest", default="", help="Import render_options & summary from a prior render_manifest.json")
-    p_sprof.add_argument("--subtitle-mask", dest="subtitle_mask", action="store_true", default=None, help="Explicitly set render_options.subtitle_mask_enabled=true")
+    p_sprof.add_argument("--subtitle-mask", dest="subtitle_mask", action="store_true", default=None, help="Explicitly set render_options.subtitle_mask_enabled=true (opt-in only)")
     p_sprof.add_argument("--no-subtitle-mask", dest="subtitle_mask", action="store_false", help="Explicitly set render_options.subtitle_mask_enabled=false")
     p_sprof.add_argument("--subtitle-mask-y", type=float, default=None, help="Set render_options.subtitle_mask_y")
     p_sprof.add_argument("--subtitle-mask-height", type=float, default=None, help="Set render_options.subtitle_mask_height")
     p_sprof.add_argument("--subtitle-mask-blur", type=int, default=None, help="Set render_options.subtitle_mask_blur")
-    p_sprof.add_argument("--subtitle-mask-all", action="store_true", default=None, help="Set render_options.subtitle_mask_all=true")
+    p_sprof.add_argument("--subtitle-mask-all", dest="subtitle_mask_all", action="store_true", default=None, help="Explicitly set render_options.subtitle_mask_all=true")
+    p_sprof.add_argument("--no-subtitle-mask-all", dest="subtitle_mask_all", action="store_false", help="Explicitly set render_options.subtitle_mask_all=false")
     p_sprof.add_argument("--episode", default="", help="Episode identifier recorded as updated_by_episode")
     p_sprof.add_argument("--set", dest="set_kv", action="append", default=[], help="Set key=value (supports render_options.key=val)")
     p_sprof.set_defaults(func=cmd_series_profile)
