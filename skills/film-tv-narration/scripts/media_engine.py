@@ -276,6 +276,39 @@ def _resolve_extract_workers(task_count: int, max_workers: int = 0) -> int:
     return min(task_count, min(8, max(2, os.cpu_count() or 4)))
 
 
+def _run_ffmpeg_with_hwaccel(
+    cmd_builder: Callable[[bool], List[str]],
+    *,
+    try_hwaccel: bool,
+    check: bool = True,
+) -> Tuple[subprocess.CompletedProcess[str], bool]:
+    """Run FFmpeg trying macOS videotoolbox hwaccel first when requested, with CPU fallback."""
+    if try_hwaccel and sys.platform == "darwin":
+        proc = subprocess.run(cmd_builder(True), capture_output=True, text=True, check=False)
+        if proc.returncode == 0:
+            return proc, True
+    proc = subprocess.run(cmd_builder(False), capture_output=True, text=True, check=check)
+    return proc, False
+
+
+def _lookup_timestamp_label(ts: float, timestamp_labels: Optional[Dict[float, str]]) -> str:
+    if not timestamp_labels:
+        return ""
+    if ts in timestamp_labels:
+        return str(timestamp_labels[ts] or "").strip()
+    r2 = round(ts, 2)
+    if r2 in timestamp_labels:
+        return str(timestamp_labels[r2] or "").strip()
+    best_label = ""
+    best_diff = 0.05 + 1e-6
+    for k, v in timestamp_labels.items():
+        diff = abs(float(k) - ts)
+        if diff <= 0.05 and diff < best_diff:
+            best_diff = diff
+            best_label = str(v or "").strip()
+    return best_label
+
+
 def extract_contact_sheets(
     video_path: str,
     output_dir: str,
@@ -291,6 +324,9 @@ def extract_contact_sheets(
     image_format: str = "jpg",
     jpeg_quality: int = 4,
     max_workers: int = 0,
+    timestamp_labels: Optional[Dict[float, str]] = None,
+    meta: Optional[Dict[str, Any]] = None,
+    subtitle_cues: Optional[Sequence[Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Extract tiled contact sheets (compact JPEG by default or lossless PNG) with timestamp & subtitle bars."""
     src = Path(video_path).expanduser().resolve()
@@ -299,64 +335,84 @@ def extract_contact_sheets(
     out_dir = Path(output_dir).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    duration = probe_video(str(src))["duration_seconds"]
+    meta_info = meta if meta is not None else probe_video(str(src))
+    duration = float(meta_info.get("duration_seconds") or 0.0)
+    src_width = int(meta_info.get("width") or 0)
     cols = max(1, int(cols))
     rows = max(1, int(rows))
     tile_w = max(160, int(round(int(tile_width) / 2)) * 2)
     fmt, q = _normalize_sheet_format(image_format, jpeg_quality)
 
+    s_sec = max(0.0, float(start_seconds))
+    e_sec = (
+        min(duration, float(end_seconds))
+        if (end_seconds is not None and duration > 0)
+        else (float(end_seconds) if end_seconds is not None else duration)
+    )
     if timestamps:
         ts_list = [max(0.0, min(duration, float(t))) if duration > 0 else max(0.0, float(t)) for t in timestamps]
     elif interval_seconds and interval_seconds > 0:
-        s_sec = max(0.0, float(start_seconds))
-        e_sec = min(duration, float(end_seconds)) if (end_seconds is not None and duration > 0) else (float(end_seconds) if end_seconds is not None else duration)
         ts_list = []
         cur = s_sec
         while cur <= e_sec + 1e-6:
             ts_list.append(round(cur, 2))
             cur += float(interval_seconds)
     else:
-        s_sec = max(0.0, float(start_seconds))
-        e_sec = min(duration, float(end_seconds)) if (end_seconds is not None and duration > 0) else duration
         span = max(0.1, e_sec - s_sec)
         n = cols * rows
         step = span / (n + 1)
         ts_list = [round(s_sec + step * (i + 1), 2) for i in range(n)]
 
-    cues = []
-    if subtitles_path and Path(subtitles_path).expanduser().exists():
+    if subtitle_cues is not None:
+        cues = list(subtitle_cues)
+    elif subtitles_path and Path(subtitles_path).expanduser().exists():
         sub_text_raw = read_subtitle_text(Path(subtitles_path).expanduser().resolve())
         cues = build_subtitle_index(sub_text_raw, [str(src)])
+    else:
+        cues = []
 
     cjk_font = _find_cjk_font_file()
     font_opt = f"fontfile='{_escape_ffmpeg_filter_path(str(cjk_font))}':" if cjk_font else ""
+    tile_ext = "jpg" if fmt == "jpg" else "png"
+    tile_codec = ["-c:v", "mjpeg", "-q:v", "2"] if fmt == "jpg" else ["-c:v", "png"]
 
     per_sheet = cols * rows
     with tempfile.TemporaryDirectory() as tmp_dir_str:
         tmp_dir = Path(tmp_dir_str)
 
-        def _render_tile(task: Tuple[int, float]) -> Tuple[Path, float, str]:
-            idx, ts = task
+        def _build_header(ts: float) -> Tuple[str, str]:
             ts_ms = int(round(ts * 1000))
             matched = [c.text for c in cues if c.end_ms >= ts_ms - 1000 and c.start_ms <= ts_ms + 1000]
             sub_snippet = " / ".join(matched).strip()
             if len(sub_snippet) > 28:
                 sub_snippet = sub_snippet[:27] + "…"
-            header_text = f"{_format_hms(ts)} ({ts:.1f}s)" + (f" | {sub_snippet}" if sub_snippet else "")
+            label_prefix = _lookup_timestamp_label(ts, timestamp_labels)
+            ts_label = f"{label_prefix} {_format_hms(ts)} ({ts:.1f}s)" if label_prefix else f"{_format_hms(ts)} ({ts:.1f}s)"
+            header_text = ts_label + (f" | {sub_snippet}" if sub_snippet else "")
+            return header_text, sub_snippet
+
+        def _write_label_and_vf(idx: int, header_text: str, include_scale: bool) -> str:
             txt_file = tmp_dir / f"label_{idx:04d}.txt"
             txt_file.write_text(header_text, encoding="utf-8")
-
-            tile_png = tmp_dir / f"tile_{idx:04d}.png"
             escaped_txt = _escape_ffmpeg_filter_path(str(txt_file))
-            vf = (
-                f"scale={tile_w}:-2,pad=iw:ih+32:0:32:color=black,"
+            scale_prefix = f"scale={tile_w}:-2," if include_scale else ""
+            return (
+                f"{scale_prefix}pad=iw:ih+32:0:32:color=black,"
                 f"drawbox=x=0:y=0:w=iw:h=32:color=black@0.9:t=fill,"
                 f"drawtext={font_opt}textfile='{escaped_txt}':fontcolor=white:fontsize=15:x=8:y=8"
             )
-            subprocess.run(
-                [
-                    "ffmpeg",
-                    "-y",
+
+        def _render_tile(task: Tuple[int, float]) -> Tuple[Path, float, str]:
+            idx, ts = task
+            header_text, sub_snippet = _build_header(ts)
+            tile_path = tmp_dir / f"tile_{idx:04d}.{tile_ext}"
+            vf = _write_label_and_vf(idx, header_text, include_scale=True)
+
+            def _build_seek_cmd(use_hwaccel: bool) -> List[str]:
+                cmd = ["ffmpeg", "-y"]
+                if use_hwaccel and sys.platform == "darwin":
+                    cmd.extend(["-hwaccel", "videotoolbox"])
+                cmd.extend([
                     "-ss",
                     f"{ts:.3f}",
                     "-i",
@@ -365,22 +421,97 @@ def extract_contact_sheets(
                     "1",
                     "-vf",
                     vf,
-                    "-c:v",
-                    "png",
-                    str(tile_png),
+                    *tile_codec,
+                    str(tile_path),
+                ])
+                return cmd
+
+            _run_ffmpeg_with_hwaccel(_build_seek_cmd, try_hwaccel=(src_width >= 2560), check=True)
+            return (tile_path, ts, sub_snippet)
+
+        def _annotate_raw_tile(task: Tuple[int, float, Path]) -> Tuple[Path, float, str]:
+            idx, ts, raw_path = task
+            header_text, sub_snippet = _build_header(ts)
+            tile_path = tmp_dir / f"tile_{idx:04d}.{tile_ext}"
+            vf = _write_label_and_vf(idx, header_text, include_scale=False)
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-i",
+                    str(raw_path),
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    vf,
+                    *tile_codec,
+                    str(tile_path),
                 ],
                 capture_output=True,
                 text=True,
                 check=True,
             )
-            return (tile_png, ts, sub_snippet)
+            return (tile_path, ts, sub_snippet)
 
         tile_tasks = list(enumerate(ts_list))
         if not tile_tasks:
             return []
 
         workers = _resolve_extract_workers(len(tile_tasks), max_workers)
-        if workers == 1:
+        raw_tiles: List[Path] = []
+        span_sec = max(0.0, e_sec - s_sec)
+        use_fast_contiguous = (
+            not timestamps
+            and interval_seconds is not None
+            and 0 < float(interval_seconds) <= 2.0
+            and span_sec >= 2.0
+            and len(ts_list) >= 4
+        )
+        if use_fast_contiguous:
+            raw_dir = tmp_dir / "raw"
+            raw_dir.mkdir(parents=True, exist_ok=True)
+            iv = float(interval_seconds)
+            extract_span = span_sec + 0.05
+
+            def _build_contiguous_cmd(use_hwaccel: bool) -> List[str]:
+                cmd = ["ffmpeg", "-y"]
+                if use_hwaccel and sys.platform == "darwin":
+                    cmd.extend(["-hwaccel", "videotoolbox"])
+                cmd.extend([
+                    "-ss",
+                    f"{s_sec:.3f}",
+                    "-t",
+                    f"{extract_span:.3f}",
+                    "-i",
+                    str(src),
+                    "-vf",
+                    f"fps=1/{iv:.6f},scale={tile_w}:-2",
+                    "-start_number",
+                    "0",
+                    "-q:v",
+                    "3",
+                    str(raw_dir / "tile_%04d.jpg"),
+                ])
+                return cmd
+
+            proc_raw, _ = _run_ffmpeg_with_hwaccel(_build_contiguous_cmd, try_hwaccel=True, check=False)
+            if proc_raw.returncode == 0:
+                raw_tiles = sorted(raw_dir.glob("tile_*.jpg"))
+
+        if raw_tiles:
+            paired_count = min(len(raw_tiles), len(ts_list))
+            annotate_tasks = [(idx, ts_list[idx], raw_tiles[idx]) for idx in range(paired_count)]
+            fallback_tasks = [(idx, ts_list[idx]) for idx in range(paired_count, len(ts_list))]
+            if workers == 1:
+                tile_records = [_annotate_raw_tile(t) for t in annotate_tasks] + [
+                    _render_tile(t) for t in fallback_tasks
+                ]
+            else:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    ann_futs = [pool.submit(_annotate_raw_tile, t) for t in annotate_tasks]
+                    fb_futs = [pool.submit(_render_tile, t) for t in fallback_tasks]
+                    tile_records = [f.result() for f in ann_futs] + [f.result() for f in fb_futs]
+        elif workers == 1:
             tile_records = [_render_tile(t) for t in tile_tasks]
         else:
             with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -388,7 +519,7 @@ def extract_contact_sheets(
 
         tile_h = probe_video(str(tile_records[0][0]))["height"]
 
-        blank_png = tmp_dir / "blank.png"
+        blank_tile = tmp_dir / f"blank.{tile_ext}"
         subprocess.run(
             [
                 "ffmpeg",
@@ -399,9 +530,8 @@ def extract_contact_sheets(
                 f"color=c=black:s={tile_w}x{tile_h or 392}:d=0.1",
                 "-frames:v",
                 "1",
-                "-c:v",
-                "png",
-                str(blank_png),
+                *tile_codec,
+                str(blank_tile),
             ],
             capture_output=True,
             text=True,
@@ -419,7 +549,7 @@ def extract_contact_sheets(
             _sheet_num, batch, sheet_path = job
             _write_contact_sheet_image(
                 [b[0] for b in batch],
-                blank_png,
+                blank_tile,
                 per_sheet=per_sheet,
                 cols=cols,
                 tile_w=tile_w,
@@ -668,6 +798,8 @@ def detect_scene_cuts(
     start_seconds: float = 0.0,
     end_seconds: Optional[float] = None,
     downscale_width: int = 320,
+    sample_fps: float = 3.0,
+    max_workers: int = 0,
 ) -> Dict[str, Any]:
     """Detect visual shot/scene cut timestamps via downscaled (+ hardware-accelerated) FFmpeg scene-score filter."""
     src = Path(video_path).expanduser().resolve()
@@ -676,51 +808,109 @@ def detect_scene_cuts(
     thr = max(0.05, min(0.95, float(threshold)))
     min_gap = max(0.0, float(min_gap_seconds))
     dw = max(0, int(downscale_width or 0))
-    vf_chain = f"scale={dw}:-2,select='gt(scene,{thr:.3f})',showinfo" if dw > 0 else f"select='gt(scene,{thr:.3f})',showinfo"
+    sfps = float(sample_fps) if sample_fps is not None else 0.0
 
-    def _build_cmd(use_hwaccel: bool) -> List[str]:
-        cmd = ["ffmpeg", "-hide_banner", "-v", "info"]
-        if use_hwaccel and sys.platform == "darwin":
-            cmd.extend(["-hwaccel", "videotoolbox"])
-        if start_seconds and start_seconds > 0:
-            cmd.extend(["-ss", f"{float(start_seconds):.3f}"])
-        if end_seconds is not None and end_seconds > start_seconds:
-            cmd.extend(["-to", f"{float(end_seconds):.3f}"])
-        cmd.extend([
-            "-i",
-            str(src),
-            "-vf",
-            vf_chain,
-            "-an",
-            "-f",
-            "null",
-            "-",
-        ])
-        return cmd
-
-    used_hwaccel = False
-    if sys.platform == "darwin":
-        proc = subprocess.run(_build_cmd(use_hwaccel=True), capture_output=True, text=True, check=False)
-        if proc.returncode == 0:
-            used_hwaccel = True
-        else:
-            proc = subprocess.run(_build_cmd(use_hwaccel=False), capture_output=True, text=True, check=False)
+    s0 = max(0.0, float(start_seconds or 0.0))
+    e0: Optional[float]
+    if end_seconds is None:
+        try:
+            probed_dur = float(probe_video(str(src)).get("duration_seconds") or 0.0)
+            e0 = probed_dur if probed_dur > s0 else None
+        except Exception:
+            e0 = None
     else:
-        proc = subprocess.run(_build_cmd(use_hwaccel=False), capture_output=True, text=True, check=False)
+        e0 = float(end_seconds)
+    span = (e0 - s0) if (e0 is not None and e0 > s0) else 0.0
 
-    offset = float(start_seconds) if (start_seconds and start_seconds > 0) else 0.0
+    use_keyframe_fast = bool(span > 120.0 and sfps > 0)
+    mode = "keyframe_fast" if use_keyframe_fast else "full_frame"
+    eff_thr = round(max(0.15, min(0.85, thr * 0.60)), 3) if use_keyframe_fast else thr
+
+    vf_parts: List[str] = []
+    if not use_keyframe_fast and sfps > 0:
+        vf_parts.append(f"fps={sfps:.2f}")
+    if dw > 0:
+        vf_parts.append(f"scale={dw}:-2")
+    vf_parts.append(f"select='gt(scene,{eff_thr:.3f})'")
+    vf_parts.append("showinfo")
+    vf_chain = ",".join(vf_parts)
+
+    if int(max_workers or 0) > 0:
+        eff_workers = int(max_workers)
+    elif span > 600.0:
+        eff_workers = min(4, max(1, (os.cpu_count() or 4) // 2))
+    else:
+        eff_workers = 1
+
+    def _run_scene_chunk(cs: float, ce: Optional[float]) -> Tuple[List[float], bool]:
+        def _build_cmd(use_hwaccel: bool) -> List[str]:
+            cmd = ["ffmpeg", "-hide_banner", "-v", "info"]
+            if use_keyframe_fast:
+                cmd.extend(["-skip_frame", "nokey"])
+            elif use_hwaccel and sys.platform == "darwin":
+                cmd.extend(["-hwaccel", "videotoolbox"])
+            if cs > 0:
+                cmd.extend(["-ss", f"{cs:.3f}"])
+            if ce is not None and ce > cs:
+                cmd.extend(["-t", f"{(ce - cs):.3f}"])
+            cmd.extend([
+                "-i",
+                str(src),
+                "-vf",
+                vf_chain,
+                "-an",
+                "-f",
+                "null",
+                "-",
+            ])
+            return cmd
+
+        proc, chunk_hw = _run_ffmpeg_with_hwaccel(
+            _build_cmd,
+            try_hwaccel=(not use_keyframe_fast),
+            check=False,
+        )
+        offset = cs if cs > 0 else 0.0
+        pts_list = [round(offset + float(match.group(1)), 2) for match in _SHOWINFO_PTS_RE.finditer(proc.stderr or "")]
+        return pts_list, chunk_hw
+
+    all_pts: List[float] = []
+    used_hwaccel = False
+    if eff_workers > 1 and span > 600.0 and e0 is not None:
+        chunk_count = eff_workers
+        step = span / eff_workers
+        chunk_bounds: List[Tuple[float, float]] = []
+        for i in range(eff_workers):
+            chunk_start = max(s0, s0 + i * step - (1.0 if i > 0 else 0.0))
+            chunk_end = min(e0, s0 + (i + 1) * step + (1.0 if i < eff_workers - 1 else 0.0))
+            chunk_bounds.append((chunk_start, chunk_end))
+        with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+            chunk_results = list(pool.map(lambda b: _run_scene_chunk(b[0], b[1]), chunk_bounds))
+        for pts_list, chunk_hw in chunk_results:
+            all_pts.extend(pts_list)
+            if chunk_hw:
+                used_hwaccel = True
+    else:
+        chunk_count = 1
+        pts_list, used_hwaccel = _run_scene_chunk(s0, e0 if (e0 is not None and e0 > s0) else None)
+        all_pts.extend(pts_list)
+
+    all_pts.sort()
     cuts: List[Dict[str, Any]] = []
     last_ts = -1e9
-    for match in _SHOWINFO_PTS_RE.finditer(proc.stderr or ""):
-        ts = round(offset + float(match.group(1)), 2)
+    for ts in all_pts:
         if ts - last_ts >= min_gap:
             cuts.append({"seconds": ts, "hms": _format_hms(ts)})
             last_ts = ts
     return {
         "video": str(src),
         "threshold": thr,
+        "effective_threshold": eff_thr,
         "min_gap_seconds": min_gap,
         "downscale_width": dw,
+        "sample_fps": sfps,
+        "chunk_count": chunk_count,
+        "mode": mode,
         "hwaccel": "videotoolbox" if used_hwaccel else "cpu",
         "cut_count": len(cuts),
         "cuts": cuts,
@@ -1509,13 +1699,27 @@ def extract_boundary_prep_sheets(
     out_root = Path(output_dir).expanduser().resolve()
     out_root.mkdir(parents=True, exist_ok=True)
 
+    cues: List[Any] = []
     first_sub_sec: Optional[float] = None
     last_sub_sec: Optional[float] = None
+    outro_gap_detected = False
+    effective_last_dialogue_sec: Optional[float] = None
     if subtitles_path and Path(subtitles_path).expanduser().exists():
         cues = build_subtitle_index(read_subtitle_text(Path(subtitles_path).expanduser().resolve()), [video_path])
         if cues:
-            first_sub_sec = min(c.start_ms for c in cues) / 1000.0
-            last_sub_sec = max(c.end_ms for c in cues) / 1000.0
+            cues_sorted = sorted(cues, key=lambda c: (c.start_ms, c.end_ms))
+            first_sub_sec = cues_sorted[0].start_ms / 1000.0
+            last_sub_sec = max(c.end_ms for c in cues_sorted) / 1000.0
+            effective_last_dialogue_sec = last_sub_sec
+            for i in range(len(cues_sorted) - 2, -1, -1):
+                trailing_span = last_sub_sec - (cues_sorted[i + 1].start_ms / 1000.0)
+                if trailing_span > 90.0:
+                    break
+                gap_sec = (cues_sorted[i + 1].start_ms - cues_sorted[i].end_ms) / 1000.0
+                if gap_sec >= 45.0:
+                    outro_gap_detected = True
+                    effective_last_dialogue_sec = cues_sorted[i].end_ms / 1000.0
+                    break
 
     if duration <= 300.0:
         intro_end = min(duration, max(2.0, round(duration * 0.35, 2)))
@@ -1528,14 +1732,18 @@ def extract_boundary_prep_sheets(
         outro_start = max(intro_end, min(duration - 60.0, max(duration - 240.0, outro_candidate)))
         base_step = max(2.0, float(step_seconds))
 
+    if outro_gap_detected and effective_last_dialogue_sec is not None:
+        outro_start = max(intro_end, max(duration - 420.0, effective_last_dialogue_sec - 15.0))
+
     cuts = [float(c) for c in (scene_cuts_seconds or []) if 0.0 <= float(c) <= duration]
 
-    def _build_region_ts(lo: float, hi: float) -> List[float]:
+    def _build_region_ts(lo: float, hi: float, *, step_override: Optional[float] = None) -> List[float]:
+        step = float(step_override) if (step_override is not None and step_override > 0) else base_step
         pts: List[float] = []
         cur = lo
         while cur <= hi + 1e-6:
             pts.append(round(cur, 2))
-            cur += base_step
+            cur += step
         if hi - lo > 0.5:
             pts.append(round(hi, 2))
         # Add 1s fine ticks around scene cuts inside the region (cap at 12 cuts to avoid sheet explosion)
@@ -1551,39 +1759,52 @@ def extract_boundary_prep_sheets(
                     pts.append(round(t, 2))
         return _dedupe_sorted_timestamps(pts, min_gap=0.45)
 
+    outro_step = max(base_step, (duration - outro_start) / 48.0) if (duration - outro_start) > 180.0 else base_step
     intro_ts = _build_region_ts(0.0, intro_end)
-    outro_ts = _build_region_ts(outro_start, max(outro_start, duration - 0.2))
+    outro_ts = _build_region_ts(outro_start, max(outro_start, duration - 0.2), step_override=outro_step)
 
-    intro_sheets = extract_contact_sheets(
-        video_path,
-        str(out_root / "intro"),
-        timestamps=intro_ts,
-        cols=cols,
-        rows=rows,
-        subtitles_path=subtitles_path,
-        tile_width=tile_width,
-        image_format=image_format,
-        jpeg_quality=jpeg_quality,
-        max_workers=max_workers,
-    )
-    outro_sheets = extract_contact_sheets(
-        video_path,
-        str(out_root / "outro"),
-        timestamps=outro_ts,
-        cols=cols,
-        rows=rows,
-        subtitles_path=subtitles_path,
-        tile_width=tile_width,
-        image_format=image_format,
-        jpeg_quality=jpeg_quality,
-        max_workers=max_workers,
-    )
+    sub_workers = max(1, (int(max_workers or 0) or min(8, os.cpu_count() or 4)) // 2)
+    with ThreadPoolExecutor(max_workers=2) as region_pool:
+        intro_fut = region_pool.submit(
+            extract_contact_sheets,
+            video_path,
+            str(out_root / "intro"),
+            timestamps=intro_ts,
+            cols=cols,
+            rows=rows,
+            subtitles_path=subtitles_path,
+            tile_width=tile_width,
+            image_format=image_format,
+            jpeg_quality=jpeg_quality,
+            max_workers=sub_workers,
+            meta=meta,
+            subtitle_cues=cues,
+        )
+        outro_fut = region_pool.submit(
+            extract_contact_sheets,
+            video_path,
+            str(out_root / "outro"),
+            timestamps=outro_ts,
+            cols=cols,
+            rows=rows,
+            subtitles_path=subtitles_path,
+            tile_width=tile_width,
+            image_format=image_format,
+            jpeg_quality=jpeg_quality,
+            max_workers=sub_workers,
+            meta=meta,
+            subtitle_cues=cues,
+        )
+        intro_sheets = intro_fut.result()
+        outro_sheets = outro_fut.result()
 
     return {
         "output_dir": str(out_root),
         "duration_seconds": duration,
         "first_subtitle_seconds": round(first_sub_sec, 2) if first_sub_sec is not None else None,
         "last_subtitle_seconds": round(last_sub_sec, 2) if last_sub_sec is not None else None,
+        "outro_gap_detected": outro_gap_detected,
+        "last_dialogue_seconds": round(effective_last_dialogue_sec, 2) if effective_last_dialogue_sec is not None else None,
         "intro": {
             "start": 0.0,
             "end": round(intro_end, 2),

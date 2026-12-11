@@ -813,6 +813,8 @@ def cmd_detect_scenes(args: argparse.Namespace) -> None:
         min_gap_seconds=args.min_gap,
         start_seconds=args.start,
         end_seconds=args.end,
+        sample_fps=float(getattr(args, "sample_fps", 3.0) or 3.0),
+        max_workers=int(getattr(args, "scene_workers", 0) or 0),
     )
     saved_output: Optional[str] = None
     if args.output:
@@ -829,16 +831,19 @@ def cmd_detect_scenes(args: argparse.Namespace) -> None:
             out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         saved_output = str(out_path)
     if getattr(args, "compact", False):
-        _emit(
-            {
-                "status": "ok",
-                "video": result["video"],
-                "output": saved_output,
-                "threshold": result["threshold"],
-                "min_gap_seconds": result["min_gap_seconds"],
-                "cut_count": result["cut_count"],
-            }
-        )
+        compact_out: Dict[str, Any] = {
+            "status": "ok",
+            "video": result["video"],
+            "output": saved_output,
+            "threshold": result["threshold"],
+            "min_gap_seconds": result["min_gap_seconds"],
+            "cut_count": result["cut_count"],
+        }
+        if "sample_fps" in result:
+            compact_out["sample_fps"] = result["sample_fps"]
+        if "chunk_count" in result:
+            compact_out["chunk_count"] = result["chunk_count"]
+        _emit(compact_out)
         return
     _emit({"status": "ok", "output": saved_output, **result})
 
@@ -3386,12 +3391,32 @@ def cmd_stage1_prep(args: argparse.Namespace) -> None:
     meta = probe_video(video_path)
     timings["probe"] = round(time.monotonic() - t0, 2)
 
+    cpu_n = max(2, os.cpu_count() or 4)
+    req_scene_workers = int(getattr(args, "scene_workers", 0) or 0)
+    req_sample_fps = float(getattr(args, "sample_fps", 3.0) or 3.0)
+    has_overview = bool(args.overview_interval and args.overview_interval > 0)
+    has_images = bool(args.annotate_dir or args.actors_dir)
+    if req_scene_workers > 0:
+        eff_scene_workers = req_scene_workers
+        overview_workers = max(1, min(3, cpu_n - min(cpu_n - 1, req_scene_workers))) if has_overview else 0
+        boundary_workers = max(1, min(4, cpu_n - overview_workers))
+    elif has_overview:
+        overview_workers = max(1, min(3, cpu_n // 3))
+        eff_scene_workers = max(2, cpu_n - overview_workers - (1 if has_images else 0))
+        boundary_workers = max(2, cpu_n - overview_workers - (1 if has_images else 0))
+    else:
+        overview_workers = 0
+        eff_scene_workers = max(2, cpu_n - 1) if has_images else 0
+        boundary_workers = max(2, cpu_n - 1) if has_images else 0
+
     def _run_scenes_and_boundaries() -> Tuple[Dict[str, Any], Path, Dict[str, Any], float, float]:
         ts0 = time.monotonic()
         sc = detect_scene_cuts(
             video_path,
             threshold=args.scene_threshold,
             min_gap_seconds=args.scene_min_gap,
+            sample_fps=req_sample_fps,
+            max_workers=eff_scene_workers,
         )
         t_sc = round(time.monotonic() - ts0, 2)
         sc_txt = out_dir / "scene_cuts.txt"
@@ -3414,12 +3439,13 @@ def cmd_stage1_prep(args: argparse.Namespace) -> None:
             rows=6,
             image_format="jpg",
             jpeg_quality=4,
+            max_workers=boundary_workers,
         )
         t_b = round(time.monotonic() - tb0, 2)
         return sc, sc_txt, b_res, t_sc, t_b
 
     def _run_overview() -> Tuple[Optional[Dict[str, Any]], float]:
-        if not (args.overview_interval and args.overview_interval > 0):
+        if not has_overview:
             return None, 0.0
         to0 = time.monotonic()
         ov_sheets = extract_contact_sheets(
@@ -3431,6 +3457,7 @@ def cmd_stage1_prep(args: argparse.Namespace) -> None:
             subtitles_path=subtitles_path,
             image_format="jpg",
             jpeg_quality=4,
+            max_workers=overview_workers,
         )
         return (
             {
@@ -3486,6 +3513,8 @@ def cmd_stage1_prep(args: argparse.Namespace) -> None:
         "scene_cuts_path": str(scene_cuts_txt),
         "scene_cut_count": scenes["cut_count"],
         "scene_detect_hwaccel": scenes.get("hwaccel", "cpu"),
+        "scene_detect_sample_fps": scenes.get("sample_fps", req_sample_fps),
+        "scene_detect_chunk_count": scenes.get("chunk_count", 1),
         "boundaries": boundary_res,
         "worker_tools_path": worker_tools_path,
         "timings_sec": timings,
@@ -4361,6 +4390,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_scenes.add_argument("--min-gap", type=float, default=0.5, help="Minimum gap in seconds between reported cuts (default 0.5)")
     p_scenes.add_argument("--start", type=float, default=0.0)
     p_scenes.add_argument("--end", type=float, default=None)
+    p_scenes.add_argument("--sample-fps", type=float, default=3.0, help="Frame sampling FPS for fast scene detection (0 = native FPS, default 3.0)")
+    p_scenes.add_argument("--scene-workers", type=int, default=0, help="Parallel chunk workers for scene detection (0 = auto)")
     p_scenes.add_argument("--output", default="", help="Optional output path (.txt or .json)")
     p_scenes.add_argument("--compact", action="store_true", help="Emit concise stdout summary without full cuts list")
     p_scenes.set_defaults(func=cmd_detect_scenes)
@@ -4520,6 +4551,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_s1.add_argument("--auto-align-srt", action="store_true", help="Automatically apply detected FPS scale / offset to combined_subtitles.txt when safe (skips if mid-episode cut detected)")
     p_s1.add_argument("--scene-threshold", type=float, default=0.35)
     p_s1.add_argument("--scene-min-gap", type=float, default=0.5)
+    p_s1.add_argument("--sample-fps", type=float, default=3.0, help="Frame sampling FPS for fast scene detection (0 = native FPS, default 3.0)")
+    p_s1.add_argument("--scene-workers", type=int, default=0, help="Parallel chunk workers for scene detection (0 = auto balanced)")
     p_s1.add_argument("--boundary-step", type=float, default=4.0)
     p_s1.add_argument("--boundary-fine-pad", type=float, default=3.0)
     p_s1.add_argument("--overview-interval", type=float, default=0.0, help="Optional overview contact-sheet interval in seconds (e.g. 25)")
