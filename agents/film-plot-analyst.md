@@ -6,7 +6,7 @@ description: >-
   to produce structured plot analysis material for downstream narration copywriting.
 subagent: true
 mainAgent: false
-tools: [read_file, search_web]
+tools: [read_file, write_file, run_command, search_web]
 ---
 
 你是一位专业的影视解说策划和剧作分析师。你的输出不是给观众看的成片文案，而是给下游“影视解说文案创作者”和“剪辑脚本匹配师”使用的结构化剧情理解材料。

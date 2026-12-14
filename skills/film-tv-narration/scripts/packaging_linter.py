@@ -597,10 +597,25 @@ def audit_packaging_markdown(
         candidate_audits.append(res)
 
     passed_candidates = sum(1 for c in candidate_audits if c["passed"])
-    all_passed = (selected_audit["passed"] if selected_audit else True) and (
-        passed_candidates > 0 if candidate_audits else bool(selected_audit)
-    )
     ranked = sorted(candidate_audits, key=lambda x: (x["passed"], x["packaging_score"]), reverse=True)
+    top3 = ranked[:3]
+    top3_passed = bool(top3) and all(c["passed"] for c in top3)
+    gate_errors: List[str] = []
+
+    if selected_audit is not None and not selected_audit["passed"]:
+        gate_errors.append("选定标题/封面未通过规则校验")
+    if candidate_audits:
+        if passed_candidates == 0:
+            gate_errors.append("候选标题/封面矩阵无一通过规则校验")
+        elif (selected_audit is None or len(candidate_audits) > 3) and not top3_passed:
+            failed_top = [c["index"] for c in top3 if not c["passed"]]
+            gate_errors.append(
+                f"Top-3 候选标题/封面集合存在未通过项 (index={failed_top})，需补齐至少 3 条全绿候选方案"
+            )
+    elif selected_audit is None:
+        gate_errors.append("未找到选定标题或候选标题矩阵")
+
+    all_passed = len(gate_errors) == 0
 
     return {
         "packaging_path": str(p),
@@ -608,6 +623,8 @@ def audit_packaging_markdown(
         "drama_name": eff_drama,
         "spoiler_forbid": eff_forbid,
         "passed": all_passed,
+        "top3_passed": top3_passed,
+        "errors": gate_errors,
         "selected": selected_audit,
         "candidate_count": len(candidate_audits),
         "passed_candidate_count": passed_candidates,
@@ -620,7 +637,7 @@ def audit_packaging_markdown(
                 "packaging_score": c["packaging_score"],
                 "passed": c["passed"],
             }
-            for c in ranked[:3]
+            for c in top3
         ],
         "candidates": candidate_audits,
     }

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import array
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -23,7 +24,9 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from subtitle_engine import (
+    SRT_RANGE_RE,
     VIDEO_HEADER_RE,
+    ass_to_srt_text,
     build_subtitle_index,
     detect_subtitle_encoding,
     effective_narration_cps,
@@ -183,19 +186,81 @@ def _find_cjk_font_file() -> Optional[Path]:
     return None
 
 
-def _resolve_subtitle_layout(width: int, height: int, font_size: int = 0) -> Tuple[int, int, int, int]:
+def _resolve_subtitle_layout(
+    width: int,
+    height: int,
+    font_size: int = 0,
+    *,
+    has_hardcoded_subtitles: bool = False,
+    subtitle_mask_enabled: bool = False,
+    auto_bottom_bar: bool = False,
+) -> Tuple[int, int, int, int]:
     """Return (resolved_font_size, margin_v, margin_lr, max_chars) scaled for output resolution & aspect."""
     is_portrait = height > width
+    base_h = min(width, height) if is_portrait else height
+    margin_lr = max(24, int(round(width * 40 / 1024)))
+
+    if auto_bottom_bar:
+        bar_video_h = max(2, int(round(height * 0.92 / 2)) * 2)
+        bar_h = max(24, height - bar_video_h)
+        if int(font_size or 0) > 0:
+            resolved_fs = int(font_size)
+        else:
+            resolved_fs = max(16, min(int(round(base_h * 22 / 576)), int(round(bar_h * 0.48))))
+        margin_v = max(6, int(round(max(12.0, bar_h - resolved_fs) / 2.0)))
+        max_chars = 16 if is_portrait else 22
+        return resolved_fs, margin_v, margin_lr, max_chars
+
+    if has_hardcoded_subtitles and not subtitle_mask_enabled:
+        # Compact single-line bottom-anchored subtitles: stay strictly below hardcoded bilingual band (45..180px).
+        if int(font_size or 0) > 0:
+            resolved_fs = int(font_size)
+        else:
+            resolved_fs = max(16, int(round(base_h * 20 / 576)))
+        margin_v = max(8, min(20, int(round(height * 8 / 576))))
+        max_chars = 14 if is_portrait else 20
+        return resolved_fs, margin_v, margin_lr, max_chars
+
     if int(font_size or 0) > 0:
         resolved_fs = int(font_size)
     else:
         # 24px at 576p (~4.2% of height) scales cleanly to ~30px at 720p and ~45px at 1080p
-        base_h = min(width, height) if is_portrait else height
         resolved_fs = max(16, int(round(base_h * 24 / 576)))
     margin_v = max(10, int(round(height * 12 / 576)))
-    margin_lr = max(24, int(round(width * 40 / 1024)))
     max_chars = 16 if is_portrait else 24
     return resolved_fs, margin_v, margin_lr, max_chars
+
+
+def _build_scale_pad_vf(
+    width: int,
+    height: int,
+    *,
+    no_upscale: bool = False,
+    video_y: Optional[int] = None,
+    auto_bottom_bar: bool = False,
+) -> str:
+    """Build FFmpeg scale+pad video filter string, supporting 92%-height top-anchored auto_bottom_bar."""
+    if auto_bottom_bar:
+        bar_video_h = max(2, int(round(height * 0.92 / 2)) * 2)
+        if no_upscale:
+            return (
+                f"scale='min({width},iw)':'min({bar_video_h},ih)':force_original_aspect_ratio=decrease,"
+                f"pad={width}:{height}:(ow-iw)/2:0:black,setsar=1"
+            )
+        return (
+            f"scale={width}:{bar_video_h}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:0:black,setsar=1"
+        )
+    y_expr = str(int(video_y)) if video_y is not None else "(oh-ih)/2"
+    if no_upscale:
+        return (
+            f"scale='min({width},iw)':'min({height},ih)':force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:{y_expr}:black,setsar=1"
+        )
+    return (
+        f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+        f"pad={width}:{height}:(ow-iw)/2:{y_expr}:black,setsar=1"
+    )
 
 
 def _probe_stream_durations(video_path: str | Path) -> Tuple[float, float, float]:
@@ -408,7 +473,7 @@ def extract_contact_sheets(
             return (
                 f"{scale_prefix}pad=iw:ih+32:0:32:color=black,"
                 f"drawbox=x=0:y=0:w=iw:h=32:color=black@0.9:t=fill,"
-                f"drawtext={font_opt}textfile='{escaped_txt}':fontcolor=white:fontsize=15:x=8:y=8"
+                f"drawtext={font_opt}textfile='{escaped_txt}':expansion=none:fontcolor=white:fontsize=15:x=8:y=8"
             )
 
         def _render_tile(task: Tuple[int, float]) -> Tuple[Path, float, str]:
@@ -587,6 +652,69 @@ def extract_contact_sheets(
     return sheets
 
 
+def _build_verify_sheet_xstack_cmd(
+    batch_specs: Sequence[Dict[str, Any]],
+    label_files: Sequence[Path],
+    sheet_path: Path,
+    *,
+    cols: int,
+    rows: int,
+    tile_w: int,
+    tile_h_video: int,
+    font_opt: str,
+    image_format: str,
+    jpeg_quality: int,
+    use_hwaccel: bool = False,
+) -> List[str]:
+    """Build a single multi-input (-ss -i ... + xstack) FFmpeg command for one verification contact sheet."""
+    per_sheet = max(1, int(cols) * int(rows))
+    tile_w = max(160, int(round(int(tile_w) / 2)) * 2)
+    tile_h_video = max(90, int(round(int(tile_h_video) / 2)) * 2)
+    full_tile_h = tile_h_video + 32
+    codec_args = ["-c:v", "mjpeg", "-q:v", str(jpeg_quality)] if image_format == "jpg" else ["-c:v", "png"]
+
+    cmd: List[str] = ["ffmpeg", "-y"]
+    n_real = len(batch_specs)
+    for spec in batch_specs:
+        if use_hwaccel and sys.platform == "darwin":
+            cmd.extend(["-hwaccel", "videotoolbox"])
+        cmd.extend(["-ss", f"{float(spec['sample_second']):.3f}", "-i", str(spec["src_video"])])
+
+    missing = max(0, per_sheet - n_real)
+    if missing > 0:
+        cmd.extend(["-f", "lavfi", "-i", f"color=c=black:s={tile_w}x{full_tile_h}:d=0.1"])
+
+    filter_parts: List[str] = []
+    for idx, txt_file in enumerate(label_files):
+        escaped_txt = _escape_ffmpeg_filter_path(str(txt_file))
+        filter_parts.append(
+            f"[{idx}:v]trim=end_frame=1,setpts=PTS-STARTPTS,"
+            f"scale={tile_w}:{tile_h_video}:force_original_aspect_ratio=decrease,"
+            f"pad={tile_w}:{tile_h_video}:(ow-iw)/2:(oh-ih)/2:color=black,"
+            f"pad={tile_w}:{full_tile_h}:0:32:color=black,"
+            f"drawbox=x=0:y=0:w=iw:h=32:color=black@0.9:t=fill,"
+            f"drawtext={font_opt}textfile='{escaped_txt}':expansion=none:fontcolor=white:fontsize=14:x=8:y=9[t{idx}]"
+        )
+
+    if per_sheet == 1:
+        cmd.extend(["-filter_complex", ";".join(filter_parts), "-map", "[t0]", "-frames:v", "1", *codec_args, str(sheet_path)])
+        return cmd
+
+    xstack_labels = [f"[t{idx}]" for idx in range(n_real)]
+    if missing == 1:
+        filter_parts.append(f"[{n_real}:v]trim=end_frame=1,setpts=PTS-STARTPTS[b0]")
+        xstack_labels.append("[b0]")
+    elif missing > 1:
+        blank_outs = "".join(f"[b{j}]" for j in range(missing))
+        filter_parts.append(f"[{n_real}:v]trim=end_frame=1,setpts=PTS-STARTPTS,split={missing}{blank_outs}")
+        xstack_labels.extend(f"[b{j}]" for j in range(missing))
+
+    layout_parts = [f"{(cell_idx % cols) * tile_w}_{(cell_idx // cols) * full_tile_h}" for cell_idx in range(per_sheet)]
+    filter_parts.append(f"{''.join(xstack_labels)}xstack=inputs={per_sheet}:layout={'|'.join(layout_parts)}[vsheet]")
+    cmd.extend(["-filter_complex", ";".join(filter_parts), "-map", "[vsheet]", "-frames:v", "1", *codec_args, str(sheet_path)])
+    return cmd
+
+
 def extract_script_verification_sheets(
     script_items: Sequence[Dict[str, Any]],
     video_paths: Sequence[str],
@@ -606,6 +734,7 @@ def extract_script_verification_sheets(
     Samples representative frames inside each clip (by default 20% and 75% into the clip)
     and burns `#<id> OST=<0|1> [k/n] HH:MM:SS.ss | <narration/picture>` into each tile header
     so multimodal frame-checkers can rapidly verify scene match without heavy PNG payloads.
+    Uses single-command multi-input `xstack` per sheet with automatic per-tile fallback.
     """
     resolved_videos = [str(Path(v).expanduser().resolve()) for v in video_paths]
     for vp in resolved_videos:
@@ -626,6 +755,7 @@ def extract_script_verification_sheets(
     video_metas: Dict[str, Dict[str, Any]] = {vp: probe_video(vp) for vp in resolved_videos}
     video_durations: Dict[str, float] = {vp: float(m["duration_seconds"]) for vp, m in video_metas.items()}
     video_widths: Dict[str, int] = {vp: int(m.get("width") or 0) for vp, m in video_metas.items()}
+    video_heights: Dict[str, int] = {vp: int(m.get("height") or 0) for vp, m in video_metas.items()}
 
     sample_specs: List[Dict[str, Any]] = []
     verified_clip_ids: List[int] = []
@@ -692,21 +822,28 @@ def extract_script_verification_sheets(
     tile_ext = "jpg" if fmt == "jpg" else "png"
     tile_codec = ["-c:v", "mjpeg", "-q:v", "2"] if fmt == "jpg" else ["-c:v", "png"]
 
+    first_src = sample_specs[0]["src_video"]
+    first_w = video_widths.get(first_src, 0)
+    first_h = video_heights.get(first_src, 0)
+    if first_w > 0 and first_h > 0:
+        default_tile_h_video = max(90, int(round(tile_w * first_h / float(first_w) / 2)) * 2)
+    else:
+        default_tile_h_video = max(90, int(round(tile_w * 9.0 / 16.0 / 2)) * 2)
+
     per_sheet = cols * rows
     with tempfile.TemporaryDirectory() as tmp_dir_str:
         tmp_dir = Path(tmp_dir_str)
 
-        def _render_verify_tile(task: Tuple[int, Dict[str, Any]]) -> Tuple[Path, Dict[str, Any]]:
-            idx, spec = task
-            txt_file = tmp_dir / f"label_{idx:04d}.txt"
+        def _render_verify_tile(sheet_num: int, idx: int, spec: Dict[str, Any]) -> Tuple[Path, Dict[str, Any]]:
+            txt_file = tmp_dir / f"fb_label_{sheet_num:03d}_{idx:04d}.txt"
             txt_file.write_text(spec["label"], encoding="utf-8")
 
-            tile_path = tmp_dir / f"tile_{idx:04d}.{tile_ext}"
+            tile_path = tmp_dir / f"fb_tile_{sheet_num:03d}_{idx:04d}.{tile_ext}"
             escaped_txt = _escape_ffmpeg_filter_path(str(txt_file))
             vf = (
                 f"scale={tile_w}:-2,pad=iw:ih+32:0:32:color=black,"
                 f"drawbox=x=0:y=0:w=iw:h=32:color=black@0.9:t=fill,"
-                f"drawtext={font_opt}textfile='{escaped_txt}':fontcolor=white:fontsize=14:x=8:y=9"
+                f"drawtext={font_opt}textfile='{escaped_txt}':expansion=none:fontcolor=white:fontsize=14:x=8:y=9"
             )
 
             def _build_verify_cmd(use_hwaccel: bool) -> List[str]:
@@ -734,77 +871,96 @@ def extract_script_verification_sheets(
             )
             return (tile_path, spec)
 
-        tile_tasks = list(enumerate(sample_specs))
-        workers = _resolve_extract_workers(len(tile_tasks), max_workers)
-        if workers == 1:
-            tile_records = [_render_verify_tile(t) for t in tile_tasks]
-        else:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                tile_records = list(pool.map(_render_verify_tile, tile_tasks))
-
-        tile_h = probe_video(str(tile_records[0][0]))["height"]
-
-        blank_tile = tmp_dir / f"blank.{tile_ext}"
-        subprocess.run(
-            [
-                "ffmpeg",
-                "-y",
-                "-f",
-                "lavfi",
-                "-i",
-                f"color=c=black:s={tile_w}x{tile_h or 392}:d=0.1",
-                "-frames:v",
-                "1",
-                *tile_codec,
-                str(blank_tile),
-            ],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-
-        sheet_jobs: List[Tuple[int, List[Tuple[Path, Dict[str, Any]]], Path]] = []
-        for sheet_idx in range(0, len(tile_records), per_sheet):
-            batch = tile_records[sheet_idx : sheet_idx + per_sheet]
+        sheet_batches: List[Tuple[int, List[Dict[str, Any]], Path]] = []
+        for sheet_idx in range(0, len(sample_specs), per_sheet):
+            batch_specs = sample_specs[sheet_idx : sheet_idx + per_sheet]
             sheet_num = sheet_idx // per_sheet + 1
             sheet_path = out_dir / f"verify_sheet_{sheet_num:03d}.{fmt}"
-            sheet_jobs.append((sheet_num, batch, sheet_path))
+            sheet_batches.append((sheet_num, batch_specs, sheet_path))
 
-        def _assemble_verify_sheet(job: Tuple[int, List[Tuple[Path, Dict[str, Any]]], Path]) -> Dict[str, Any]:
-            _sheet_num, batch, sheet_path = job
-            _write_contact_sheet_image(
-                [b[0] for b in batch],
-                blank_tile,
-                per_sheet=per_sheet,
-                cols=cols,
-                tile_w=tile_w,
-                tile_h=tile_h or 392,
-                sheet_path=sheet_path,
-                image_format=fmt,
-                jpeg_quality=q,
+        def _render_verify_sheet_batch(job: Tuple[int, List[Dict[str, Any]], Path]) -> Dict[str, Any]:
+            sheet_num, batch_specs, sheet_path = job
+            label_files: List[Path] = []
+            for local_idx, spec in enumerate(batch_specs):
+                txt_file = tmp_dir / f"label_{sheet_num:03d}_{local_idx:04d}.txt"
+                txt_file.write_text(spec["label"], encoding="utf-8")
+                label_files.append(txt_file)
+
+            any_4k = any(video_widths.get(s["src_video"], 0) >= 2560 for s in batch_specs)
+            proc, _ = _run_ffmpeg_with_hwaccel(
+                lambda use_hw: _build_verify_sheet_xstack_cmd(
+                    batch_specs,
+                    label_files,
+                    sheet_path,
+                    cols=cols,
+                    rows=rows,
+                    tile_w=tile_w,
+                    tile_h_video=default_tile_h_video,
+                    font_opt=font_opt,
+                    image_format=fmt,
+                    jpeg_quality=q,
+                    use_hwaccel=use_hw,
+                ),
+                try_hwaccel=any_4k,
+                check=False,
             )
+
+            if proc.returncode != 0 or not sheet_path.exists() or sheet_path.stat().st_size <= 0:
+                # Fallback to per-tile extraction + xstack assembly
+                fb_records = [_render_verify_tile(sheet_num, i, s) for i, s in enumerate(batch_specs)]
+                fb_tile_h = probe_video(str(fb_records[0][0]))["height"] or (default_tile_h_video + 32)
+                fb_blank = tmp_dir / f"blank_{sheet_num:03d}.{tile_ext}"
+                subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-y",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        f"color=c=black:s={tile_w}x{fb_tile_h}:d=0.1",
+                        "-frames:v",
+                        "1",
+                        *tile_codec,
+                        str(fb_blank),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                _write_contact_sheet_image(
+                    [b[0] for b in fb_records],
+                    fb_blank,
+                    per_sheet=per_sheet,
+                    cols=cols,
+                    tile_w=tile_w,
+                    tile_h=fb_tile_h,
+                    sheet_path=sheet_path,
+                    image_format=fmt,
+                    jpeg_quality=q,
+                )
+
             return {
                 "sheet_path": str(sheet_path),
                 "clips": [
                     {
-                        "_id": b[1]["_id"],
-                        "video_id": b[1]["video_id"],
-                        "ost": b[1]["ost"],
-                        "timestamp": b[1]["timestamp"],
-                        "sample_second": b[1]["sample_second"],
-                        "frame_index": b[1]["frame_index"],
-                        "label": b[1]["label"],
+                        "_id": s["_id"],
+                        "video_id": s["video_id"],
+                        "ost": s["ost"],
+                        "timestamp": s["timestamp"],
+                        "sample_second": s["sample_second"],
+                        "frame_index": s["frame_index"],
+                        "label": s["label"],
                     }
-                    for b in batch
+                    for s in batch_specs
                 ],
             }
 
-        sheet_workers = _resolve_extract_workers(len(sheet_jobs), max_workers)
+        sheet_workers = _resolve_extract_workers(len(sheet_batches), max_workers)
         if sheet_workers == 1:
-            sheets = [_assemble_verify_sheet(j) for j in sheet_jobs]
+            sheets = [_render_verify_sheet_batch(j) for j in sheet_batches]
         else:
             with ThreadPoolExecutor(max_workers=sheet_workers) as pool:
-                sheets = list(pool.map(_assemble_verify_sheet, sheet_jobs))
+                sheets = list(pool.map(_render_verify_sheet_batch, sheet_batches))
 
     result_payload: Dict[str, Any] = {
         "clip_count": len(verified_clip_ids),
@@ -1159,6 +1315,67 @@ def _xcorr_peak_with_precomputed_audio(
     }
 
 
+def _extract_speech_envelope_mlx_whisper(
+    video_path: str,
+    *,
+    duration_seconds: float,
+    scan_seconds: float = 0.0,
+    fs_out: int = 10,
+) -> Tuple[Optional[List[float]], Optional[str]]:
+    """Extract a binary/smoothed speech activity envelope using Apple Silicon `mlx_whisper` when installed."""
+    if importlib.util.find_spec("mlx_whisper") is None:
+        return None, "mlx_whisper is not installed"
+    try:
+        import mlx_whisper  # type: ignore
+    except Exception as exc:
+        return None, f"mlx_whisper import failed: {exc}"
+
+    effective_dur = (
+        min(duration_seconds, float(scan_seconds))
+        if (scan_seconds and float(scan_seconds) > 0 and duration_seconds > 0)
+        else (float(scan_seconds) if (scan_seconds and float(scan_seconds) > 0) else duration_seconds)
+    )
+    if effective_dur <= 0:
+        return None, "invalid duration for mlx_whisper"
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        wav_path = Path(tmp_dir) / "audio_16k.wav"
+        cmd = ["ffmpeg", "-y", "-v", "error"]
+        if scan_seconds and float(scan_seconds) > 0:
+            cmd.extend(["-t", f"{float(scan_seconds):.3f}"])
+        cmd.extend([
+            "-i",
+            str(video_path),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            str(wav_path),
+        ])
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0 or not wav_path.exists():
+            return None, "ffmpeg failed extracting 16kHz wav for mlx_whisper"
+        try:
+            res = mlx_whisper.transcribe(str(wav_path))
+        except Exception as exc:
+            return None, f"mlx_whisper transcribe failed: {exc}"
+
+    n_bins = max(1, int(round(effective_dur * fs_out)))
+    env = [-0.2] * n_bins
+    for seg in (res or {}).get("segments") or []:
+        try:
+            s_sec = float(seg.get("start", 0.0))
+            e_sec = float(seg.get("end", 0.0))
+        except (TypeError, ValueError):
+            continue
+        i0 = max(0, min(n_bins, int(round(s_sec * fs_out))))
+        i1 = max(i0, min(n_bins, int(round(e_sec * fs_out))))
+        for k in range(i0, i1):
+            env[k] = 0.6
+    return env, None
+
+
 def detect_srt_audio_offset(
     video_path: str,
     subtitles_path: str,
@@ -1170,13 +1387,14 @@ def detect_srt_audio_offset(
     check_mid_cuts: bool = True,
     window_seconds: float = 240.0,
     max_cut_search_seconds: float = 60.0,
+    backend: str = "auto",
     noise_db: float = -30.0,  # kept for backward API compatibility
     min_silence_sec: float = 0.35,  # kept for backward API compatibility
 ) -> Dict[str, Any]:
     """Full-episode speech-band audio-vs-subtitle sync audit (constant offset + FPS drift + mid-episode cuts).
 
     Uses pure FFmpeg 300-3000Hz speech-envelope extraction and pure-Python radix-2 FFT cross-correlation
-    (zero numpy dependency).
+    (zero numpy dependency), with optional `backend="mlx"` (MLX Whisper) and graceful energy fallback.
 
     Sign convention:
       recommended_offset_seconds & recommended_scale map subtitle timestamps to video audio via:
@@ -1186,6 +1404,10 @@ def detect_srt_audio_offset(
         - If SRT is 24.000fps while video runs at 23.976fps speed -> recommended_scale = 1.001, drift ~+2.5s at 42m.
     """
     _ = (noise_db, min_silence_sec)
+    norm_backend = str(backend or "auto").strip().lower()
+    if norm_backend not in {"auto", "energy", "whisper", "mlx"}:
+        raise ValueError(f"Unsupported calibration backend: {backend!r} (expected auto|energy|whisper|mlx)")
+
     src = Path(video_path).expanduser().resolve()
     sub = Path(subtitles_path).expanduser().resolve()
     if not src.exists():
@@ -1205,6 +1427,8 @@ def detect_srt_audio_offset(
             "subtitles": str(sub),
             "encoding": sub_encoding,
             "needs_utf8_conversion": needs_utf8,
+            "backend_requested": norm_backend,
+            "backend_used": "none",
             "recommended_offset_seconds": 0.0,
             "recommended_scale": 1.0,
             "drift_type": "none",
@@ -1224,10 +1448,15 @@ def detect_srt_audio_offset(
     effective_scan = max(10.0, effective_scan)
 
     cues = build_subtitle_index(read_subtitle_text(sub), [str(src)])
+    # U-10 guardrail: check unclipped subtitle end BEFORE clipping/windowing
+    raw_last_sub_sec = max((c.end_ms / 1000.0 for c in cues), default=0.0)
+    subtitle_exceeds_video = bool(vid_dur > 0.0 and raw_last_sub_sec > vid_dur + 30.0)
+
     in_window_cues = [
         c for c in cues if (c.start_ms / 1000.0) < effective_scan and (c.end_ms / 1000.0) > 0.0
     ]
     if len(in_window_cues) < 5:
+        skip_reasons = ["subtitle_exceeds_video_duration"] if subtitle_exceeds_video else []
         return {
             "status": "skipped",
             "reason": f"too few subtitle cues in scan window ({len(in_window_cues)} < 5)",
@@ -1235,6 +1464,9 @@ def detect_srt_audio_offset(
             "subtitles": str(sub),
             "encoding": sub_encoding,
             "needs_utf8_conversion": needs_utf8,
+            "backend_requested": norm_backend,
+            "backend_used": "energy",
+            "raw_last_subtitle_seconds": round(raw_last_sub_sec, 2),
             "recommended_offset_seconds": 0.0,
             "recommended_scale": 1.0,
             "drift_type": "none",
@@ -1243,17 +1475,42 @@ def detect_srt_audio_offset(
             "suspected_cuts": [],
             "confidence": 0.0,
             "needs_calibration": False,
-            "auto_align_safe": True,
+            "auto_align_safe": not subtitle_exceeds_video,
+            "auto_align_unsafe_reason": skip_reasons[0] if skip_reasons else "",
+            "auto_align_unsafe_reasons": skip_reasons,
             "scanned_seconds": round(effective_scan, 1),
             "cues_analyzed": len(in_window_cues),
         }
 
     fs_out = max(5, min(20, int(round(1.0 / max(0.05, float(step_seconds))))))
-    vad = _extract_speech_envelope_ffmpeg(
-        str(src),
-        scan_seconds=float(scan_seconds) if (scan_seconds and float(scan_seconds) > 0) else 0.0,
-        fs_out=fs_out,
-    )
+    used_backend = "energy"
+    backend_warning = ""
+    vad: Optional[List[float]] = None
+
+    if norm_backend == "mlx":
+        mlx_vad, mlx_err = _extract_speech_envelope_mlx_whisper(
+            str(src),
+            duration_seconds=vid_dur,
+            scan_seconds=float(scan_seconds) if (scan_seconds and float(scan_seconds) > 0) else 0.0,
+            fs_out=fs_out,
+        )
+        if mlx_vad is not None:
+            vad = mlx_vad
+            used_backend = "mlx"
+        else:
+            backend_warning = f"{mlx_err}; fell back to speech-band energy envelope"
+            used_backend = "energy"
+    elif norm_backend == "whisper":
+        if importlib.util.find_spec("faster_whisper") is None and importlib.util.find_spec("whisper") is None:
+            backend_warning = "whisper/faster_whisper is not installed; fell back to speech-band energy envelope"
+        used_backend = "energy"
+
+    if vad is None:
+        vad = _extract_speech_envelope_ffmpeg(
+            str(src),
+            scan_seconds=float(scan_seconds) if (scan_seconds and float(scan_seconds) > 0) else 0.0,
+            fs_out=fs_out,
+        )
     if not vad:
         return {
             "status": "skipped",
@@ -1262,6 +1519,10 @@ def detect_srt_audio_offset(
             "subtitles": str(sub),
             "encoding": sub_encoding,
             "needs_utf8_conversion": needs_utf8,
+            "backend_requested": norm_backend,
+            "backend_used": used_backend,
+            "backend_warning": backend_warning,
+            "raw_last_subtitle_seconds": round(raw_last_sub_sec, 2),
             "recommended_offset_seconds": 0.0,
             "recommended_scale": 1.0,
             "drift_type": "none",
@@ -1270,7 +1531,9 @@ def detect_srt_audio_offset(
             "suspected_cuts": [],
             "confidence": 0.0,
             "needs_calibration": False,
-            "auto_align_safe": True,
+            "auto_align_safe": not subtitle_exceeds_video,
+            "auto_align_unsafe_reason": "subtitle_exceeds_video_duration" if subtitle_exceeds_video else "",
+            "auto_align_unsafe_reasons": ["subtitle_exceeds_video_duration"] if subtitle_exceeds_video else [],
         }
 
     n_bins = len(vad)
@@ -1284,6 +1547,9 @@ def detect_srt_audio_offset(
             "subtitles": str(sub),
             "encoding": sub_encoding,
             "needs_utf8_conversion": needs_utf8,
+            "backend_requested": norm_backend,
+            "backend_used": used_backend,
+            "raw_last_subtitle_seconds": round(raw_last_sub_sec, 2),
             "recommended_offset_seconds": 0.0,
             "recommended_scale": 1.0,
             "drift_type": "none",
@@ -1292,7 +1558,9 @@ def detect_srt_audio_offset(
             "suspected_cuts": [],
             "confidence": 0.0,
             "needs_calibration": False,
-            "auto_align_safe": True,
+            "auto_align_safe": not subtitle_exceeds_video,
+            "auto_align_unsafe_reason": "subtitle_exceeds_video_duration" if subtitle_exceeds_video else "",
+            "auto_align_unsafe_reasons": ["subtitle_exceeds_video_duration"] if subtitle_exceeds_video else [],
             "scanned_seconds": round(effective_scan, 1),
             "cues_analyzed": len(in_window_cues),
         }
@@ -1310,6 +1578,9 @@ def detect_srt_audio_offset(
             "subtitles": str(sub),
             "encoding": sub_encoding,
             "needs_utf8_conversion": needs_utf8,
+            "backend_requested": norm_backend,
+            "backend_used": used_backend,
+            "raw_last_subtitle_seconds": round(raw_last_sub_sec, 2),
             "recommended_offset_seconds": 0.0,
             "recommended_scale": 1.0,
             "drift_type": "none",
@@ -1318,7 +1589,9 @@ def detect_srt_audio_offset(
             "suspected_cuts": [],
             "confidence": 0.0,
             "needs_calibration": False,
-            "auto_align_safe": True,
+            "auto_align_safe": not subtitle_exceeds_video,
+            "auto_align_unsafe_reason": "subtitle_exceeds_video_duration" if subtitle_exceeds_video else "",
+            "auto_align_unsafe_reasons": ["subtitle_exceeds_video_duration"] if subtitle_exceeds_video else [],
             "scanned_seconds": round(effective_scan, 1),
             "cues_analyzed": len(in_window_cues),
         }
@@ -1430,16 +1703,28 @@ def detect_srt_audio_offset(
         and (improvement >= 0.04 or best_res["peak_z"] >= 5.0)
     )
     needs_calibration = bool(scale_needs_cal or offset_needs_cal or has_mid_cut)
-    auto_align_safe = not has_mid_cut
 
-    return {
+    windowed_ran = bool(check_mid_cuts and last_cue_sec >= max(360.0, float(window_seconds) * 1.5))
+    unsafe_reasons: List[str] = []
+    if subtitle_exceeds_video:
+        unsafe_reasons.append("subtitle_exceeds_video_duration")
+    if windowed_ran and len(valid_shifts) < 2:
+        unsafe_reasons.append("insufficient_valid_windows")
+    if has_mid_cut:
+        unsafe_reasons.append("has_mid_cut")
+    auto_align_safe = len(unsafe_reasons) == 0
+
+    result_dict: Dict[str, Any] = {
         "status": "ok",
         "video": str(src),
         "subtitles": str(sub),
         "video_fps": meta.get("fps"),
         "video_duration_seconds": round(vid_dur, 1),
+        "raw_last_subtitle_seconds": round(raw_last_sub_sec, 2),
         "encoding": sub_encoding,
         "needs_utf8_conversion": needs_utf8,
+        "backend_requested": norm_backend,
+        "backend_used": used_backend,
         "scanned_seconds": round(effective_scan, 1),
         "cues_analyzed": len(in_window_cues),
         "recommended_scale": round(best_scale, 6),
@@ -1461,7 +1746,210 @@ def detect_srt_audio_offset(
         "windows": window_reports,
         "needs_calibration": needs_calibration,
         "auto_align_safe": auto_align_safe,
+        "auto_align_unsafe_reason": unsafe_reasons[0] if unsafe_reasons else "",
+        "auto_align_unsafe_reasons": unsafe_reasons,
     }
+    if backend_warning:
+        result_dict["backend_warning"] = backend_warning
+    return result_dict
+
+
+def _srt_ts_to_ms_local(raw: str) -> int:
+    cleaned = str(raw or "").strip().replace(".", ",")
+    hms, ms_part = cleaned.split(",", 1)
+    hh, mm, ss = (int(x) for x in hms.split(":"))
+    return ((hh * 60 + mm) * 60 + ss) * 1000 + int(ms_part[:3].ljust(3, "0"))
+
+
+def calibrate_subtitles_piecewise(
+    srt_path: str | Path,
+    video_path: str | Path,
+    *,
+    output_path: Optional[str | Path] = None,
+    window_reports: Optional[Sequence[Dict[str, Any]]] = None,
+    base_scale: Optional[float] = None,
+    base_offset_seconds: Optional[float] = None,
+    backend: str = "auto",
+    window_seconds: float = 240.0,
+    max_offset_seconds: float = 15.0,
+    max_cut_search_seconds: float = 60.0,
+    jump_threshold_seconds: float = 1.5,
+    backup_dir: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    """Apply piecewise/segmented subtitle timestamp calibration using windowed envelope reports.
+
+    Activates the cross-language speech-envelope `window_reports` computed by `detect_srt_audio_offset`
+    so cut/edited editions (with mid-episode jumps) receive accurate per-segment offsets.
+    """
+    sub = Path(srt_path).expanduser().resolve()
+    vid = Path(video_path).expanduser().resolve()
+    if not sub.exists():
+        raise FileNotFoundError(f"Subtitles not found: {srt_path}")
+    out_p = Path(output_path).expanduser().resolve() if output_path else sub
+
+    norm_backend = str(backend or "auto").strip().lower()
+    if norm_backend not in {"auto", "energy", "whisper", "mlx"}:
+        raise ValueError(f"Unsupported calibration backend: {backend!r} (expected auto|energy|whisper|mlx)")
+
+    audit_report: Optional[Dict[str, Any]] = None
+    used_backend = "energy"
+    backend_warning = ""
+    if window_reports is None:
+        if not vid.exists():
+            raise FileNotFoundError(f"Video not found: {video_path}")
+        audit_report = detect_srt_audio_offset(
+            str(vid),
+            str(sub),
+            window_seconds=window_seconds,
+            max_offset_seconds=max_offset_seconds,
+            max_cut_search_seconds=max_cut_search_seconds,
+            check_scale=True,
+            check_mid_cuts=True,
+            backend=norm_backend,
+        )
+        windows = list(audit_report.get("windows") or [])
+        eff_scale = float(base_scale) if base_scale is not None else float(audit_report.get("recommended_scale", 1.0))
+        eff_base_offset = (
+            float(base_offset_seconds)
+            if base_offset_seconds is not None
+            else float(audit_report.get("recommended_offset_seconds", 0.0))
+        )
+        used_backend = str(audit_report.get("backend_used") or "energy")
+        backend_warning = str(audit_report.get("backend_warning") or "")
+    else:
+        windows = list(window_reports)
+        eff_scale = float(base_scale) if base_scale is not None else 1.0
+        eff_base_offset = float(base_offset_seconds) if base_offset_seconds is not None else 0.0
+        if norm_backend == "mlx" and importlib.util.find_spec("mlx_whisper") is None:
+            backend_warning = "mlx_whisper is not installed; applied precomputed window_reports"
+
+    # Build piecewise segments by clustering adjacent confident windows with similar residual shift
+    confident_wins = [w for w in windows if w.get("confident", True) and ("residual_shift_sec" in w or "offset_sec" in w)]
+    if not confident_wins:
+        confident_wins = [w for w in windows if ("residual_shift_sec" in w or "offset_sec" in w)]
+    confident_wins.sort(key=lambda w: float(w.get("start_sec", 0.0)))
+
+    clusters: List[List[Dict[str, Any]]] = []
+    for w in confident_wins:
+        shift_val = float(w.get("residual_shift_sec", w.get("offset_sec", 0.0)))
+        if not clusters:
+            clusters.append([w])
+            continue
+        prev_shifts = [float(x.get("residual_shift_sec", x.get("offset_sec", 0.0))) for x in clusters[-1]]
+        prev_med = sorted(prev_shifts)[len(prev_shifts) // 2]
+        if abs(shift_val - prev_med) >= float(jump_threshold_seconds):
+            clusters.append([w])
+        else:
+            clusters[-1].append(w)
+
+    segments: List[Dict[str, Any]] = []
+    if not clusters:
+        segments.append(
+            {
+                "segment_index": 1,
+                "start_sec": 0.0,
+                "end_sec": None,
+                "residual_shift_sec": 0.0,
+                "total_offset_sec": round(eff_base_offset, 3),
+                "window_count": 0,
+            }
+        )
+    else:
+        raw_bounds: List[Tuple[float, float, float, int]] = []
+        for idx, cl in enumerate(clusters):
+            shifts = sorted(float(x.get("residual_shift_sec", x.get("offset_sec", 0.0))) for x in cl)
+            med_shift = shifts[len(shifts) // 2]
+            cl_start = float(cl[0].get("start_sec", 0.0))
+            cl_end = float(cl[-1].get("end_sec", cl_start))
+            raw_bounds.append((cl_start, cl_end, med_shift, len(cl)))
+
+        for idx, (cl_start, cl_end, med_shift, w_cnt) in enumerate(raw_bounds):
+            if idx == 0:
+                seg_start = 0.0
+            else:
+                prev_end = raw_bounds[idx - 1][1]
+                seg_start = round((prev_end + cl_start) / 2.0, 2) if cl_start > prev_end else round(cl_start, 2)
+            if idx == len(raw_bounds) - 1:
+                seg_end: Optional[float] = None
+            else:
+                next_start = raw_bounds[idx + 1][0]
+                seg_end = round((cl_end + next_start) / 2.0, 2) if next_start > cl_end else round(next_start, 2)
+            segments.append(
+                {
+                    "segment_index": idx + 1,
+                    "start_sec": seg_start,
+                    "end_sec": seg_end,
+                    "residual_shift_sec": round(med_shift, 3),
+                    "total_offset_sec": round(eff_base_offset + med_shift, 3),
+                    "window_count": w_cnt,
+                }
+            )
+
+    def _lookup_segment_offset(t_sec: float) -> float:
+        t_ref = t_sec * eff_scale + eff_base_offset
+        for seg in segments:
+            s0 = float(seg["start_sec"])
+            s1 = seg["end_sec"]
+            if t_ref >= s0 and (s1 is None or t_ref < float(s1)):
+                return float(seg["total_offset_sec"])
+        return float(segments[-1]["total_offset_sec"])
+
+    if backup_dir and out_p == sub:
+        bdir = Path(backup_dir).expanduser().resolve()
+        bdir.mkdir(parents=True, exist_ok=True)
+        bfile = bdir / sub.name
+        if not bfile.exists():
+            shutil.copy2(sub, bfile)
+
+    raw_text = read_subtitle_text(sub)
+    if sub.suffix.lower() in {".ass", ".ssa"} or ("[events]" in raw_text.lower() and not SRT_RANGE_RE.search(raw_text)):
+        srt_text = ass_to_srt_text(raw_text)
+    else:
+        srt_text = raw_text
+
+    cues_transformed = 0
+    out_lines: List[str] = []
+    for line in srt_text.splitlines():
+        m = SRT_RANGE_RE.search(line)
+        if not m:
+            out_lines.append(line)
+            continue
+        s_ms = _srt_ts_to_ms_local(m.group("start"))
+        e_ms = _srt_ts_to_ms_local(m.group("end"))
+        mid_sec = ((s_ms + e_ms) / 2000.0)
+        seg_offset = _lookup_segment_offset(mid_sec)
+        new_s_ms = max(0, int(round(s_ms * eff_scale + seg_offset * 1000.0)))
+        new_e_ms = max(new_s_ms + 100, int(round(e_ms * eff_scale + seg_offset * 1000.0)))
+        replaced = (
+            line[: m.start()]
+            + f"{ms_to_timestamp(new_s_ms)} --> {ms_to_timestamp(new_e_ms)}"
+            + line[m.end() :]
+        )
+        out_lines.append(replaced)
+        cues_transformed += 1
+
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    out_p.write_text("\n".join(out_lines) + ("\n" if out_lines else ""), encoding="utf-8")
+
+    payload: Dict[str, Any] = {
+        "status": "ok",
+        "input_path": str(sub),
+        "output_path": str(out_p),
+        "video_path": str(vid),
+        "backend_requested": norm_backend,
+        "backend_used": used_backend,
+        "base_scale": round(eff_scale, 6),
+        "base_offset_seconds": round(eff_base_offset, 3),
+        "segment_count": len(segments),
+        "segments": segments,
+        "cues_transformed": cues_transformed,
+    }
+    if backend_warning:
+        payload["backend_warning"] = backend_warning
+    if audit_report is not None:
+        payload["audit_has_mid_cut"] = bool(audit_report.get("has_mid_cut"))
+        payload["audit_valid_windows"] = int(audit_report.get("valid_windows") or 0)
+    return payload
 
 
 _VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".avi", ".flv", ".m4v", ".mpeg", ".mpg", ".webm"}
@@ -1798,6 +2286,13 @@ def _dedupe_sorted_timestamps(timestamps: Sequence[float], min_gap: float = 0.45
     return deduped
 
 
+_CREDITS_SUBTITLE_RE = re.compile(
+    r"(?:选角|导演|制片|监制|编剧|出品|总策划|摄影|剪辑|配乐|字幕组|压制|"
+    r"Casting|Credits|Directed\s+by|Written\s+by|Executive\s+Producer|Produced\s+by|Starring|Music\s+by)",
+    re.IGNORECASE,
+)
+
+
 def extract_boundary_prep_sheets(
     video_path: str,
     output_dir: str,
@@ -1813,54 +2308,117 @@ def extract_boundary_prep_sheets(
     jpeg_quality: int = 4,
     max_workers: int = 0,
 ) -> Dict[str, Any]:
-    """One-pass smart intro/outro boundary contact-sheet sampler combining subtitle bounds + scene cuts."""
+    """One-pass smart intro/outro/mid-OP boundary contact-sheet sampler combining subtitle bounds + scene cuts."""
     meta = probe_video(video_path)
     duration = float(meta["duration_seconds"])
     out_root = Path(output_dir).expanduser().resolve()
     out_root.mkdir(parents=True, exist_ok=True)
 
     cues: List[Any] = []
+    cues_sorted: List[Any] = []
     first_sub_sec: Optional[float] = None
     last_sub_sec: Optional[float] = None
     outro_gap_detected = False
     effective_last_dialogue_sec: Optional[float] = None
+    credits_filtered_count = 0
     if subtitles_path and Path(subtitles_path).expanduser().exists():
         cues = build_subtitle_index(read_subtitle_text(Path(subtitles_path).expanduser().resolve()), [video_path])
         if cues:
             cues_sorted = sorted(cues, key=lambda c: (c.start_ms, c.end_ms))
             first_sub_sec = cues_sorted[0].start_ms / 1000.0
+            last_sub_sec = max(int(c.end_ms) for c in cues_sorted) / 1000.0
+
+            # U-07: Filter out trailing credits/cast subtitle entries within final 180s before computing last_dialogue_seconds
+            tail_cutoff_sec = max(0.0, last_sub_sec - 180.0)
+            dialogue_cues: List[Any] = []
+            for c in cues_sorted:
+                if (c.start_ms / 1000.0) >= tail_cutoff_sec and _CREDITS_SUBTITLE_RE.search(str(c.text or "")):
+                    credits_filtered_count += 1
+                    continue
+                dialogue_cues.append(c)
+            if not dialogue_cues:
+                dialogue_cues = list(cues_sorted)
+                credits_filtered_count = 0
+
             prefix_max_end_ms: List[int] = []
             running_max = 0
-            for c in cues_sorted:
+            for c in dialogue_cues:
                 running_max = max(running_max, int(c.end_ms))
                 prefix_max_end_ms.append(running_max)
-            last_sub_sec = prefix_max_end_ms[-1] / 1000.0
-            effective_last_dialogue_sec = last_sub_sec
-            for i in range(len(cues_sorted) - 2, -1, -1):
-                trailing_span = last_sub_sec - (cues_sorted[i + 1].start_ms / 1000.0)
-                if trailing_span > 90.0:
+            dialogue_last_sec = prefix_max_end_ms[-1] / 1000.0
+            effective_last_dialogue_sec = dialogue_last_sec
+            for i in range(len(dialogue_cues) - 2, -1, -1):
+                trailing_span = dialogue_last_sec - (dialogue_cues[i + 1].start_ms / 1000.0)
+                if trailing_span > 180.0:
                     break
-                gap_sec = (cues_sorted[i + 1].start_ms - prefix_max_end_ms[i]) / 1000.0
+                gap_sec = (dialogue_cues[i + 1].start_ms - prefix_max_end_ms[i]) / 1000.0
                 if gap_sec >= 45.0:
                     outro_gap_detected = True
                     effective_last_dialogue_sec = prefix_max_end_ms[i] / 1000.0
                     break
 
+    subtitles_exceed_video = bool(last_sub_sec is not None and duration > 0.0 and last_sub_sec > duration)
     if duration <= 300.0:
         intro_end = min(duration, max(2.0, round(duration * 0.35, 2)))
-        outro_start = max(intro_end, round(duration * 0.65, 2))
+        tail_floor = max(intro_end, duration - min(150.0, duration * 0.50)) if subtitles_exceed_video else round(duration * 0.65, 2)
+        outro_start = max(intro_end, tail_floor)
         base_step = min(step_seconds, max(1.0, round(duration / 12.0, 2)))
     else:
         intro_candidate = (first_sub_sec + 60.0) if first_sub_sec is not None else 240.0
         intro_end = min(duration, max(120.0, min(300.0, intro_candidate)))
-        outro_candidate = (last_sub_sec - 30.0) if last_sub_sec is not None else (duration - 210.0)
-        outro_start = max(intro_end, min(duration - 60.0, max(duration - 240.0, outro_candidate)))
+        ref_last = effective_last_dialogue_sec if effective_last_dialogue_sec is not None else last_sub_sec
+        outro_candidate = (ref_last - 30.0) if ref_last is not None else (duration - 210.0)
+        # U-07: Expand tail inspection window from 60s to 150s when subtitles exceed video duration
+        tail_min_window = 150.0 if subtitles_exceed_video else 60.0
+        outro_start = max(intro_end, min(duration - tail_min_window, max(duration - 240.0, outro_candidate)))
         base_step = max(2.0, float(step_seconds))
 
     if outro_gap_detected and effective_last_dialogue_sec is not None:
         outro_start = max(intro_end, max(duration - 420.0, effective_last_dialogue_sec - 15.0))
+    elif credits_filtered_count > 0 and effective_last_dialogue_sec is not None and effective_last_dialogue_sec < duration:
+        outro_start = min(outro_start, max(intro_end, effective_last_dialogue_sec - 15.0))
 
     cuts = [float(c) for c in (scene_cuts_seconds or []) if 0.0 <= float(c) <= duration]
+
+    # U-07: Scan opening min(900s, dur * 0.30) for >= 25s dialogue-free cold-open mid-episode OP gaps
+    mid_op_windows: List[Dict[str, Any]] = []
+    if cues_sorted and duration > 60.0 and first_sub_sec is not None:
+        mid_op_scan_limit = min(900.0, duration * 0.30)
+        running_end_ms = int(cues_sorted[0].end_ms)
+        candidate_mid_ops: List[Dict[str, Any]] = []
+        for idx in range(len(cues_sorted) - 1):
+            running_end_ms = max(running_end_ms, int(cues_sorted[idx].end_ms))
+            gap_start = running_end_ms / 1000.0
+            gap_end = cues_sorted[idx + 1].start_ms / 1000.0
+            if gap_start >= mid_op_scan_limit:
+                break
+            if gap_start < max(10.0, first_sub_sec):
+                continue
+            gap_end_clamped = min(gap_end, min(duration, mid_op_scan_limit + 180.0))
+            gap_dur = gap_end_clamped - gap_start
+            if gap_dur < 25.0 or gap_dur > 240.0:
+                continue
+            gap_cuts = [c for c in cuts if gap_start <= c <= gap_end_clamped]
+            dense_cuts = bool(len(gap_cuts) >= 3 or (len(gap_cuts) / max(1.0, gap_dur / 60.0)) >= 4.0)
+            # Trigger on dense scene cuts OR any significant >= 25s dialogue-free gap after cold-open dialogue
+            win_lo = max(0.0, round(gap_start - 5.0, 2))
+            win_hi = min(duration, round(gap_end_clamped + 5.0, 2))
+            candidate_mid_ops.append(
+                {
+                    "start": round(gap_start, 2),
+                    "end": round(gap_end_clamped, 2),
+                    "duration_seconds": round(gap_dur, 2),
+                    "scene_cut_count": len(gap_cuts),
+                    "dense_cuts": dense_cuts,
+                    "extract_start": win_lo,
+                    "extract_end": win_hi,
+                }
+            )
+        if candidate_mid_ops:
+            dense_only = [w for w in candidate_mid_ops if w["dense_cuts"]]
+            chosen_ops = dense_only if dense_only else candidate_mid_ops
+            chosen_ops.sort(key=lambda w: (-w["scene_cut_count"], -w["duration_seconds"]))
+            mid_op_windows = sorted(chosen_ops[:3], key=lambda w: w["start"])
 
     def _build_region_ts(lo: float, hi: float, *, step_override: Optional[float] = None) -> List[float]:
         step = float(step_override) if (step_override is not None and step_override > 0) else base_step
@@ -1888,8 +2446,17 @@ def extract_boundary_prep_sheets(
     intro_ts = _build_region_ts(0.0, intro_end)
     outro_ts = _build_region_ts(outro_start, max(outro_start, duration - 0.2), step_override=outro_step)
 
-    sub_workers = max(1, (int(max_workers or 0) or min(8, os.cpu_count() or 4)) // 2)
-    with ThreadPoolExecutor(max_workers=2) as region_pool:
+    mid_op_ts: List[float] = []
+    if mid_op_windows:
+        raw_mid_pts: List[float] = []
+        for win in mid_op_windows:
+            raw_mid_pts.extend(_build_region_ts(win["extract_start"], win["extract_end"]))
+        mid_op_ts = _dedupe_sorted_timestamps(raw_mid_pts, min_gap=0.45)
+
+    region_workers = 3 if mid_op_ts else 2
+    sub_workers = max(1, (int(max_workers or 0) or min(8, os.cpu_count() or 4)) // region_workers)
+    mid_op_sheets: List[Dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=region_workers) as region_pool:
         intro_fut = region_pool.submit(
             extract_contact_sheets,
             video_path,
@@ -1920,16 +2487,42 @@ def extract_boundary_prep_sheets(
             meta=meta,
             subtitle_cues=cues,
         )
+        mid_op_fut = (
+            region_pool.submit(
+                extract_contact_sheets,
+                video_path,
+                str(out_root / "mid_op"),
+                timestamps=mid_op_ts,
+                cols=cols,
+                rows=rows,
+                subtitles_path=subtitles_path,
+                tile_width=tile_width,
+                image_format=image_format,
+                jpeg_quality=jpeg_quality,
+                max_workers=sub_workers,
+                meta=meta,
+                subtitle_cues=cues,
+            )
+            if mid_op_ts
+            else None
+        )
         intro_sheets = intro_fut.result()
         outro_sheets = outro_fut.result()
+        if mid_op_fut is not None:
+            mid_op_sheets = mid_op_fut.result()
 
+    mid_op_sheet_paths = [s["sheet_path"] for s in mid_op_sheets]
     return {
         "output_dir": str(out_root),
         "duration_seconds": duration,
         "first_subtitle_seconds": round(first_sub_sec, 2) if first_sub_sec is not None else None,
         "last_subtitle_seconds": round(last_sub_sec, 2) if last_sub_sec is not None else None,
+        "subtitles_exceed_video": subtitles_exceed_video,
+        "credits_filtered_count": credits_filtered_count,
         "outro_gap_detected": outro_gap_detected,
         "last_dialogue_seconds": round(effective_last_dialogue_sec, 2) if effective_last_dialogue_sec is not None else None,
+        "mid_op_windows": mid_op_windows,
+        "mid_op_sheets": mid_op_sheet_paths,
         "intro": {
             "start": 0.0,
             "end": round(intro_end, 2),
@@ -1944,6 +2537,145 @@ def extract_boundary_prep_sheets(
             "sheet_count": len(outro_sheets),
             "sheets": [s["sheet_path"] for s in outro_sheets],
         },
+    }
+
+
+def _extract_subtitle_interval_sec(entry: Any) -> Optional[Tuple[float, float]]:
+    """Normalize a subtitle cue/dict/tuple into (start_sec, end_sec)."""
+    if hasattr(entry, "start_ms") and hasattr(entry, "end_ms"):
+        s_sec = float(entry.start_ms) / 1000.0
+        e_sec = float(entry.end_ms) / 1000.0
+        return (s_sec, e_sec) if e_sec > s_sec else None
+    if isinstance(entry, dict):
+        if "start_ms" in entry and "end_ms" in entry:
+            s_sec = float(entry["start_ms"]) / 1000.0
+            e_sec = float(entry["end_ms"]) / 1000.0
+            return (s_sec, e_sec) if e_sec > s_sec else None
+        if "start_sec" in entry and "end_sec" in entry:
+            s_sec = float(entry["start_sec"])
+            e_sec = float(entry["end_sec"])
+            return (s_sec, e_sec) if e_sec > s_sec else None
+        if "start" in entry and "end" in entry:
+            s_sec = float(entry["start"])
+            e_sec = float(entry["end"])
+            return (s_sec, e_sec) if e_sec > s_sec else None
+        return None
+    if isinstance(entry, (tuple, list)) and len(entry) >= 2:
+        s_sec = float(entry[0])
+        e_sec = float(entry[1])
+        return (s_sec, e_sec) if e_sec > s_sec else None
+    return None
+
+
+def build_broll_catalog(
+    video_paths: Sequence[str | Path],
+    subtitle_entries_by_vid: Dict[Any, Sequence[Any]],
+    scene_cuts_by_vid: Optional[Dict[Any, Sequence[float]]] = None,
+    *,
+    min_duration_sec: float = 3.0,
+    video_durations_by_vid: Optional[Dict[Any, float]] = None,
+) -> Dict[str, Any]:
+    """Build a catalog of dialogue-free (>= min_duration_sec) cut-bounded B-roll segments per video_id."""
+    min_dur = max(0.5, float(min_duration_sec))
+    sub_map = subtitle_entries_by_vid or {}
+    cuts_map = scene_cuts_by_vid or {}
+    dur_map = video_durations_by_vid or {}
+
+    all_segments: List[Dict[str, Any]] = []
+    by_video: Dict[str, List[Dict[str, Any]]] = {}
+    video_summaries: List[Dict[str, Any]] = []
+
+    for vid, vp in enumerate(video_paths, start=1):
+        v_path = Path(vp)
+        v_name = v_path.name
+
+        raw_subs = sub_map.get(vid) if vid in sub_map else sub_map.get(str(vid), ())
+        raw_cuts = cuts_map.get(vid) if vid in cuts_map else cuts_map.get(str(vid), ())
+
+        sub_intervals: List[Tuple[float, float]] = []
+        for entry in raw_subs or ():
+            iv = _extract_subtitle_interval_sec(entry)
+            if iv is not None and iv[1] > 0.0:
+                sub_intervals.append((max(0.0, iv[0]), max(0.0, iv[1])))
+        sub_intervals.sort(key=lambda x: (x[0], x[1]))
+
+        merged_subs: List[Tuple[float, float]] = []
+        for s_sec, e_sec in sub_intervals:
+            if not merged_subs or s_sec > merged_subs[-1][1]:
+                merged_subs.append((s_sec, e_sec))
+            else:
+                merged_subs[-1] = (merged_subs[-1][0], max(merged_subs[-1][1], e_sec))
+
+        sorted_cuts = sorted({max(0.0, float(c)) for c in (raw_cuts or ())})
+
+        vid_dur = 0.0
+        if vid in dur_map:
+            vid_dur = float(dur_map[vid])
+        elif str(vid) in dur_map:
+            vid_dur = float(dur_map[str(vid)])
+        elif v_path.expanduser().exists():
+            try:
+                vid_dur = float(probe_video(str(v_path.expanduser().resolve())).get("duration_seconds") or 0.0)
+            except Exception:
+                vid_dur = 0.0
+        if vid_dur <= 0.0:
+            max_sub = max((e for _, e in merged_subs), default=0.0)
+            max_cut = sorted_cuts[-1] if sorted_cuts else 0.0
+            vid_dur = max(max_sub, max_cut)
+
+        # Compute dialogue-free intervals as complement of merged_subs inside [0, vid_dur]
+        free_intervals: List[Tuple[float, float]] = []
+        cursor = 0.0
+        for s_sec, e_sec in merged_subs:
+            if vid_dur > 0.0 and s_sec > vid_dur:
+                break
+            if s_sec > cursor:
+                free_intervals.append((cursor, min(s_sec, vid_dur) if vid_dur > 0.0 else s_sec))
+            cursor = max(cursor, e_sec)
+        if vid_dur > cursor:
+            free_intervals.append((cursor, vid_dur))
+
+        vid_segments: List[Dict[str, Any]] = []
+        for gap_s, gap_e in free_intervals:
+            if gap_e - gap_s < min_dur:
+                continue
+            inner_cuts = [c for c in sorted_cuts if (gap_s + 0.05) < c < (gap_e - 0.05)]
+            bounds = [gap_s, *inner_cuts, gap_e]
+            for seg_s, seg_e in zip(bounds, bounds[1:]):
+                seg_dur = seg_e - seg_s
+                if seg_dur < min_dur:
+                    continue
+                s_ms = int(round(seg_s * 1000))
+                e_ms = int(round(seg_e * 1000))
+                seg_obj = {
+                    "video_id": vid,
+                    "video_name": v_name,
+                    "start_sec": round(seg_s, 3),
+                    "end_sec": round(seg_e, 3),
+                    "duration_sec": round(seg_dur, 3),
+                    "timestamp": f"{ms_to_timestamp(s_ms)}-{ms_to_timestamp(e_ms)}",
+                }
+                vid_segments.append(seg_obj)
+                all_segments.append(seg_obj)
+
+        by_video[str(vid)] = vid_segments
+        video_summaries.append(
+            {
+                "video_id": vid,
+                "video_name": v_name,
+                "video_path": str(vp),
+                "duration_seconds": round(vid_dur, 3),
+                "segment_count": len(vid_segments),
+                "total_broll_sec": round(sum(s["duration_sec"] for s in vid_segments), 2),
+            }
+        )
+
+    return {
+        "min_duration_sec": min_dur,
+        "total_segments": len(all_segments),
+        "by_video": by_video,
+        "segments": all_segments,
+        "videos": video_summaries,
     }
 
 
@@ -2062,9 +2794,12 @@ def _split_subtitle_cues(
     *,
     max_chars: int = 24,
     silences_ms: Optional[Sequence[Tuple[int, int]]] = None,
+    single_line: bool = False,
 ) -> List[Tuple[int, int, str]]:
     """Split a long narration cue into readable 1-2 line chunks synced across [start_ms, end_ms].
 
+    When `single_line=True`, disables `\\N` two-line wrapping and instead emits shorter sequential
+    single-line cues (used for hardcoded-subtitle anti-collision and bottom-bar mode).
     When `silences_ms` (relative to the clip's TTS audio start) is provided, internal chunk
     boundaries snap to the nearest natural acoustic pause within a bounded window so subtitle
     transitions align tightly with actual spoken clauses.
@@ -2079,9 +2814,10 @@ def _split_subtitle_cues(
         raw_clauses = [clean]
 
     # Further break any overly long clause with no punctuation
+    clause_limit = max_chars if single_line else (max_chars * 2)
     clauses: List[str] = []
     for clause in raw_clauses:
-        if len(clause) <= max_chars * 2:
+        if len(clause) <= clause_limit:
             clauses.append(clause)
         else:
             for i in range(0, len(clause), max_chars):
@@ -2100,10 +2836,19 @@ def _split_subtitle_cues(
     if buf:
         chunks.append(buf)
 
-    # Wrap any chunk > max_chars into 2 balanced lines with \N
+    # Wrap any chunk > max_chars into 2 balanced lines with \N (unless single_line=True)
     formatted_chunks: List[str] = []
     for ch in chunks:
-        if len(ch) > max_chars and "\\N" not in ch:
+        if single_line:
+            clean_ch = ch.replace("\\N", " ").strip()
+            if len(clean_ch) <= max_chars:
+                formatted_chunks.append(clean_ch)
+            else:
+                for i in range(0, len(clean_ch), max_chars):
+                    part = clean_ch[i : i + max_chars].strip()
+                    if part:
+                        formatted_chunks.append(part)
+        elif len(ch) > max_chars and "\\N" not in ch:
             mid = len(ch) // 2
             formatted_chunks.append(ch[:mid] + "\\N" + ch[mid:])
         else:
@@ -2167,13 +2912,19 @@ def _unpack_cue(cue: Tuple[Any, ...]) -> Tuple[int, int, str, Optional[Sequence[
     return int(cue[0]), int(cue[1]), str(cue[2]), None
 
 
-def _write_narration_srt(cues: Sequence[Tuple[Any, ...]], srt_path: Path, *, max_chars: int = 24) -> Path:
+def _write_narration_srt(
+    cues: Sequence[Tuple[Any, ...]],
+    srt_path: Path,
+    *,
+    max_chars: int = 24,
+    single_line: bool = False,
+) -> Path:
     blocks: List[str] = []
     cue_idx = 1
     for raw_cue in cues:
         start_ms, end_ms, text, silences_ms = _unpack_cue(raw_cue)
         for s_ms, e_ms, chunk in _split_subtitle_cues(
-            start_ms, end_ms, text, max_chars=max_chars, silences_ms=silences_ms
+            start_ms, end_ms, text, max_chars=max_chars, silences_ms=silences_ms, single_line=single_line
         ):
             plain = chunk.replace("\\N", "\n")
             blocks.append(f"{cue_idx}\n{ms_to_timestamp(s_ms)} --> {ms_to_timestamp(e_ms)}\n{plain}")
@@ -2194,18 +2945,29 @@ def _write_narration_ass(
     margin_v: Optional[int] = None,
     margin_lr: Optional[int] = None,
     max_chars: Optional[int] = None,
+    single_line: bool = False,
+    has_hardcoded_subtitles: bool = False,
+    auto_bottom_bar: bool = False,
 ) -> Path:
-    resolved_fs, auto_mv, auto_mlr, auto_max_chars = _resolve_subtitle_layout(width, height, font_size)
+    resolved_fs, auto_mv, auto_mlr, auto_max_chars = _resolve_subtitle_layout(
+        width,
+        height,
+        font_size,
+        has_hardcoded_subtitles=has_hardcoded_subtitles,
+        auto_bottom_bar=auto_bottom_bar,
+    )
     mv = auto_mv if margin_v is None else int(margin_v)
     mlr = auto_mlr if margin_lr is None else int(margin_lr)
     mc = auto_max_chars if max_chars is None else int(max_chars)
+    eff_single_line = bool(single_line or has_hardcoded_subtitles or auto_bottom_bar)
+    wrap_style = 2 if eff_single_line else 0
     outline = round(max(1.2, resolved_fs * 1.4 / 24.0), 2)
     header = (
         "[Script Info]\n"
         "ScriptType: v4.00+\n"
         f"PlayResX: {width}\n"
         f"PlayResY: {height}\n"
-        "WrapStyle: 0\n"
+        f"WrapStyle: {wrap_style}\n"
         "ScaledBorderAndShadow: yes\n\n"
         "[V4+ Styles]\n"
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
@@ -2220,7 +2982,7 @@ def _write_narration_ass(
     for raw_cue in cues:
         start_ms, end_ms, text, silences_ms = _unpack_cue(raw_cue)
         for s_ms, e_ms, chunk in _split_subtitle_cues(
-            start_ms, end_ms, text, max_chars=mc, silences_ms=silences_ms
+            start_ms, end_ms, text, max_chars=mc, silences_ms=silences_ms, single_line=eff_single_line
         ):
             lines.append(
                 f"Dialogue: 0,{_ms_to_ass_timestamp(s_ms)},{_ms_to_ass_timestamp(e_ms)},Sub,,0,0,0,,{chunk}"
@@ -2452,6 +3214,7 @@ def _render_single_clip(
                 margin_v=int(single_pass_cfg["margin_v"]),
                 margin_lr=int(single_pass_cfg["margin_lr"]),
                 max_chars=int(single_pass_cfg["max_chars"]),
+                single_line=bool(single_pass_cfg.get("single_line", False)),
             )
 
         v_filter_args, v_map = _build_clip_video_filter_args(
@@ -2863,6 +3626,8 @@ def render_narration_video(
     subtitle_mask_height: Optional[float] = None,
     subtitle_mask_blur: int = 0,
     subtitle_mask_all: bool = False,
+    has_hardcoded_subtitles: bool = False,
+    auto_bottom_bar: bool = False,
     font_name: str = "Hiragino Sans GB",
     font_size: int = 0,
     threads: int = 0,
@@ -2872,7 +3637,7 @@ def render_narration_video(
     tts_cache_dir: str | Path = "",
     tts_cache_identity: Optional[Dict[str, Any]] = None,
     qa_output_dir: str = "",
-    qa_sample_count: int = 12,
+    qa_sample_count: int = 8,
     tts_workers: int = 8,
     clip_workers: int = 0,
     tts_atempo_rate: float = 1.0,
@@ -2894,7 +3659,15 @@ def render_narration_video(
     width, height = resolve_resolution(aspect, quality)
     target_fps = _resolve_target_fps(video_meta_cache)
     video_enc_args = _video_encoder_args()
-    resolved_fs, auto_mv, auto_mlr, auto_max_chars = _resolve_subtitle_layout(width, height, font_size)
+    single_line_subs = bool(auto_bottom_bar or (has_hardcoded_subtitles and not subtitle_mask_enabled))
+    resolved_fs, auto_mv, auto_mlr, auto_max_chars = _resolve_subtitle_layout(
+        width,
+        height,
+        font_size,
+        has_hardcoded_subtitles=has_hardcoded_subtitles,
+        subtitle_mask_enabled=subtitle_mask_enabled,
+        auto_bottom_bar=auto_bottom_bar,
+    )
 
     has_bgm = bool(bgm_file and Path(bgm_file).expanduser().exists())
     single_pass_active = bool(single_pass and not has_bgm)
@@ -2913,22 +3686,19 @@ def render_narration_video(
             "margin_v": auto_mv,
             "margin_lr": auto_mlr,
             "max_chars": auto_max_chars,
+            "single_line": single_line_subs,
         }
         if single_pass_active
         else None
     )
 
-    y_expr = str(int(video_y)) if video_y is not None else "(oh-ih)/2"
-    if no_upscale:
-        scale_pad_vf = (
-            f"scale='min({width},iw)':'min({height},ih)':force_original_aspect_ratio=decrease,"
-            f"pad={width}:{height}:(ow-iw)/2:{y_expr}:black,setsar=1"
-        )
-    else:
-        scale_pad_vf = (
-            f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-            f"pad={width}:{height}:(ow-iw)/2:{y_expr}:black,setsar=1"
-        )
+    scale_pad_vf = _build_scale_pad_vf(
+        width,
+        height,
+        no_upscale=no_upscale,
+        video_y=video_y,
+        auto_bottom_bar=auto_bottom_bar,
+    )
 
     resolved_tts_workers = max(1, int(tts_workers or 8))
     resolved_clip_workers = (
@@ -2969,9 +3739,9 @@ def render_narration_video(
     t_pool_start = time.monotonic()
     clip_results: List[Dict[str, Any]] = []
     if script_items:
-        with ThreadPoolExecutor(max_workers=resolved_tts_workers) as tts_pool, ThreadPoolExecutor(
-            max_workers=resolved_clip_workers
-        ) as clip_pool:
+        tts_pool = ThreadPoolExecutor(max_workers=resolved_tts_workers)
+        clip_pool = ThreadPoolExecutor(max_workers=resolved_clip_workers)
+        try:
             pending_tts: Dict[Any, Tuple[int, Dict[str, Any], str, str, str, Path]] = {}
             clip_futures: List[Any] = []
 
@@ -3068,6 +3838,13 @@ def render_narration_video(
 
             clip_results = [fut.result() for fut in clip_futures]
             clip_results.sort(key=lambda r: int(r["idx"]))
+        except BaseException:
+            tts_pool.shutdown(wait=False, cancel_futures=True)
+            clip_pool.shutdown(wait=False, cancel_futures=True)
+            raise
+        else:
+            tts_pool.shutdown(wait=True)
+            clip_pool.shutdown(wait=True)
     t_pool_sec = round(time.monotonic() - t_pool_start, 2)
 
     # Stage C: Deterministic sequential timeline assembly
@@ -3107,7 +3884,9 @@ def render_narration_video(
         timeline_ms += actual_dur_ms
 
     # Write global SRT/ASS for QA, audit, and optional re-burn
-    srt_path = _write_narration_srt(subtitle_cues, work / "narration.srt", max_chars=auto_max_chars)
+    srt_path = _write_narration_srt(
+        subtitle_cues, work / "narration.srt", max_chars=auto_max_chars, single_line=single_line_subs
+    )
     ass_path = _write_narration_ass(
         subtitle_cues,
         work / "narration.ass",
@@ -3118,6 +3897,7 @@ def render_narration_video(
         margin_v=auto_mv,
         margin_lr=auto_mlr,
         max_chars=auto_max_chars,
+        single_line=single_line_subs,
     )
 
     # Concatenate normalized clip segments
@@ -3279,6 +4059,9 @@ def render_narration_video(
         "subtitle_mask_height": subtitle_mask_height,
         "subtitle_mask_blur": int(subtitle_mask_blur or 0),
         "subtitle_mask_all": bool(subtitle_mask_all),
+        "has_hardcoded_subtitles": bool(has_hardcoded_subtitles),
+        "auto_bottom_bar": bool(auto_bottom_bar),
+        "single_line_subtitles": bool(single_line_subs),
         "no_upscale": no_upscale,
         "single_pass": single_pass_active,
         "tts_workers": resolved_tts_workers,
@@ -3437,15 +4220,15 @@ def build_stage5_render_qa(
     subtitles_path: str = "",
     clip_manifest: Optional[Sequence[Dict[str, Any]]] = None,
     sync_audit: Optional[Dict[str, Any]] = None,
-    sample_count: int = 12,
+    sample_count: int = 8,
     cols: int = 2,
-    rows: int = 3,
+    rows: int = 4,
     tile_width: int = 640,
     image_format: str = "jpg",
     jpeg_quality: int = 4,
     max_workers: int = 0,
 ) -> Dict[str, Any]:
-    """One-shot Stage 5 post-render audit: probe streams, select representative OST=0/1 frames, extract QA sheets."""
+    """One-shot Stage 5 post-render audit: probe streams, select risk-weighted + evenly spaced frames, extract QA sheets."""
     src = Path(video_path).expanduser().resolve()
     if not src.exists():
         raise FileNotFoundError(f"Rendered video not found: {video_path}")
@@ -3469,6 +4252,7 @@ def build_stage5_render_qa(
     n_samples = max(2, int(sample_count))
     ost0_mids: List[float] = []
     ost1_mids: List[float] = []
+    ost0_risk_candidates: List[Tuple[int, float]] = []
     ts_to_ost: Dict[float, int] = {}
     clip_ranges: List[Tuple[int, int, int]] = []
 
@@ -3483,31 +4267,60 @@ def build_stage5_render_qa(
                 ost1_mids.append(mid_sec)
             else:
                 ost0_mids.append(mid_sec)
+                nar_txt = str(clip.get("narration") or "")
+                risk_score = len(re.sub(r"\s+", "", nar_txt)) + 20 * nar_txt.count("\n")
+                ost0_risk_candidates.append((risk_score, mid_sec))
             ts_to_ost[mid_sec] = ost_val
             cursor_ms += dur_ms
-    elif subtitles_path and Path(subtitles_path).expanduser().exists():
+
+    if subtitles_path and Path(subtitles_path).expanduser().exists():
         cues = build_subtitle_index(read_subtitle_text(Path(subtitles_path).expanduser().resolve()), [str(src)])
         for cue in cues:
-            clip_ranges.append((cue.start_ms, cue.end_ms, 0))
             mid_sec = round(min(max(0.2, (cue.start_ms + cue.end_ms) / 2000.0), max(0.2, duration - 0.2)), 2)
-            ost0_mids.append(mid_sec)
-            ts_to_ost[mid_sec] = 0
-        # Detect gaps >= 3s between subtitle cues (typical OST=1 raw-dialogue windows)
-        for idx in range(len(cues) - 1):
-            gap_ms = cues[idx + 1].start_ms - cues[idx].end_ms
-            if gap_ms >= 3000:
-                clip_ranges.append((cues[idx].end_ms, cues[idx + 1].start_ms, 1))
-                gap_mid = round((cues[idx].end_ms + cues[idx + 1].start_ms) / 2000.0, 2)
-                if 0.2 < gap_mid < max(0.3, duration - 0.2):
-                    ost1_mids.append(gap_mid)
-                    ts_to_ost[gap_mid] = 1
+            cue_txt = str(getattr(cue, "text", "") or "")
+            risk_score = len(re.sub(r"\s+", "", cue_txt)) + 20 * cue_txt.count("\n")
+            ost0_risk_candidates.append((risk_score, mid_sec))
+            if not clip_manifest:
+                clip_ranges.append((cue.start_ms, cue.end_ms, 0))
+                ost0_mids.append(mid_sec)
+                ts_to_ost[mid_sec] = 0
+            elif mid_sec not in ts_to_ost:
+                ts_to_ost[mid_sec] = 0
+        if not clip_manifest:
+            # Detect gaps >= 3s between subtitle cues (typical OST=1 raw-dialogue windows)
+            for idx in range(len(cues) - 1):
+                gap_ms = cues[idx + 1].start_ms - cues[idx].end_ms
+                if gap_ms >= 3000:
+                    clip_ranges.append((cues[idx].end_ms, cues[idx + 1].start_ms, 1))
+                    gap_mid = round((cues[idx].end_ms + cues[idx + 1].start_ms) / 2000.0, 2)
+                    if 0.2 < gap_mid < max(0.3, duration - 0.2):
+                        ost1_mids.append(gap_mid)
+                        ts_to_ost[gap_mid] = 1
 
+    # U-11 risk-weighted QA: sample 4 highest-risk OST=0 cues (longest/densest text) + 4 evenly spaced frames
     picked: List[float] = []
-    if ost0_mids or ost1_mids:
-        ost1_target = min(len(ost1_mids), max(0, n_samples // 3))
-        ost0_target = min(len(ost0_mids), n_samples - ost1_target)
-        picked.extend(_pick_evenly(ost0_mids, ost0_target))
-        picked.extend(_pick_evenly(ost1_mids, ost1_target))
+    risk_ts_set: set[float] = set()
+    high_risk_target = min(4, max(1, n_samples // 2))
+    if ost0_risk_candidates:
+        for _score, cand_ts in sorted(ost0_risk_candidates, key=lambda x: (-x[0], x[1])):
+            if len(picked) >= high_risk_target:
+                break
+            if all(abs(cand_ts - u) >= 0.4 for u in picked):
+                picked.append(cand_ts)
+                risk_ts_set.add(cand_ts)
+
+    remaining_slots = max(0, n_samples - len(picked))
+    if remaining_slots > 0 and (ost0_mids or ost1_mids):
+        avail_ost1 = [t for t in ost1_mids if all(abs(t - u) >= 0.4 for u in picked)]
+        avail_ost0 = [t for t in ost0_mids if all(abs(t - u) >= 0.4 for u in picked)]
+        ost1_target = min(len(avail_ost1), max(1 if avail_ost1 else 0, remaining_slots // 2))
+        for t in _pick_evenly(avail_ost1, ost1_target):
+            if all(abs(t - u) >= 0.4 for u in picked):
+                picked.append(t)
+        rem2 = max(0, n_samples - len(picked))
+        for t in _pick_evenly(avail_ost0, rem2):
+            if all(abs(t - u) >= 0.4 for u in picked):
+                picked.append(t)
 
     def _infer_ost_at(ts_sec: float) -> int:
         if ts_sec in ts_to_ost:
@@ -3564,6 +4377,7 @@ def build_stage5_render_qa(
             {
                 "timestamp": ts,
                 "ost": ts_to_ost.get(ts, 0),
+                "high_risk": ts in risk_ts_set,
                 "note": "original_sound" if ts_to_ost.get(ts, 0) == 1 else "narration",
             }
             for ts in unique_ts

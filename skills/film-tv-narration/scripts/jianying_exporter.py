@@ -7,16 +7,76 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
 from media_engine import resolve_resolution
+from tts_engine import build_atempo_filter_chain
 
 
 def _us(ms: int) -> int:
     return max(0, int(ms) * 1000)
+
+
+def _probe_audio_duration_ms(audio_path: Path) -> int:
+    """Return audio duration in milliseconds via ffprobe, or 0 if unavailable/unreadable."""
+    if not shutil.which("ffprobe"):
+        return 0
+    try:
+        proc = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(audio_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        val = float((proc.stdout or "").strip())
+        return max(0, int(round(val * 1000.0)))
+    except Exception:
+        return 0
+
+
+def _synthesize_atempo_audio(src_audio: Path, dst_audio: Path, tempo_rate: float) -> bool:
+    """Synthesize an FFmpeg atempo-paced audio file into dst_audio. Returns True on success."""
+    filter_chain = build_atempo_filter_chain(tempo_rate)
+    if not filter_chain or not shutil.which("ffmpeg"):
+        return False
+    try:
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                str(src_audio),
+                "-af",
+                filter_chain,
+                str(dst_audio),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return dst_audio.exists() and dst_audio.stat().st_size > 0
+    except Exception:
+        if dst_audio.exists():
+            try:
+                dst_audio.unlink()
+            except OSError:
+                pass
+        return False
 
 
 def export_plaintext_jianying_draft(
@@ -26,8 +86,10 @@ def export_plaintext_jianying_draft(
     clips: Sequence[Dict[str, Any]],
     aspect: str = "16:9",
     quality: str = "1080p",
+    voice_rate: float = 1.0,
+    tts_raw_unscaled: bool = False,
 ) -> Dict[str, Any]:
-    """Export rendered clip manifest (video clips, TTS audio, narration text) to a Jianying draft folder."""
+    """Export rendered clip manifest (clean video clips, paced TTS audio, OST=0 narration text) to a Jianying draft folder."""
     root = Path(draft_root_dir).expanduser().resolve()
     if not root.exists():
         raise FileNotFoundError(f"Jianying draft directory does not exist: {root}")
@@ -44,23 +106,35 @@ def export_plaintext_jianying_draft(
     video_materials: List[Dict[str, Any]] = []
     audio_materials: List[Dict[str, Any]] = []
     text_materials: List[Dict[str, Any]] = []
+    speed_materials: List[Dict[str, Any]] = []
 
     video_segments: List[Dict[str, Any]] = []
     audio_segments: List[Dict[str, Any]] = []
     text_segments: List[Dict[str, Any]] = []
 
     total_duration_us = 0
+    atempo_synthesized_count = 0
+    speed_fallback_count = 0
 
     for idx, clip in enumerate(clips, start=1):
-        start_us = _us(int(clip.get("start_ms", 0)))
-        dur_us = _us(int(clip.get("duration_ms", 0)))
+        start_ms = int(clip.get("start_ms", 0))
+        dur_ms = int(clip.get("duration_ms", 0))
+        start_us = _us(start_ms)
+        dur_us = _us(dur_ms)
         if dur_us <= 0:
             continue
         total_duration_us = max(total_duration_us, start_us + dur_us)
 
-        src_clip = Path(clip["clip_path"]).expanduser().resolve()
+        # Decouple clean video track: prefer clean_clip_path when present and existing
+        clean_path_raw = str(clip.get("clean_clip_path") or "").strip()
+        if clean_path_raw and Path(clean_path_raw).expanduser().exists():
+            src_clip = Path(clean_path_raw).expanduser().resolve()
+        else:
+            src_clip = Path(clip["clip_path"]).expanduser().resolve()
         dst_clip = media_dir / f"clip_{idx:04d}{src_clip.suffix or '.mp4'}"
         shutil.copy2(src_clip, dst_clip)
+
+        is_ost1 = int(clip.get("ost", 0)) == 1
 
         v_mat_id = str(uuid.uuid4()).upper()
         video_materials.append(
@@ -80,40 +154,90 @@ def export_plaintext_jianying_draft(
                 "material_id": v_mat_id,
                 "source_timerange": {"start": 0, "duration": dur_us},
                 "target_timerange": {"start": start_us, "duration": dur_us},
-                "volume": 1.0 if int(clip.get("ost", 0)) == 1 else 0.0,
+                "volume": 1.0 if is_ost1 else 0.0,
             }
         )
 
         raw_tts_ms = int(clip.get("tts_dur_ms") or 0)
-        tts_dur_us = min(dur_us, _us(raw_tts_ms)) if raw_tts_ms > 0 else dur_us
+        clip_unscaled = bool(clip.get("tts_raw_unscaled", tts_raw_unscaled))
+        clip_rate = float(clip.get("voice_rate") or voice_rate or 1.0)
+        tts_target_us = min(dur_us, _us(raw_tts_ms)) if raw_tts_ms > 0 else dur_us
 
         tts_path = str(clip.get("tts_path") or "").strip()
         if tts_path and Path(tts_path).exists():
             src_audio = Path(tts_path).expanduser().resolve()
             dst_audio = media_dir / f"tts_{idx:04d}{src_audio.suffix or '.mp3'}"
-            shutil.copy2(src_audio, dst_audio)
+
+            # Determine if raw TTS needs tempo pacing to prevent end-of-clip truncation
+            effective_tempo = 1.0
+            if clip_unscaled and abs(clip_rate - 1.0) > 0.01:
+                effective_tempo = clip_rate
+            if raw_tts_ms > dur_ms > 0:
+                needed_ratio = raw_tts_ms / float(dur_ms)
+                if needed_ratio > effective_tempo + 0.01:
+                    effective_tempo = needed_ratio
+
             a_mat_id = str(uuid.uuid4()).upper()
+            audio_seg_speed = 1.0
+            extra_refs: List[str] = []
+
+            if abs(effective_tempo - 1.0) > 0.01:
+                if _synthesize_atempo_audio(src_audio, dst_audio, effective_tempo):
+                    atempo_synthesized_count += 1
+                    probed_ms = _probe_audio_duration_ms(dst_audio)
+                    if probed_ms > 0:
+                        paced_ms = probed_ms
+                    elif raw_tts_ms > 0:
+                        paced_ms = int(round(raw_tts_ms / effective_tempo))
+                    else:
+                        paced_ms = dur_ms
+                    paced_us = min(dur_us, _us(paced_ms)) if paced_ms > 0 else dur_us
+                    audio_src_us = paced_us
+                    audio_tgt_us = paced_us
+                    tts_target_us = paced_us
+                else:
+                    # Safe fallback when FFmpeg is unavailable or audio is synthetic:
+                    # preserve FULL raw source_timerange and attach metadata speed ratio
+                    shutil.copy2(src_audio, dst_audio)
+                    speed_fallback_count += 1
+                    audio_seg_speed = round(effective_tempo, 4)
+                    full_src_us = _us(raw_tts_ms) if raw_tts_ms > 0 else _us(int(round(dur_ms * effective_tempo)))
+                    paced_tgt_ms = int(round((raw_tts_ms if raw_tts_ms > 0 else dur_ms) / effective_tempo))
+                    audio_src_us = full_src_us
+                    audio_tgt_us = min(dur_us, _us(paced_tgt_ms)) if paced_tgt_ms > 0 else dur_us
+                    tts_target_us = audio_tgt_us
+                    sp_id = str(uuid.uuid4()).upper()
+                    speed_materials.append({"id": sp_id, "type": "speed", "speed": audio_seg_speed})
+                    extra_refs.append(sp_id)
+            else:
+                shutil.copy2(src_audio, dst_audio)
+                audio_src_us = tts_target_us
+                audio_tgt_us = tts_target_us
+
             audio_materials.append(
                 {
                     "id": a_mat_id,
                     "type": "extract_music",
                     "path": str(dst_audio),
                     "name": dst_audio.name,
-                    "duration": tts_dur_us,
+                    "duration": audio_src_us,
                 }
             )
-            audio_segments.append(
-                {
-                    "id": str(uuid.uuid4()).upper(),
-                    "material_id": a_mat_id,
-                    "source_timerange": {"start": 0, "duration": tts_dur_us},
-                    "target_timerange": {"start": start_us, "duration": tts_dur_us},
-                    "volume": 1.0,
-                }
-            )
+            seg_obj: Dict[str, Any] = {
+                "id": str(uuid.uuid4()).upper(),
+                "material_id": a_mat_id,
+                "source_timerange": {"start": 0, "duration": audio_src_us},
+                "target_timerange": {"start": start_us, "duration": audio_tgt_us},
+                "volume": 1.0,
+                "speed": audio_seg_speed,
+            }
+            if extra_refs:
+                seg_obj["extra_material_refs"] = extra_refs
+            audio_segments.append(seg_obj)
 
+        # Editable text subtitle track: OST=0 narration only (skip '播放原片+N' for OST=1)
         narration = str(clip.get("narration") or "").strip()
-        if narration:
+        if not is_ost1 and narration and not narration.startswith("播放原片"):
             t_mat_id = str(uuid.uuid4()).upper()
             text_materials.append(
                 {
@@ -126,7 +250,7 @@ def export_plaintext_jianying_draft(
                 {
                     "id": str(uuid.uuid4()).upper(),
                     "material_id": t_mat_id,
-                    "target_timerange": {"start": start_us, "duration": tts_dur_us},
+                    "target_timerange": {"start": start_us, "duration": tts_target_us},
                 }
             )
 
@@ -136,17 +260,21 @@ def export_plaintext_jianying_draft(
         {"id": str(uuid.uuid4()).upper(), "type": "text", "segments": text_segments},
     ]
 
+    materials_obj: Dict[str, Any] = {
+        "videos": video_materials,
+        "audios": audio_materials,
+        "texts": text_materials,
+    }
+    if speed_materials:
+        materials_obj["speeds"] = speed_materials
+
     draft_content = {
         "id": draft_id,
         "name": safe_name,
         "duration": total_duration_us,
         "fps": 30.0,
         "canvas_config": {"width": width, "height": height, "ratio": aspect},
-        "materials": {
-            "videos": video_materials,
-            "audios": audio_materials,
-            "texts": text_materials,
-        },
+        "materials": materials_obj,
         "tracks": tracks,
         "platform": {"os": "mac", "app_source": "narratoai-film-narration-plugin"},
     }
@@ -176,4 +304,45 @@ def export_plaintext_jianying_draft(
         "video_clip_count": len(video_segments),
         "audio_clip_count": len(audio_segments),
         "subtitle_count": len(text_segments),
+        "atempo_synthesized_count": atempo_synthesized_count,
+        "speed_fallback_count": speed_fallback_count,
     }
+
+
+def export_jianying_from_manifest(
+    manifest_path: str | Path,
+    draft_root_dir: str | Path,
+    draft_name: str = "",
+    aspect: str = "16:9",
+    quality: str = "1080p",
+) -> Dict[str, Any]:
+    """Export a Jianying draft directly from an existing render_manifest.json without re-rendering."""
+    mp = Path(manifest_path).expanduser().resolve()
+    if not mp.exists():
+        raise FileNotFoundError(f"Render manifest not found: {manifest_path}")
+    data = json.loads(mp.read_text(encoding="utf-8"))
+    clips = data.get("clips")
+    if not isinstance(clips, list) or not clips:
+        raise ValueError(f"Render manifest contains no clips: {mp}")
+
+    render_opts = data.get("render_options") or {}
+    voice_rate = float(render_opts.get("voice_rate") or 1.0)
+    tts_raw_unscaled = bool(render_opts.get("tts_raw_unscaled", False))
+    eff_aspect = str(aspect or render_opts.get("aspect") or "16:9")
+    eff_quality = str(quality or render_opts.get("quality") or "1080p")
+    eff_name = str(draft_name or "").strip()
+    if not eff_name:
+        video_stem = Path(str(data.get("video_path") or "")).stem
+        eff_name = f"{video_stem}_draft" if video_stem else f"NarratoAI_{int(time.time())}"
+
+    res = export_plaintext_jianying_draft(
+        draft_root_dir=draft_root_dir,
+        draft_name=eff_name,
+        clips=clips,
+        aspect=eff_aspect,
+        quality=eff_quality,
+        voice_rate=voice_rate,
+        tts_raw_unscaled=tts_raw_unscaled,
+    )
+    res["manifest_path"] = str(mp)
+    return res

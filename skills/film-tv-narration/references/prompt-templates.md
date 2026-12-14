@@ -1,6 +1,10 @@
 # Film & TV Narration Prompt Templates
 
-Distilled directly from NarratoAI's `app/services/prompts/film_tv_narration/` modules so Antigravity's native Gemini 4 (generation) + Claude Sonnet 5.5 (Evaluation & QA) workers produce scripts 100% compatible with NarratoAI's validator and rendering pipeline.
+Distilled directly from NarratoAI's `app/services/prompts/film_tv_narration/` modules so Antigravity's native Gemini 4 (generation & Evaluation/QA) workers produce scripts 100% compatible with NarratoAI's validator and rendering pipeline.
+
+> **Board Reporting Protocol (§1–§8)**:
+> - **Single-worker stages** (`plot-analyst`, `packager`, `copywriter`, `script-matcher`, `script-repairer`, `srt-helper`, `vf-recheck-final`, `render-qa`): invoke `post_message(text="@coordinator [done] ...")` when finished (or `@coordinator [blocker] ...` on error).
+> - **Parallel multi-worker batches** (`vc-*`, `sm-part-*`, `vf-check-*`, `vf-fix-*` with `batch_id`, `K`, `batch_start_seq`): post a **silent no-`@`** message `post_message(text="[shard-done] <batch_id> (k/K) <path>")`, then call `read_board(since=<batch_start_seq>)` — **ONLY** the worker whose `[shard-done]` has the highest `seq` among all `K` distinct shards posts the single `post_message(text="@coordinator [batch-done] <batch_id> (K/K)")` wakeup. On any error/blocker, post `@coordinator [blocker] ...` immediately without waiting.
 
 ---
 
@@ -94,7 +98,7 @@ Distilled directly from NarratoAI's `app/services/prompts/film_tv_narration/` mo
     - 主体推进（13–14 段）：每段约 **`0.065 × T`**（如 `T=4,000` 时每段约 `235–265` 字，**单段硬上限 `≤ 300` 字**）；
     - 悬念收尾（末段）：约 **`0.05 × T`**（如 `T=4,000` 时约 `200` 字）。
     - Never over-write a 5,500–6,000 char draft and trim it down later; tighten each paragraph as you write.
-  - **Never** scan or execute `<PLUGIN_DIR>` CLI binaries inside the sandbox (that triggers sandbox errors); instead run the workspace-local zero-dep helper `python3 <work_dir>/_worker_tools.py audit-copy --copy <work_dir>/narration_copy.txt --subtitles <work_dir>/combined_subtitles.txt --packaging <work_dir>/packaging.md --target-chars <N> --forbid "<forbidden_terms>"` once (confirm `hook_audit.total_score >= 70`), or let Coordinator run `audit-copy`. If the first draft is already inside `target ± 7%` with zero rule violations and `hook_audit.passed == true`, **do NOT rewrite** to chase the exact center; allow **at most 1 localized `edit_file` pass**—never perform repeated full-file `write_file` rewrites.
+  - **Never** scan or execute `<PLUGIN_DIR>` CLI binaries inside the sandbox (that triggers sandbox errors); instead run the workspace-local zero-dep helper `python3 <work_dir>/_worker_tools.py audit-copy --copy <work_dir>/narration_copy.txt --subtitles <work_dir>/combined_subtitles.txt --packaging <work_dir>/packaging.md --target-chars <N> --forbid "<forbidden_terms>"` once (confirm `hook_audit.total_score >= 70`), or let Coordinator run `audit-copy`. If the first draft is already inside `target ± 7%` with zero rule violations and `hook_audit.passed == true`, **do NOT rewrite** to chase the exact center; allow **at most 1 localized `edit_file` pass**—never perform repeated full-file `write_file` rewrites. **Fallback Rule**: if `edit_file` fails **twice** on `narration_copy.txt` (e.g., whitespace/punctuation mismatch), immediately fall back to `write_file(Overwrite=true)` **once** and verify with `audit-copy`.
 - Output **only** the narration prose.
 - **CRITICAL**: You MUST invoke the `post_message` tool (e.g. `post_message(text="@coordinator [done] ...")`) — writing text without calling `post_message` leaves you silent and deadlocks the coordinator.
 
@@ -111,6 +115,7 @@ Distilled directly from NarratoAI's `app/services/prompts/film_tv_narration/` mo
 4. **Opening-Frame Scene Alignment (`OST=0`), Cross-Cut Isolation, Pre-Reserved Hook Windows & 30-Second Boundary Sanity Check**:
    - **30-Second Boundary Sanity Check (Sharded Runs)**: Before generating any JSON, immediately verify that the opening and closing narrative events of your `copy_part{k}.txt` actually fall inside your assigned `write_range` (using `subtitles_part{k}.txt` / `visual_notes.md`). If there is a significant narrative-vs-timestamp boundary mismatch, stop and post `@coordinator` immediately instead of generating on the wrong window.
    - When TTS is shorter than a clip's `[start, end]` window, the renderer trims from the tail (`source_take = min(clip_dur, tts_dur)`). Always start `OST=0` timestamps when the target scene/character is **already on screen** rather than placing a leftover transition shot at the start. If `scene_cuts.txt` (or `scene_cuts_part{k}.txt` from `split-episode --scene-cuts`) is provided, prefer snapping `OST=0` start timestamps to `+0.2s` after the relevant visual cut boundary. For cross-cut scenes (交叉剪辑) and flashbacks (闪回), strictly isolate each clip within the matching location's sub-window—and proactively split dual-beat sentences at punctuation when a featured close-up lasts only `1.5–2.5s`. When running sharded matching (`sm-part-1..4`), honor any **Pre-Reserved Hook Windows** (2–3 mutually exclusive 4–5s windows reserved by the Coordinator for opening hooks or closing callbacks) so shards never collide during `merge-scripts`.
+   - **Worldbuilding / Explainer B-Roll Lookup (`broll_catalog.json`)**: If `<work_dir>/broll_catalog.json` is provided, consult it for abstract worldbuilding, lore, or explainer narration segments (which lack direct dialogue anchors) to pick clean, visually relevant establishing/atmosphere shots inside your `write_range` without overlapping adjacent dialogue clips.
 5. **Local Timestamps, Video/Subtitle Bounds, Exclusions & Non-Overlap**: `timestamp` must be local to `video_id` in format `HH:MM:SS,mmm-HH:MM:SS,mmm`. Clips within the same `video_id` must never overlap or cross, and must never touch any `--exclude-ranges` intro/outro/title-card interval. When `--videos` points to the real media file, `validate-script` validates against the true video duration (bounded by `--exclude-ranges`), allowing silent post-dialogue ending shots to be split cleanly into standard 20–35 char clips rather than forced into one oversized closing segment.
 6. **Sandbox Delivery Hygiene (No Read-Back Re-Emission)**: When generating a shard JSON via Python in a sandboxed environment where `<work_dir>` is outside the workspace, write and self-validate `script_part{k}.json` directly in the assigned sandbox-writable temp path (e.g., `/tmp/narratoai_<run_id>/script_part{k}.json`) and report that path to Coordinator—**never** `read_file` a `>300`-line JSON back into LLM context to re-emit via `write_file`.
 7. **First Clip Rule**: Item `_id=1` must always be `OST=0` (opening hook), never raw footage.
@@ -139,7 +144,7 @@ Distilled directly from NarratoAI's `app/services/prompts/film_tv_narration/` mo
 }
 ```
 - When `OST == 1`, `narration` must be `"播放原片+<_id>"` (e.g. `"播放原片+4"`).
-- **CRITICAL**: You MUST invoke the `post_message` tool (e.g. `post_message(text="@coordinator [done] ...")`) — writing text without calling `post_message` leaves you silent and deadlocks the coordinator.
+- **CRITICAL**: You MUST invoke `post_message` — writing text without calling `post_message` leaves you silent and deadlocks the coordinator. For a single `script-matcher`, post `@coordinator [done] ...`. For parallel `sm-part-1..K` batches, follow the **Last-Sibling Monotonic `seq` Barrier**: post silent no-`@` `[shard-done] <batch_id> (k/K) <path>`, then `read_board(since=<batch_start_seq>)` — ONLY the worker with the highest `seq` among all `K` distinct shards posts `@coordinator [batch-done] <batch_id> (K/K)` (post `@coordinator [blocker] ...` immediately on any error).
 
 ---
 
@@ -167,9 +172,9 @@ Distilled directly from NarratoAI's `app/services/prompts/film_tv_narration/` mo
 
 ---
 
-## 6. Visual Scene Verification (`frame-checker` / `vc-*` / `vf-check-*` — Gemini 4 Neon (Medium) & Claude Sonnet 5.5 (Low / Medium))
+## 6. Visual Scene Verification (`frame-checker` / `vc-*` / `vf-check-*` — Gemini 4 Neon (Medium / High))
 
-**Goal**: Inspect every `verify_sheet_*.jpg` listed in your assigned `vf_slice_k.json` (`sheet_paths`) via **one parallel `read_file` batch on your first turn**, and verify that each clip's actual video frames match its `narration` (for `OST=0`) or `picture` (for `OST=1`) before final rendering. (Model tier: `Gemini 4 Neon (Medium)` for Stage 1 boundary/overview & Round-1 `vf-recheck-final`; `Claude Sonnet 5.5 (Low)` for Stage 1/3 annotated extraction, standard `vf-check-*`, and escalated `vf-recheck-final`; `Claude Sonnet 5.5 (Medium)` for dense cross-cut/flashback `vf-check-*` shards flagged by `slice-verify`.)
+**Goal**: Inspect every `verify_sheet_*.jpg` listed in your assigned `vf_slice_k.json` (`sheet_paths`) via **one parallel `read_file` batch on your first turn**, and verify that each clip's actual video frames match its `narration` (for `OST=0`) or `picture` (for `OST=1`) before final rendering. (Model tier: `Gemini 4 Neon (Medium)` by default for Stage 1 boundary/overview, Stage 1/3 annotated extraction, standard `vf-check-*`, and Round-1 `vf-recheck-final`; `Gemini 4 Neon (High)` for dense cross-cut/flashback `vf-check-*` shards flagged by `slice-verify` and escalated `vf-recheck-final`.)
 
 **Strict Execution Rules**:
 - Read **all** assigned JPEG sheets in **one parallel `read_file` batch** on the first turn.
@@ -177,7 +182,7 @@ Distilled directly from NarratoAI's `app/services/prompts/film_tv_narration/` mo
 - For `vc-overview-*` workers: check `shared_actor_jpgs/` when identifying uncertain characters, and **do NOT project later-episode characters from season-wide actor collages onto E01/current-episode bystanders**.
 
 **Checklist per Clip (`_id`)**:
-1. **Scene & Subject Match (Evidence-Grounded)**: Do the sampled frames actually show the scene, location, character, or action described in `narration` / `picture` (at least scene-level match)? Cross-check faces/costumes against any attached character/actor CSV (or `shared_actor_jpgs/` for `vc-overview-*`, without projecting future-episode characters) and cite concrete visible cues (who/where/prop) in `Observed Scene`; flag any wrong location, wrong character, or unrelated subplot cut.
+1. **Scene & Subject Match (Evidence-Grounded & `[COPY_HALLUCINATION]` Tag)**: Do the sampled frames actually show the scene, location, character, or action described in `narration` / `picture` (at least scene-level match)? Cross-check faces/costumes against any attached character/actor CSV (or `shared_actor_jpgs/` for `vc-overview-*`, without projecting future-episode characters) and cite concrete visible cues (who/where/prop) in `Observed Scene`; flag any wrong location, wrong character, or unrelated subplot cut. If the narration describes a specific visual action, prop, or event that does **not** actually occur in the episode footage (hallucinated visual detail), flag `MISMATCH` and prefix `Issue & Suggested Action` with **`[COPY_HALLUCINATION]`** so Stage 4C stops infinite window hunting and falls back to the nearest valid atmospheric/reaction shot.
 2. **Opening-Frame Priority (`OST=0`)**: Frame `[1/2]` (~20% into the clip) must already depict the matching scene. If `[1/2]` is still the previous scene/transition and the target scene only appears in `[2/2]`, flag `MISMATCH` because short TTS audio trims from the tail.
 3. **No Non-Plot Leakage**: Flag `MISMATCH` if any frame shows an intro, outro, credits, title card, sponsor/ad, next-episode preview, or pure black/transition frame.
 4. **Hardcoded Subtitle & SRT Offset Observation**: Report whether the source video has burned-in original subtitles in the lower area (`Hardcoded Subtitles: yes/no`) for framing/clearance awareness (**default policy**: original video subtitles are NEVER covered/masked by default — `--subtitle-mask` stays OFF unless explicitly requested by the user). For Stage 1 boundary/overview visual workers, also report `Hardcoded-vs-External SRT Offset (s)` whenever burned-in subtitles differ from the external SRT header timestamps by `>= 1s`.
@@ -188,17 +193,20 @@ Write a concise Markdown report to the assigned report path (e.g., `<work_dir>/v
 - Exact 5-column Markdown table (**custom column headers are FORBIDDEN**; `Status` values must be `PASS` or `MISMATCH`):
   `| _id | OST | Status | Observed Scene | Issue & Suggested Action |`
 - Only flag real mismatches; keep `PASS` rows brief (≤15 chars for `Observed Scene`).
-- **CRITICAL**: You MUST invoke the `post_message` tool (e.g. `post_message(text="@coordinator [done] ...")`) — writing text without calling `post_message` leaves you silent and deadlocks the coordinator.
+- **CRITICAL**: You MUST invoke `post_message` — writing text without calling `post_message` leaves you silent and deadlocks the coordinator. For a single worker (`vf-recheck-final`), post `@coordinator [done] ...`. For parallel batches (`vc-*`, `vf-check-*`), follow the **Last-Sibling Monotonic `seq` Barrier**: post silent no-`@` `[shard-done] <batch_id> (k/K) <path>`, then `read_board(since=<batch_start_seq>)` — ONLY the worker with the highest `seq` among all `K` distinct shards posts `@coordinator [batch-done] <batch_id> (K/K)` (post `@coordinator [blocker] ...` immediately on any error).
 
 ---
 
-## 7. Visual Mismatch Micro-Window Patching (`vf-fix-1..N` — Claude Sonnet 5.5 (Low / Medium))
+## 7. Visual Mismatch Micro-Window Patching (`vf-fix-1..N` — Gemini 4 Neon (Medium / High))
 
-**Goal**: Inspect micro-window contact sheets and `recheck_shard_k.json` / `window_context.json` generated by `film-narration plan-recheck --extract` (or `batch-recheck-sheets --script`) for a shard of Round-1 `MISMATCH` clips (`≤ 6–8` compact JPEGs per worker), locate the exact on-screen cut timestamps, and write a strict JSON patch file ready for `film-narration apply-patches`. (Thinking level: `Low` for standard shards; `Medium` for `0.5s` dense windows, Hook/`custom_window` shards, `>=3`-clip clusters, multi-neighbor shifts, or Round 2+.)
+**Goal**: Inspect micro-window contact sheets and `recheck_shard_k.json` / `window_context.json` generated by `film-narration plan-recheck --extract` (or `batch-recheck-sheets --script`) for a shard of Round-1 `MISMATCH` clips (`≤ 6–8` compact JPEGs per worker), locate the exact on-screen cut timestamps, and write a strict JSON patch file ready for `film-narration apply-patches`. (Thinking level: `Medium` for standard shards; `High` for `0.5s` dense windows, Hook/`custom_window` shards, `>=3`-clip clusters, multi-neighbor shifts, or Round 2+.)
 
 **Rules**:
 1. Read your assigned `recheck_shard_k.json` (which already contains exact `sheet_paths`, `locked_neighbors`, `adjustable_neighbors`, `free_gaps`, `scene_cuts`, and each target clip's `min_duration_sec`) and inspect every assigned micro-window JPEG via `read_file` in one parallel batch, checking the exact burned-in timestamps (`HH:MM:SS.ss`).
-   - **Note**: The validator does **NOT** enforce global monotonic timestamps (opening cold-hook clips and localized adjustments are allowed) — **strictly FORBID reading or `grep`ping plugin source code (`film_narration_cli.py`, `_worker_tools.py`)**.
+   - **Strict Tool & Read Bans**:
+     - **Strictly BAN bare `run_command`** (`ffmpeg`, `ffprobe`, `ls`, `find`, or ad-hoc `python3 -c` scripts) — the **ONLY** permitted shell commands are `python3 <work_dir>/_worker_tools.py check-patch ...` and `python3 <work_dir>/_worker_tools.py inspect-clips ...`.
+     - **Strictly BAN reading full script JSON** (`script_raw.json`, `script_validated.json`) or reading/`grep`ping plugin source code (`film_narration_cli.py`, `_worker_tools.py`). The validator does **NOT** enforce global monotonic timestamps (opening cold-hook clips and localized adjustments are allowed).
+   - **4-Turn Blocker Circuit-Breaker**: If any clip remains unresolved after **4 turns** (e.g. target scene absent from all assigned sheets or `[COPY_HALLUCINATION]`), stop searching immediately and post `@coordinator [blocker] <clip_ids> <reason>` so the Coordinator can supply a `--custom-window` or fallback shot.
 2. For each assigned mismatched `_id`:
    - Choose a clean `[start, end]` window strictly inside one of the listed **`free_gaps`** (zero overlap with `locked_neighbors` and zero intrusion into hard-exclusion ranges) where **both** `20%` (`[1/2]`) and `75%` (`[2/2]`) clearly show the target scene/character/prop with zero intro/title-card/black-frame leakage.
    - **Coordinated Neighbor Shift (`adjustable_neighbors`)**: If strict `free_gaps` cannot fit the target scene because an adjacent `OST=0` clip in `adjustable_neighbors` occupies the needed 2–4s window, you may emit a coordinated timestamp patch for that `adjustable_neighbor` in the **same** `patch_<k>.json`—provided the neighbor still meets its `min_duration_sec`, still matches its own visual scene on the sheet, and has zero overlap with all other clips. Never touch `locked_neighbors`.
@@ -235,11 +243,11 @@ Write a concise Markdown report to the assigned report path (e.g., `<work_dir>/v
   ]
 }
 ```
-4. **CRITICAL**: You MUST invoke the `post_message` tool (e.g. `post_message(text="@coordinator [done] ...")`) with the patch file path and count of patched `_id`s — writing text without calling `post_message` leaves you silent and deadlocks the coordinator.
+4. **CRITICAL**: You MUST invoke `post_message` — writing text without calling `post_message` leaves you silent and deadlocks the coordinator. Follow the **Last-Sibling Monotonic `seq` Barrier**: post silent no-`@` `[shard-done] <batch_id> (k/K) <patch_path> (<count> patched)`, then `read_board(since=<batch_start_seq>)` — ONLY the worker whose `[shard-done]` has the highest `seq` among all `K` distinct shards posts `@coordinator [batch-done] <batch_id> (K/K)` (post `@coordinator [blocker] ...` immediately on any error or after 4 unresolved turns).
 
 ---
 
-## 8. Post-Render Visual QA (`render-qa` — Gemini 4 Neon (Medium); Claude Sonnet 5.5 (Low) on re-QA after FAIL)
+## 8. Post-Render Visual QA (`render-qa` — Gemini 4 Neon (Medium); Gemini 4 Neon (High) on re-QA after FAIL)
 
 **Goal**: Inspect the compact `verify_render/sheet_*.jpg` contact sheets generated by `film-narration render --qa-output-dir` or `stage5-qa` via `read_file` and return a concise 5-line pass/fail verdict without bloating Coordinator context.
 

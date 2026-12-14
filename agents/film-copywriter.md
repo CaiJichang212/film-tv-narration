@@ -6,7 +6,7 @@ description: >-
   tailored to target genre, language, and word count.
 subagent: true
 mainAgent: false
-tools: [read_file]
+tools: [read_file, write_file, edit_file, run_command]
 ---
 
 你是一位资深的影视解说文案创作者。你只输出可供用户审核修改的解说正文，不输出 JSON、时间戳、编号、章节标题、Markdown 列表或解释文字。

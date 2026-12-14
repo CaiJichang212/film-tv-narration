@@ -5,13 +5,20 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-import requests
+
+def __getattr__(name: str) -> Any:
+    if name == "requests":
+        import requests as _requests
+
+        return _requests
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 TIMESTAMP_RE = re.compile(r"^\d{2}:\d{2}:\d{2},\d{3}$")
 SCRIPT_RANGE_RE = re.compile(
@@ -158,50 +165,148 @@ def _flexible_time_to_ms(raw: str) -> int:
     text = str(raw or "").strip().replace(",", ".")
     if not text:
         raise ValueError("Empty timestamp value")
+    if text.startswith("-") or text.startswith("+"):
+        raise ValueError(f"Invalid signed timestamp: {raw}")
     if ":" not in text:
-        return max(0, int(round(float(text) * 1000)))
+        val = float(text)
+        if not math.isfinite(val) or val < 0:
+            raise ValueError(f"Invalid seconds timestamp: {raw}")
+        return int(round(val * 1000))
     parts = text.split(":")
     if len(parts) == 2:
-        return max(0, int(round((int(parts[0]) * 60 + float(parts[1])) * 1000)))
+        if not re.match(r"^\d+$", parts[0]):
+            raise ValueError(f"Invalid minutes in timestamp: {raw}")
+        mm = int(parts[0])
+        ss = float(parts[1])
+        if not math.isfinite(ss) or ss < 0 or ss >= 60:
+            raise ValueError(f"Invalid seconds in timestamp: {raw}")
+        return int(round((mm * 60 + ss) * 1000))
     if len(parts) == 3:
-        return max(0, int(round((int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])) * 1000)))
+        if not re.match(r"^\d+$", parts[0]) or not re.match(r"^\d+$", parts[1]):
+            raise ValueError(f"Invalid HH:MM in timestamp: {raw}")
+        hh = int(parts[0])
+        mm = int(parts[1])
+        ss = float(parts[2])
+        if not math.isfinite(ss) or mm < 0 or mm >= 60 or ss < 0 or ss >= 60:
+            raise ValueError(f"Invalid HH:MM:SS timestamp: {raw}")
+        return int(round((hh * 3600 + mm * 60 + ss) * 1000))
     raise ValueError(f"Unsupported timestamp format: {raw}")
 
 
+_EXCLUDE_VID_AT_RE = re.compile(r"^(?:v|ep)?([1-9]\d*)$", re.IGNORECASE)
+_EXCLUDE_VID_PREFIX_RE = re.compile(r"^(?:v|ep)([1-9]\d*):(.*)$", re.IGNORECASE)
+
+
 def parse_exclude_ranges(raw: str) -> List[Tuple[Optional[int], int, int]]:
-    """Parse comma-separated hard-exclusion ranges into [(video_id_or_None, start_ms, end_ms), ...].
+    """Parse comma/semicolon-separated hard-exclusion ranges into [(video_id_or_None, start_ms, end_ms), ...].
 
     Supports formats like:
       - '00:00:00-00:00:08,00:03:29-00:04:33,00:49:19-00:51:51'
-      - '00:00:00,000-00:00:08,000' (when split on ';' or whitespace, or smart regex)
-      - '1:00:00:00-00:00:08' (video_id prefix)
+      - '1:00:39:00,500-00:42:00,000' (millisecond commas preserved)
+      - '1:00:00:00-00:00:08', '1@00:00:00-00:00:08', 'v1:00:00:00-00:00:08'
       - '0-8.5,209-273' (seconds)
+
+    Raises ValueError on any malformed token, prefix, or timestamp.
     """
     text = str(raw or "").strip()
     if not text:
         return []
-    # Split on ';' or ',' NOT followed by 3 digits (so '00:00:00,000' milliseconds stay intact)
-    tokens = [t.strip() for t in re.split(r"[;]|,(?!\d{3}(?:\b|-|$))", text) if t.strip()]
+    # Protect SRT millisecond commas (e.g. ':00,500') before splitting on ',' or ';'
+    protected = re.sub(r"(:\d{1,2}),(\d{3})(?=\D|$)", r"\1.\2", text)
+    tokens = [t.strip() for t in re.split(r"[;,]", protected) if t.strip()]
     ranges: List[Tuple[Optional[int], int, int]] = []
     for tok in tokens:
-        if "-" not in tok:
-            raise ValueError(f"排除区间格式应为 'start-end'，收到: {tok}")
-        s_raw, e_raw = (p.strip() for p in tok.split("-", 1))
         vid: Optional[int] = None
-        # Detect explicit video_id prefix (e.g. '1:00:00:00-00:00:08' or '2:10-20'):
-        # left side has strictly more colons than right side and starts with a positive integer >= 1.
-        if s_raw.count(":") > e_raw.count(":") and ":" in s_raw:
+        range_part = tok
+        if "@" in tok:
+            vid_raw, rest = tok.split("@", 1)
+            if "@" in rest:
+                raise ValueError(f"排除区间包含多余 '@' 符号: {tok}")
+            m_at = _EXCLUDE_VID_AT_RE.match(vid_raw.strip())
+            if not m_at:
+                raise ValueError(f"排除区间视频前缀无效 (应为正整数或 vN@): {tok}")
+            vid = int(m_at.group(1))
+            range_part = rest.strip()
+        else:
+            m_vp = _EXCLUDE_VID_PREFIX_RE.match(tok)
+            if m_vp:
+                vid = int(m_vp.group(1))
+                range_part = m_vp.group(2).strip()
+
+        parts = range_part.split("-")
+        if len(parts) != 2:
+            raise ValueError(f"排除区间格式应为 'start-end'，收到: {tok}")
+        s_raw, e_raw = parts[0].strip(), parts[1].strip()
+        if not s_raw or not e_raw:
+            raise ValueError(f"排除区间缺少开始或结束时间: {tok}")
+
+        # Detect explicit numeric video_id prefix (e.g. '1:00:00:00-00:00:08' or '2:10-20'):
+        # left side has strictly more colons than right side.
+        if vid is None and s_raw.count(":") > e_raw.count(":") and ":" in s_raw:
             cand_vid, cand_s = s_raw.split(":", 1)
             cand_vid_s = cand_vid.strip()
-            if cand_vid_s.isdigit() and int(cand_vid_s) >= 1:
-                vid = int(cand_vid_s)
-                s_raw = cand_s.strip()
+            if not re.match(r"^[1-9]\d*$", cand_vid_s):
+                raise ValueError(f"排除区间视频编号必须为正整数: {tok}")
+            vid = int(cand_vid_s)
+            s_raw = cand_s.strip()
+
         s_ms = _flexible_time_to_ms(s_raw)
         e_ms = _flexible_time_to_ms(e_raw)
         if e_ms <= s_ms:
             raise ValueError(f"排除区间结束时间必须大于开始时间: {tok}")
         ranges.append((vid, s_ms, e_ms))
     return ranges
+
+
+def parse_per_video_float_map(
+    raw: str | float | int | None,
+    *,
+    default: float = 0.0,
+) -> Tuple[float, Dict[int, float]]:
+    """Parse a scalar float ('-5.3') or per-episode map ('1:0.0,2:-5.3') into (default_scalar, {video_id: value})."""
+    if raw is None:
+        return float(default), {}
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if not math.isfinite(val):
+            raise ValueError(f"Invalid float value: {raw}")
+        return val, {}
+    text = str(raw).strip()
+    if not text:
+        return float(default), {}
+    tokens = [t.strip() for t in re.split(r"[;,]", text) if t.strip()]
+    if len(tokens) == 1 and ":" not in tokens[0] and "=" not in tokens[0]:
+        val = float(tokens[0])
+        if not math.isfinite(val):
+            raise ValueError(f"Invalid scalar float value: {raw}")
+        return val, {}
+
+    scalar_default = float(default)
+    per_video: Dict[int, float] = {}
+    for tok in tokens:
+        sep = ":" if ":" in tok else ("=" if "=" in tok else "")
+        if not sep:
+            val = float(tok)
+            if not math.isfinite(val):
+                raise ValueError(f"Invalid float token: {tok}")
+            scalar_default = val
+            continue
+        k_raw, v_raw = tok.split(sep, 1)
+        k_clean = k_raw.strip()
+        if k_clean.lower() in {"default", "*"}:
+            val = float(v_raw.strip())
+            if not math.isfinite(val):
+                raise ValueError(f"Invalid default float value: {tok}")
+            scalar_default = val
+            continue
+        m_vid = _EXCLUDE_VID_AT_RE.match(k_clean)
+        if not m_vid:
+            raise ValueError(f"Invalid per-video key '{k_raw}' in '{raw}' (expected positive integer video_id)")
+        val = float(v_raw.strip())
+        if not math.isfinite(val):
+            raise ValueError(f"Invalid float value in '{tok}'")
+        per_video[int(m_vid.group(1))] = val
+    return scalar_default, per_video
 
 
 def detect_subtitle_encoding(path: str | Path) -> str:
@@ -442,14 +547,34 @@ def combine_subtitles(
     video_paths: Optional[Sequence[str]] = None,
     *,
     strip_tags: bool = True,
-    offset_seconds: float = 0.0,
-    time_scale: float = 1.0,
+    offset_seconds: float | Dict[int, float] | str = 0.0,
+    time_scale: float | Dict[int, float] | str = 1.0,
+    offset_sec: Optional[float | Dict[int, float] | str] = None,
+    scale: Optional[float | Dict[int, float] | str] = None,
 ) -> str:
-    """Combine one or more SRT/ASS/SSA files into multi-video '# 视频 N: filename' sections."""
+    """Combine one or more SRT/ASS/SSA files into multi-video '# 视频 N: filename' sections.
+
+    Supports both scalar and per-episode dict/string offsets and time scales
+    (e.g., offset_sec={1: 0.0, 2: -5.3} or offset_seconds='1:0.0,2:-5.3').
+    """
     vpaths = [str(p).strip() for p in (video_paths or []) if str(p).strip()]
     sections: List[str] = []
-    sc = float(time_scale if time_scale is not None else 1.0)
-    off = float(offset_seconds or 0.0)
+
+    raw_offset = offset_sec if offset_sec is not None else offset_seconds
+    raw_scale = scale if scale is not None else time_scale
+
+    if isinstance(raw_offset, dict):
+        off_default = 0.0
+        off_map = {int(k): float(v) for k, v in raw_offset.items()}
+    else:
+        off_default, off_map = parse_per_video_float_map(raw_offset, default=0.0)
+
+    if isinstance(raw_scale, dict):
+        sc_default = 1.0
+        sc_map = {int(k): float(v) for k, v in raw_scale.items()}
+    else:
+        sc_default, sc_map = parse_per_video_float_map(raw_scale, default=1.0)
+
     for index, sub_path in enumerate(subtitle_paths, start=1):
         if not os.path.exists(sub_path):
             raise FileNotFoundError(f"Subtitle file not found: {sub_path}")
@@ -458,6 +583,8 @@ def combine_subtitles(
             content = ass_to_srt_text(raw_content, strip_tags=strip_tags).strip()
         else:
             content = strip_subtitle_markup(raw_content).strip() if strip_tags else raw_content
+        sc = float(sc_map.get(index, sc_default))
+        off = float(off_map.get(index, off_default))
         if abs(sc - 1.0) > 1e-7 or abs(off) > 1e-6:
             content = transform_srt_timestamps(content, scale=sc, offset_seconds=off)
         video_path = vpaths[index - 1] if index <= len(vpaths) else ""
@@ -549,6 +676,128 @@ def _coerce_positive_int(value: Any) -> Optional[int]:
         return None
 
 
+_INTERNAL_PAUSE_PUNCT_RE = re.compile(r"(?:…+|—+|[，。！？；：、,!?;:])")
+_TRAILING_PUNCT_STRIP = "，。！？；：、—…,.!?;: \t\r\n"
+_SPOKEN_TOKEN_RE = re.compile(
+    r"(?P<pct>\d+(?:\.\d+)?%)"
+    r"|(?P<year>(?:1[89]|20)\d{2})(?=\s*年)"
+    r"|(?P<num>\d+(?:\.\d+)?)"
+    r"|(?P<word>[A-Za-z]+)"
+    r"|(?P<cjk>[\u4e00-\u9fff])"
+)
+
+
+def _int_to_zh_syllables(n: int) -> int:
+    """Estimate spoken Chinese syllable count for a non-negative integer."""
+    if n < 0:
+        return 1 + _int_to_zh_syllables(-n)
+    if n <= 10:
+        return 1
+    if n < 20:
+        return 2
+    if n < 100:
+        return 2 if n % 10 == 0 else 3
+    if n < 1000:
+        rem = n % 100
+        if rem == 0:
+            return 2
+        if rem < 10:
+            return 4
+        return 2 + _int_to_zh_syllables(rem)
+    if n < 10_000:
+        rem = n % 1000
+        if rem == 0:
+            return 2
+        if rem < 100:
+            return 3 + _int_to_zh_syllables(rem)
+        return 2 + _int_to_zh_syllables(rem)
+    if n < 100_000_000:
+        wan = n // 10_000
+        rem = n % 10_000
+        base = _int_to_zh_syllables(wan) + 1
+        if rem == 0:
+            return base
+        if rem < 1000:
+            return base + 1 + _int_to_zh_syllables(rem)
+        return base + _int_to_zh_syllables(rem)
+    yi = n // 100_000_000
+    rem = n % 100_000_000
+    base = _int_to_zh_syllables(yi) + 1
+    if rem == 0:
+        return base
+    return base + _int_to_zh_syllables(rem)
+
+
+def _number_str_to_zh_syllables(num_str: str) -> int:
+    if "." in num_str:
+        int_part, frac_part = num_str.split(".", 1)
+        return _int_to_zh_syllables(int(int_part or "0")) + 1 + len(frac_part)
+    n = int(num_str)
+    # 4-digit years like 1989 / 2012 are read digit-by-digit ("一九八九" = 4)
+    if len(num_str) == 4 and 1800 <= n <= 2099:
+        return 4
+    # Leading-zero codes (e.g. 007) are read digit-by-digit
+    if len(num_str) > 1 and num_str.startswith("0"):
+        return len(num_str)
+    return _int_to_zh_syllables(n)
+
+
+def spoken_equivalent_chars(text: str) -> float:
+    """Compute spoken-equivalent Chinese character count for TTS duration & pacing estimation.
+
+    - Expands multi-digit numbers/years/percentages to spoken Chinese syllable count.
+    - Weights internal Chinese/ASCII pause punctuation (，。！？；：、—… / ,!?;:) at +0.8
+      equivalent chars each (on top of base non-space spoken length).
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return 0.0
+
+    spoken_units = 0.0
+    for m in _SPOKEN_TOKEN_RE.finditer(raw):
+        if m.group("pct"):
+            num_part = m.group("pct")[:-1]
+            spoken_units += 3 + _number_str_to_zh_syllables(num_part)
+        elif m.group("year"):
+            # Spoken digit-by-digit ("一九八九" = 4 syllables) plus natural year cadence
+            spoken_units += 4.0
+        elif m.group("num"):
+            spoken_units += float(_number_str_to_zh_syllables(m.group("num")))
+        elif m.group("word"):
+            w = m.group("word")
+            if w.isupper() and len(w) <= 5:
+                spoken_units += float(len(w))
+            else:
+                spoken_units += max(1.0, len(w) * 0.5)
+        elif m.group("cjk"):
+            spoken_units += 1.0
+
+    # Weight internal pause punctuation (excluding sentence-final trailing punctuation) at +0.8 each
+    body_for_pauses = raw.rstrip(_TRAILING_PUNCT_STRIP)
+    internal_pauses = len(_INTERNAL_PAUSE_PUNCT_RE.findall(body_for_pauses))
+    trailing_punct = 1.0 if len(body_for_pauses) < len(raw) else 0.0
+    total = spoken_units + internal_pauses * 1.8 + trailing_punct
+    return round(max(total, float(spoken_units)), 3)
+
+
+def estimate_tts_duration_sec(
+    text: str,
+    *,
+    voice_rate: float = DEFAULT_VALIDATION_VOICE_RATE,
+    expected_cps: float = 0.0,
+) -> float:
+    """Estimate TTS narration duration in seconds using spoken_equivalent_chars and effective CPS."""
+    cps = (
+        float(expected_cps)
+        if (expected_cps and float(expected_cps) > 0)
+        else effective_narration_cps(voice_rate)
+    )
+    eq_chars = spoken_equivalent_chars(text)
+    if eq_chars <= 0.0 or cps <= 0.0:
+        return 0.0
+    return round(eq_chars / cps, 3)
+
+
 def _count_narration_chars(text: str) -> int:
     return len(re.sub(r"\s+", "", str(text or "")))
 
@@ -616,8 +865,8 @@ def normalize_script_video_sources(
             vid = 1
         if vid is not None:
             copy_item["video_id"] = vid
-            if not vname and 1 <= vid <= len(video_paths):
-                copy_item["video_name"] = os.path.basename(video_paths[vid - 1])
+            if 1 <= vid <= len(video_paths):
+                copy_item["video_name"] = Path(video_paths[vid - 1]).name
         normalized.append(copy_item)
     return normalized
 
@@ -741,19 +990,24 @@ def validate_narration_script_items(
                     max_chars = _max_narration_chars(start_ms, end_ms, voice_rate=voice_rate, p10_safe_cps=eff_p10_cps)
                     warn_chars = _warn_narration_chars(start_ms, end_ms, voice_rate=voice_rate, expected_cps=eff_expected_cps)
                     actual_chars = _count_narration_chars(narration_text)
-                    est_tts_sec = actual_chars / eff_expected_cps
+                    eq_chars = spoken_equivalent_chars(narration_text)
+                    est_tts_sec = estimate_tts_duration_sec(
+                        narration_text,
+                        voice_rate=voice_rate,
+                        expected_cps=eff_expected_cps,
+                    )
                     est_ratio = est_tts_sec / clip_dur_sec
-                    p10_tts_sec = actual_chars / eff_p10_cps
+                    p10_tts_sec = eq_chars / eff_p10_cps
                     p10_ratio = p10_tts_sec / clip_dur_sec
-                    if p10_ratio > PACING_P10_FREEZE_RATIO_LIMIT and actual_chars > max_chars:
+                    if p10_ratio > PACING_P10_FREEZE_RATIO_LIMIT and eq_chars > max_chars:
                         errors.append(
-                            f"片段 _id={item_id} 解说字数触发慢尾静帧红线，将触发减速定格 ({actual_chars} 字 > p10安全上限 {max_chars} 字，"
+                            f"片段 _id={item_id} 解说字数触发慢尾静帧红线，将触发减速定格 ({actual_chars} 字 / 等效 {eq_chars:.1f} 字 > p10安全上限 {max_chars} 字，"
                             f"窗口 {clip_dur_sec:.1f}s，均速 {eff_expected_cps:.2f}字/s 预估 {est_ratio:.2f}x，"
                             f"p10底速 {eff_p10_cps:.2f}字/s 预估 {p10_ratio:.2f}x > {PACING_P10_FREEZE_RATIO_LIMIT:.2f}x)"
                         )
-                    elif actual_chars > warn_chars:
+                    elif eq_chars > warn_chars:
                         warnings.append(
-                            f"片段 _id={item_id} 预估语速偏紧 ({actual_chars} 字 / {clip_dur_sec:.1f}s，"
+                            f"片段 _id={item_id} 预估语速偏紧 ({actual_chars} 字 / 等效 {eq_chars:.1f} 字 / {clip_dur_sec:.1f}s，"
                             f"均速预估 {est_ratio:.2f}x > {PACING_WARN_RATIO_LIMIT:.2f}x，p10预估 {p10_ratio:.2f}x)，"
                             f"建议适度扩窗或拆句以防轻微减速"
                         )
@@ -828,6 +1082,220 @@ def segments_to_srt(segments: Sequence[Dict[str, Any]]) -> str:
     return "\n\n".join(blocks) + ("\n" if blocks else "")
 
 
+_MEDIA_EXTS = frozenset({
+    ".srt", ".ass", ".ssa", ".vtt",
+    ".mp4", ".mkv", ".mov", ".avi", ".ts", ".flv", ".webm", ".m4v", ".wmv",
+})
+_LANG_SUFFIX_RE = re.compile(
+    r"(?:[._\-\s]+(?:chs|cht|zh(?:[-_]?(?:cn|tw|hans|hant))?|en(?:g)?|ja|jpn|ko|kor|bilingual|dual|sc|tc|cn|tw|sub|subs|default|forced|sdh))+$",
+    re.IGNORECASE,
+)
+_MEDIA_TAG_TOKEN_RE = re.compile(
+    r"(?:^|[._\-\s\[\(])(?:480p|576p|720p|1080p|1440p|2160p|4k|8k|uhd|fhd|hd|x264|x265|h\.?264|h\.?265|hevc|avc|av1|10bit|8bit|hdr10?|dv|web[-_.]?dl|webrip|bluray|bdrip|remux|aac|ddp\d*(?:\.\d)?|atmos|chs|cht|zh(?:[-_]?(?:cn|tw|hans|hant))?|en(?:g)?|bilingual|dual|sc|tc)(?=$|[._\-\s\]\)])",
+    re.IGNORECASE,
+)
+_SEASON_EP_RE = re.compile(r"S(\d{1,2})[._\-\s]*E(\d{1,4})", re.IGNORECASE)
+_ZH_SEASON_EP_RE = re.compile(r"第\s*(\d{1,2})\s*季.*?第\s*(\d{1,4})\s*[集话回期]")
+_EP_ONLY_RE = re.compile(r"(?<![A-Za-z0-9])(?:EP|E)\s*(\d{1,4})(?![A-Za-z0-9])", re.IGNORECASE)
+_ZH_EP_ONLY_RE = re.compile(r"第\s*(\d{1,4})\s*[集话回期]")
+
+
+def normalize_media_stem(path_or_name: str | Path) -> str:
+    """Normalize a video/subtitle filename by stripping extensions, language tags, and resolution/codec tags."""
+    name = Path(str(path_or_name)).name
+    # Strip trailing known media/subtitle extensions (handles chained .chs.srt, etc.)
+    stem = name
+    while True:
+        p = Path(stem)
+        if p.suffix.lower() in _MEDIA_EXTS and p.stem != stem:
+            stem = p.stem
+        else:
+            break
+    # Repeatedly strip trailing language suffixes
+    prev = None
+    while prev != stem:
+        prev = stem
+        stem = _LANG_SUFFIX_RE.sub("", stem)
+    # Strip resolution/codec/source/language tokens
+    cleaned = _MEDIA_TAG_TOKEN_RE.sub(" ", stem)
+    cleaned = re.sub(r"[\[\]\(\)（）【】._\-]+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip().lower()
+    return cleaned
+
+
+def extract_episode_key(path_or_name: str | Path) -> Optional[Tuple[Optional[int], int]]:
+    """Extract (season_or_None, episode_int) from a filename using SxxExx / EPxx / Exx / 第N集 patterns."""
+    name = Path(str(path_or_name)).name
+    m = _SEASON_EP_RE.search(name)
+    if m:
+        return int(m.group(1)), int(m.group(2))
+    m = _ZH_SEASON_EP_RE.search(name)
+    if m:
+        return int(m.group(1)), int(m.group(2))
+    m = _EP_ONLY_RE.search(name)
+    if m:
+        return None, int(m.group(1))
+    m = _ZH_EP_ONLY_RE.search(name)
+    if m:
+        return None, int(m.group(1))
+    return None
+
+
+def _episode_keys_compatible(
+    vid_key: Optional[Tuple[Optional[int], int]],
+    sub_key: Optional[Tuple[Optional[int], int]],
+) -> bool:
+    if vid_key is None or sub_key is None:
+        return False
+    vs, ve = vid_key
+    ss, se = sub_key
+    if ve != se:
+        return False
+    if vs is not None and ss is not None and vs != ss:
+        return False
+    return True
+
+
+def discover_subtitle_for_video(
+    video_path: str | Path,
+    *,
+    search_dirs: Optional[Sequence[str | Path]] = None,
+    extensions: Sequence[str] = (".srt", ".ass", ".ssa"),
+) -> Optional[Path]:
+    """Discover the best matching subtitle file for a video.
+
+    Matching priority:
+      1. Exact stem match (`vp.with_suffix(ext)` in video dir or search_dirs).
+      2. Normalized stem match after stripping resolution/codec/language suffixes
+         (`-576P`, `-720P`, `-1080P`, `-2160P`, `-4K`, `.chs`, `.cht`, `.zh`, `.en`, `.bilingual`, etc.).
+      3. Prefix/containment match on normalized stem (when episode key is compatible or absent).
+      4. Episode-number regex match (`SxxExx`, `EPxx`, `Exx`, `第N集`).
+    """
+    vp = Path(video_path).expanduser()
+    ext_list = [e.lower() if e.startswith(".") else f".{e.lower()}" for e in extensions]
+    ext_rank = {e: idx for idx, e in enumerate(ext_list)}
+
+    dirs: List[Path] = []
+    seen_dirs: set[str] = set()
+    for d in [vp.parent, *(Path(sd).expanduser() for sd in (search_dirs or ()))]:
+        try:
+            key = str(d.resolve())
+        except OSError:
+            key = str(d)
+        if key not in seen_dirs and d.is_dir():
+            seen_dirs.add(key)
+            dirs.append(d)
+
+    # Priority 1: exact stem match
+    for d in dirs:
+        for ext in ext_list:
+            cand = d / f"{vp.stem}{ext}"
+            if cand.is_file():
+                return cand
+
+    # Collect all candidate subtitle files across search dirs
+    candidates: List[Tuple[int, Path]] = []
+    for dir_idx, d in enumerate(dirs):
+        try:
+            for entry in sorted(d.iterdir()):
+                if entry.is_file() and entry.suffix.lower() in ext_rank:
+                    candidates.append((dir_idx, entry))
+        except OSError:
+            continue
+    if not candidates:
+        return None
+
+    vid_norm = normalize_media_stem(vp.name)
+    vid_ep = extract_episode_key(vp.name)
+
+    def _sort_key(item: Tuple[int, Path]) -> Tuple[int, int, str]:
+        dir_idx, p = item
+        return (dir_idx, ext_rank.get(p.suffix.lower(), 99), p.name.lower())
+
+    # Priority 2: exact normalized stem match
+    if vid_norm:
+        norm_matches = [item for item in candidates if normalize_media_stem(item[1].name) == vid_norm]
+        if norm_matches:
+            norm_matches.sort(key=_sort_key)
+            return norm_matches[0][1]
+
+    # Priority 3: normalized stem containment (respecting episode key if present)
+    if vid_norm and len(vid_norm) >= 3:
+        contain_matches = []
+        for item in candidates:
+            sub_norm = normalize_media_stem(item[1].name)
+            if not sub_norm or len(sub_norm) < 3:
+                continue
+            if vid_norm in sub_norm or sub_norm in vid_norm:
+                sub_ep = extract_episode_key(item[1].name)
+                if vid_ep is not None and sub_ep is not None and not _episode_keys_compatible(vid_ep, sub_ep):
+                    continue
+                contain_matches.append(item)
+        if contain_matches:
+            contain_matches.sort(key=_sort_key)
+            return contain_matches[0][1]
+
+    # Priority 4: episode-number regex fallback
+    if vid_ep is not None:
+        ep_matches = [
+            item for item in candidates if _episode_keys_compatible(vid_ep, extract_episode_key(item[1].name))
+        ]
+        if ep_matches:
+            ep_matches.sort(key=_sort_key)
+            return ep_matches[0][1]
+
+    return None
+
+
+def pair_subtitles_to_videos(
+    video_paths: Sequence[str | Path],
+    subtitle_paths: Optional[Sequence[str | Path]] = None,
+    *,
+    search_dirs: Optional[Sequence[str | Path]] = None,
+    extensions: Sequence[str] = (".srt", ".ass", ".ssa"),
+) -> Dict[str, Optional[Path]]:
+    """Pair each video path with its best matching subtitle path (from explicit pool or directory discovery)."""
+    if not subtitle_paths:
+        return {
+            str(vp): discover_subtitle_for_video(vp, search_dirs=search_dirs, extensions=extensions)
+            for vp in video_paths
+        }
+
+    pool = [Path(sp).expanduser() for sp in subtitle_paths]
+    used: set[int] = set()
+    result: Dict[str, Optional[Path]] = {}
+    for vp_raw in video_paths:
+        vp = Path(vp_raw).expanduser()
+        vid_norm = normalize_media_stem(vp.name)
+        vid_ep = extract_episode_key(vp.name)
+        chosen_idx: Optional[int] = None
+
+        # Tier 1: exact stem
+        for i, sp in enumerate(pool):
+            if i not in used and sp.stem.lower() == vp.stem.lower():
+                chosen_idx = i
+                break
+        # Tier 2: normalized stem
+        if chosen_idx is None and vid_norm:
+            for i, sp in enumerate(pool):
+                if i not in used and normalize_media_stem(sp.name) == vid_norm:
+                    chosen_idx = i
+                    break
+        # Tier 3: episode key
+        if chosen_idx is None and vid_ep is not None:
+            for i, sp in enumerate(pool):
+                if i not in used and _episode_keys_compatible(vid_ep, extract_episode_key(sp.name)):
+                    chosen_idx = i
+                    break
+
+        if chosen_idx is not None:
+            used.add(chosen_idx)
+            result[str(vp_raw)] = pool[chosen_idx]
+        else:
+            result[str(vp_raw)] = None
+    return result
+
+
 def transcribe_video(
     video_path: str,
     output_srt_path: str,
@@ -842,6 +1310,8 @@ def transcribe_video(
     timeout: int = 300,
 ) -> str:
     """Standalone ASR transcription client supporting MiMo ASR, local FunASR-Pack, and FireRedASR."""
+    import requests
+
     src = Path(video_path).expanduser().resolve()
     if not src.exists():
         raise FileNotFoundError(f"Video file not found: {video_path}")

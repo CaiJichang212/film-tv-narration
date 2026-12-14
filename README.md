@@ -2,10 +2,10 @@
   <img src="assets/logo.svg" alt="NarratoAI Film & TV Narration Logo" width="108" />
   <h1>NarratoAI Film &amp; TV Narration</h1>
   <p>
-    <strong>面向 Antigravity 的全独立端到端影视解说插件 · 零主仓库依赖 · 跨模型异构视觉质检 · 纯 FFmpeg 工业级管线</strong>
+    <strong>面向 Antigravity 的全独立端到端影视解说插件 · 零主仓库依赖 · Gemini 4 全链路多模态视觉质检 · 纯 FFmpeg 工业级管线</strong>
   </p>
   <p>
-    <em>Standalone End-to-End Film &amp; TV Narration Plugin for Antigravity — Packaging-First, Cross-Model Visual QA (Gemini 4 + Claude Sonnet 5.5), and Pure FFmpeg Pipelines.</em>
+    <em>Standalone End-to-End Film &amp; TV Narration Plugin for Antigravity — Packaging-First, Gemini 4 Visual QA, and Pure FFmpeg Pipelines.</em>
   </p>
 
   <p>
@@ -13,13 +13,13 @@
   </p>
 
   <p>
-    <a href="https://github.com/CaiJichang212/film-tv-narration/releases"><img src="https://img.shields.io/badge/Version-v2.11.0-blue?style=flat-square" alt="Version v2.11.0" /></a>
+    <a href="https://github.com/CaiJichang212/film-tv-narration/releases"><img src="https://img.shields.io/badge/Version-v2.12.0-blue?style=flat-square" alt="Version v2.12.0" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-orange?style=flat-square" alt="License: PolyForm Noncommercial 1.0.0" /></a>
     <a href="https://github.com/CaiJichang212/film-tv-narration/stargazers"><img src="https://img.shields.io/github/stars/CaiJichang212/film-tv-narration?style=flat-square&logo=github" alt="GitHub Stars" /></a>
     <a href="https://github.com/CaiJichang212/film-tv-narration/network/members"><img src="https://img.shields.io/github/forks/CaiJichang212/film-tv-narration?style=flat-square&logo=git" alt="GitHub Forks" /></a>
     <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" />
     <img src="https://img.shields.io/badge/Engine-Pure%20FFmpeg-007808?style=flat-square&logo=ffmpeg&logoColor=white" alt="Pure FFmpeg" />
-    <img src="https://img.shields.io/badge/Routing-Gemini%204%20%2B%20Claude%20Sonnet%205.5-8A2BE2?style=flat-square" alt="Hybrid Cross-Model Routing" />
+    <img src="https://img.shields.io/badge/Routing-Gemini%204%20Only-8A2BE2?style=flat-square" alt="Gemini 4 Task Routing" />
   </p>
 
   <p>
@@ -40,7 +40,7 @@
 ## ✨ 核心特性
 
 - **🎬 100% 独立轻量媒体引擎**：内置纯 Python + `ffmpeg`/`ffprobe` 媒体管线（探针、零漂移高速联系表抽帧、关键帧场景转场检测、字幕合成与校准、MiMo/FunASR/FireRedASR 转写、确定性脚本校验、并发剪辑混音、按需启用的 4K 双语硬字幕遮罩 [默认不覆盖原字幕，开启时 `OST=1` 默认跳过]、单遍并发烧录字幕、剪映草稿导出），自带 `pyproject.toml` 与 `uv.lock`，**零依赖 NarratoAI 主仓库**。
-- **🧠 固定高性价比跨模型路由（Gemini 4 生成/基线 + Claude Sonnet 5.5 异构视觉评审）**：原生调用 Antigravity 模型与内置 `search_web`（无需外部 LLM Key 或 Tavily Key），默认不调用昂贵的 `Claude Sonnet 5.5 (High)`、`Gemini 4 Carbon` 与 `Claude Opus 5.5`；轻度基线与首轮复检使用 `Gemini 4 Neon (Medium)`，核心视觉评审（Cross-Model Judge）使用 `Claude Sonnet 5.5` 按分片难度自动切换 `Low / Medium` 思考等级，在消除单模型盲区的同时大幅节省 Claude Token 开销。
+- **🧠 固定高性价比 Gemini 4 全链路路由（默认不使用 Claude 模型）**：原生调用 Antigravity Gemini 4 系列模型与内置 `search_web`（无需外部 LLM Key 或 Tavily Key），默认不调用任何 Claude 模型（`Claude Sonnet 5.5`、`Claude Opus 5.5`）及 `Gemini 4 Carbon`；视觉基线、标注提取、常规视觉质检与首轮复检默认使用 `Gemini 4 Neon (Medium)`，高难度分片与异常复检由 `slice-verify` / `plan-recheck` 自动升级为 `Gemini 4 Neon (High)`，零 Claude 额度消耗。
 - **🎯 Packaging-First 包装前置（Stage 2.5）**：在动笔写解说词之前，先锁定高 CTR、反标题党的标题、封面短字与构图底帧、剧透红线及前 15 秒开篇钩子（`lint-packaging` 确定性评分），并在文案阶段通过 `audit-copy --packaging` 校验开篇兑现度，避免返工。
 - **⏱️ 全片级字幕同步体检与帧率漂移校准（v2.4）**：基于 300–3000 Hz 语音频段包络 + 纯 stdlib FFT，快速批量检测 `UTF-16/GBK` 编码、全局偏移、`24 ↔ 23.976 fps`（`1.001x`）线性帧率漂移及平台删减跳变（`audit-subtitles` / `calibrate-subtitles --auto --verify`），自动无损备份并完整保留 `.ass/.ssa` 样式特效。
 - **👁️ 渲染前 + 渲染后双视觉门禁闭环**：
@@ -82,18 +82,18 @@ flowchart LR
 | **解说文案创作** | `copywriter` | `Gemini 4 Neon` | `High` | 高完播率叙事节奏、钩子兑现与文学表达 |
 | **分片打点与匹配** | `sm-part-1..4` | `Gemini 4 Neon` | `Medium` | 场景切点对齐、时间戳精准匹配、原声比控制 |
 | **脚本校验修复** | `script-repairer` | `Gemini 4 Hydrogen` / `Neon` | `Medium` → `High` | Round 1 快速修复 JSON/节奏；Round 2–3 升级重排 |
-| **Stage 1 视觉基线** | `vc-boundary` / `vc-overview-*` | `Gemini 4 Neon` | `Medium` | 片头片尾/广告边界、硬字幕状态与偏移、全片概览（零 Claude 额度开销） |
-| **标注截图细节提取** | `vc-annotate-*` | `Claude Sonnet 5.5` | `Low` | 道具、屏幕文字、关键动作与人物对应关系提取 |
-| **Stage 4B 全量核验** | `vf-check-*` | `Claude Sonnet 5.5` | `Low`（自动升 `Medium`） | 跨模型画面-解说语义核验、首帧优先级、非剧情泄漏检测 |
-| **Stage 4C 错配精修** | `vf-fix-*` | `Claude Sonnet 5.5` | `Low`（自动升 `Medium`） | `0.5s/0.75s/1.5s` 微窗多约束求解与 `replace_with` 拆分 |
-| **补丁复检 / 成片质检** | `vf-recheck-final` / `render-qa` | `Gemini 4 Neon`（异常升 `Claude Sonnet 5.5`） | `Medium`（异常升 `Claude Low`） | 零历史独立复核修改片段与最终渲染成片 4 项视觉指标 |
+| **Stage 1 视觉基线** | `vc-boundary` / `vc-overview-*` | `Gemini 4 Neon` | `Medium` | 片头片尾/广告边界、硬字幕状态与偏移、全片概览 |
+| **标注截图细节提取** | `vc-annotate-*` | `Gemini 4 Neon` | `Medium` | 道具、屏幕文字、关键动作与人物对应关系提取 |
+| **Stage 4B 全量核验** | `vf-check-*` | `Gemini 4 Neon` | `Medium`（自动升 `High`） | 零历史独立画面-解说语义核验、首帧优先级、非剧情泄漏检测 |
+| **Stage 4C 错配精修** | `vf-fix-*` | `Gemini 4 Neon` | `Medium`（自动升 `High`） | `0.5s/0.75s/1.5s` 微窗多约束求解与 `replace_with` 拆分 |
+| **补丁复检 / 成片质检** | `vf-recheck-final` / `render-qa` | `Gemini 4 Neon` | `Medium`（异常升 `High`） | 零历史独立复核修改片段与最终渲染成片 4 项视觉指标 |
 
 <details>
-<summary><strong>点击查看：Claude Sonnet 5.5 难度自适应升级规则（slice-verify / plan-recheck）</strong></summary>
+<summary><strong>点击查看：Gemini 4 Neon 难度自适应升级规则（slice-verify / plan-recheck）</strong></summary>
 
-- **Stage 4B (`slice-verify`) 自动升级为 `Medium`**（标准分片默认 `Low`）：分片内存在高频闪回/非线性跳转（`non_monotonic_jumps >= 3`）或短镜头密集（`short_ost0_ratio >= 0.35` 且 `< 2.5s` 片段 `>= 5`）。
-- **Stage 4C (`plan-recheck`) 自动升级为 `Medium`**（标准分片默认 `Low`）：分片包含 `0.5s` 超密采样窗、跨幕 Hook / `--custom-window`、`>= 3` 连续错配聚类、多邻接片段协同平移（`adjustable_neighbors >= 2`），或进入 Round 2+ 复修。
-- **限流与成本保护**：若触发 `429` 或配额限制，遵循预设阶梯安全降级（`Claude Sonnet 5.5 (Medium)` → `Low` → `Gemini 4 Neon (Medium/Low)`），绝不静默升级至昂贵档位。
+- **Stage 4B (`slice-verify`) 自动升级为 `High`**（标准分片默认 `Medium`）：分片内存在高频闪回/非线性跳转（`non_monotonic_jumps >= 3`）或短镜头密集（`short_ost0_ratio >= 0.35` 且 `< 2.5s` 片段 `>= 5`）。
+- **Stage 4C (`plan-recheck`) 自动升级为 `High`**（标准分片默认 `Medium`）：分片包含 `0.5s` 超密采样窗、跨幕 Hook / `--custom-window`、`>= 3` 连续错配聚类、多邻接片段协同平移（`adjustable_neighbors >= 2`），或进入 Round 2+ 复修。
+- **限流与成本保护**：若触发 `429` 或配额限制，遵循 Gemini 4 预设阶梯安全降级（`Gemini 4 Neon (High)` → `Gemini 4 Neon (Medium)` → `Gemini 4 Hydrogen (High/Medium)`），绝不静默切换至 Claude 模型或昂贵档位。
 
 </details>
 
@@ -197,7 +197,7 @@ film-narration test-tts --text "试听测试" --output /tmp/preview.mp3
 
 ```text
 narratoai-film-narration/
-├── plugin.json                         # Antigravity 插件清单（v2.11.0）
+├── plugin.json                         # Antigravity 插件清单（v2.12.0）
 ├── pyproject.toml & uv.lock            # 独立 Python 3.11+ 依赖定义
 ├── bin/film-narration                  # 短前缀 CLI 启动器
 ├── assets/logo.svg                     # 插件矢量图标
@@ -223,6 +223,7 @@ narratoai-film-narration/
 
 | 版本 | 核心里程碑 |
 | :--- | :--- |
+| **`v2.12`** | **Swarm 零抖动收敛与渲染硬门禁**：引入两阶段 `swarm_wait` 铁律、末位单调 `seq` 屏障（`[shard-done]` → 单次 `@coordinator [batch-done]`）与批次级 `monitor` 生命周期（Phase B `< 18` 轮，CP2 `>120` 片段/`>80k` 上下文自动强提示 `phase_b_handoff.md`）；确立 `render-qa: FAIL` 硬重渲门禁（自动切换 `--auto-bottom-bar` 92% 顶对齐 + `86px` 黑底条复用 `.tts_cache` ~30s 极速重渲）；放开片尾无对白高潮镜头时间戳、`broll_catalog.json` 世界观画面检索、`[COPY_HALLUCINATION]` 防无限寻窗标签，以及 `vf-fix` 60s 看门狗与严格沙盒工具白名单。 |
 | **`v2.11`** | **Claude 跨模型路由全线降档省额**：将全线 `Claude Sonnet 5.5` 思考等级统一退化 1 档（`High → Medium`、`Medium → Low`、原 `Low` 轻度基线/首轮复检退化为 `Gemini 4 Neon (Medium)`），`slice-verify` / `plan-recheck` 默认推荐 `Low` 并按需升级至 `Medium`，保留核心异构视觉评审能力的同时显著降低 Claude Token 额度开销。 |
 | **`v2.10`** | **默认原字幕保护与全链路对齐**：确立**默认不覆盖视频原字幕**策略（`--subtitle-mask` 默认关闭，仅在用户明确要求时开启，并新增 `--no-subtitle-mask-all` 清除项）；`split-episode` 只读字幕缓冲升级至 `±45s`、`plan-recheck` 支持超限波次建议（`recommended_waves`），并完成全线 CLI/文档同步。 |
 | **`v2.6`–`v2.9`** | **全链路提速与零审批工具体系**：Stage 1 关键帧级高速转场检测与片尾留白锚点（`v2.6`）；Stage 4 确定性门禁、`p10` 最短时长对齐与 VF 防误报解析（`v2.7`）；Stage 4B/4C/5 零漂移高速联系表抽帧、4K 双语字幕遮罩（`OST=1` 默认跳过）与 `--tts-cache-dir auto` 内容寻址容错缓存（`v2.8`）；Tier-1 `_worker_tools.py` 沙盒零审批工具集、Phase B 交接覆盖与 Swarm 防死锁协议（`v2.9`）。 |

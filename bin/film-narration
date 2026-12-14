@@ -8,4 +8,19 @@ while [ -L "$SOURCE" ]; do
 done
 SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" >/dev/null 2>&1 && pwd)"
 PLUGIN_DIR="$(dirname "$SCRIPT_DIR")"
-exec "$PLUGIN_DIR/.venv/bin/python" "$PLUGIN_DIR/skills/film-tv-narration/scripts/film_narration_cli.py" "$@"
+CLI_SCRIPT="$PLUGIN_DIR/skills/film-tv-narration/scripts/film_narration_cli.py"
+
+if [ -x "$PLUGIN_DIR/.venv/bin/python" ] && "$PLUGIN_DIR/.venv/bin/python" -c "pass" >/dev/null 2>&1; then
+  exec "$PLUGIN_DIR/.venv/bin/python" "$CLI_SCRIPT" "$@"
+fi
+
+EXTRA_PY_PATHS=""
+for sp in "$PLUGIN_DIR"/.venv/lib/python*/site-packages; do
+  if [ -d "$sp" ]; then
+    EXTRA_PY_PATHS="${EXTRA_PY_PATHS:+${EXTRA_PY_PATHS}:}${sp}"
+  fi
+done
+if [ -n "$EXTRA_PY_PATHS" ]; then
+  export PYTHONPATH="${EXTRA_PY_PATHS}${PYTHONPATH:+:${PYTHONPATH}}"
+fi
+exec python3 "$CLI_SCRIPT" "$@"

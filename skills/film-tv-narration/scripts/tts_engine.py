@@ -9,38 +9,58 @@ import asyncio
 import base64
 import random
 import subprocess
+import sys
 import threading
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, TypeVar
 
-import requests
-
 _T = TypeVar("_T")
 _THREAD_LOCAL = threading.local()
-_ORIG_REQUESTS_POST = requests.post
-_ORIG_REQUESTS_GET = requests.get
+_ORIG_REQUESTS_POST: Any = None
+_ORIG_REQUESTS_GET: Any = None
 
 
-def _get_http_session() -> requests.Session:
+def _get_requests() -> Any:
+    """Lazy-import requests on first network call while preserving monkeypatch detection."""
+    global _ORIG_REQUESTS_POST, _ORIG_REQUESTS_GET
+    import requests as _requests
+
+    if _ORIG_REQUESTS_POST is None:
+        _ORIG_REQUESTS_POST = _requests.post
+    if _ORIG_REQUESTS_GET is None:
+        _ORIG_REQUESTS_GET = _requests.get
+    return _requests
+
+
+def __getattr__(name: str) -> Any:
+    if name == "requests":
+        return _get_requests()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _get_http_session() -> Any:
     """Return a per-thread reusable requests.Session for connection pooling across TTS clips."""
     sess = getattr(_THREAD_LOCAL, "http_session", None)
     if sess is None:
-        sess = requests.Session()
+        req = _get_requests()
+        sess = req.Session()
         _THREAD_LOCAL.http_session = sess
     return sess
 
 
-def _http_post(url: str, **kwargs: Any) -> requests.Response:
-    if requests.post is not _ORIG_REQUESTS_POST:
-        return requests.post(url, **kwargs)
+def _http_post(url: str, **kwargs: Any) -> Any:
+    req = _get_requests()
+    if req.post is not _ORIG_REQUESTS_POST:
+        return req.post(url, **kwargs)
     return _get_http_session().post(url, **kwargs)
 
 
-def _http_get(url: str, **kwargs: Any) -> requests.Response:
-    if requests.get is not _ORIG_REQUESTS_GET:
-        return requests.get(url, **kwargs)
+def _http_get(url: str, **kwargs: Any) -> Any:
+    req = _get_requests()
+    if req.get is not _ORIG_REQUESTS_GET:
+        return req.get(url, **kwargs)
     return _get_http_session().get(url, **kwargs)
 
 
@@ -57,16 +77,20 @@ def _retry_tts(
             return fn()
         except (ValueError, FileNotFoundError):
             raise
-        except requests.HTTPError as exc:
-            status = exc.response.status_code if exc.response is not None else 0
-            if 400 <= status < 500 and status not in {408, 429}:
-                raise
-            last_exc = exc
         except Exception as exc:
-            msg = str(exc)
-            if isinstance(exc, RuntimeError) and ("requires '" in msg or "is missing" in msg):
-                raise
-            last_exc = exc
+            req_mod = sys.modules.get("requests")
+            http_err_cls = getattr(req_mod, "HTTPError", None) if req_mod is not None else None
+            if http_err_cls is not None and isinstance(exc, http_err_cls):
+                resp = getattr(exc, "response", None)
+                status = resp.status_code if resp is not None else 0
+                if 400 <= status < 500 and status not in {408, 429}:
+                    raise
+                last_exc = exc
+            else:
+                msg = str(exc)
+                if isinstance(exc, RuntimeError) and ("requires '" in msg or "is missing" in msg):
+                    raise
+                last_exc = exc
         if attempt + 1 < max_attempts:
             delay = min(16.0, float(base_delay) * (2**attempt) + random.uniform(0.0, 0.35))
             time.sleep(delay)

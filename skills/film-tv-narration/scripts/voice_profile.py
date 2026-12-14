@@ -17,8 +17,6 @@ try:
 except ModuleNotFoundError:  # pragma: no cover
     import tomli as tomllib  # type: ignore
 
-import tomli_w
-
 SCRIPT_DIR = Path(__file__).resolve().parent
 PLUGIN_ROOT = SCRIPT_DIR.parents[2]
 PLUGIN_MIMO_ENV_PATH = PLUGIN_ROOT / "config" / "mimo_tts.env"
@@ -384,11 +382,77 @@ def load_voice_profile(
     return profile
 
 
+def _format_toml_key(key: str) -> str:
+    if re.match(r"^[A-Za-z0-9_-]+$", key):
+        return key
+    escaped = key.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _format_toml_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return repr(value)
+    if isinstance(value, str):
+        escaped = (
+            value.replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("\b", "\\b")
+            .replace("\t", "\\t")
+            .replace("\n", "\\n")
+            .replace("\f", "\\f")
+            .replace("\r", "\\r")
+        )
+        return f'"{escaped}"'
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_format_toml_value(v) for v in value) + "]"
+    if isinstance(value, dict):
+        items = ", ".join(f"{_format_toml_key(str(k))} = {_format_toml_value(v)}" for k, v in value.items() if v is not None)
+        return "{ " + items + " }"
+    return _format_toml_value(str(value))
+
+
+def _dump_toml_stdlib(data: Dict[str, Any]) -> str:
+    """Pure-stdlib TOML serializer fallback when tomli_w is unavailable."""
+    lines: List[str] = []
+
+    def _emit_table(table: Dict[str, Any], prefix: Tuple[str, ...] = ()) -> None:
+        scalar_items: List[Tuple[str, Any]] = []
+        nested_items: List[Tuple[str, Dict[str, Any]]] = []
+        for k, v in table.items():
+            if v is None:
+                continue
+            if isinstance(v, dict):
+                nested_items.append((str(k), v))
+            else:
+                scalar_items.append((str(k), v))
+        if prefix and (scalar_items or not nested_items):
+            header = ".".join(_format_toml_key(p) for p in prefix)
+            if lines and lines[-1] != "":
+                lines.append("")
+            lines.append(f"[{header}]")
+        for k, v in scalar_items:
+            lines.append(f"{_format_toml_key(k)} = {_format_toml_value(v)}")
+        for k, sub in nested_items:
+            _emit_table(sub, prefix + (k,))
+
+    _emit_table(data)
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
 def save_voice_profile(profile: Dict[str, Any], profile_path: Optional[Path] = None) -> Path:
     path = Path(profile_path) if profile_path else DEFAULT_PROFILE_PATH
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("wb") as fh:
-        tomli_w.dump(profile, fh)
+    try:
+        import tomli_w  # Lazy import so voice_profile works in pure stdlib environments
+
+        with path.open("wb") as fh:
+            tomli_w.dump(profile, fh)
+    except ModuleNotFoundError:
+        path.write_text(_dump_toml_stdlib(profile), encoding="utf-8")
     try:
         os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
     except OSError:
