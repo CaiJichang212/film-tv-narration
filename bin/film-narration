@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export PYTHONDONTWRITEBYTECODE="${PYTHONDONTWRITEBYTECODE:-1}"
 SOURCE="${BASH_SOURCE[0]}"
 while [ -L "$SOURCE" ]; do
   DIR="$(cd -P "$(dirname "$SOURCE")" >/dev/null 2>&1 && pwd)"
@@ -23,4 +24,16 @@ done
 if [ -n "$EXTRA_PY_PATHS" ]; then
   export PYTHONPATH="${EXTRA_PY_PATHS}${PYTHONPATH:+:${PYTHONPATH}}"
 fi
-exec python3 "$CLI_SCRIPT" "$@"
+
+PY=""
+for cand in /opt/homebrew/bin/python3 /usr/local/bin/python3 python3; do
+  if command -v "$cand" >/dev/null 2>&1 && "$cand" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1; then
+    PY="$cand"
+    break
+  fi
+done
+if [ -z "$PY" ]; then
+  echo "Error: Python >= 3.11 is required for film-narration." >&2
+  exit 1
+fi
+exec "$PY" "$CLI_SCRIPT" "$@"

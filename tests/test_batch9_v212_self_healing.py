@@ -214,9 +214,8 @@ def test_u08_stage1_prep_overview_shards_le_6(tmp_path: Path, monkeypatch):
 # =============================================================================
 
 def test_u09_deficit_auto_expansion_and_ost1_leading_silence(tmp_path: Path):
-    # Long narration (35 chars -> ~6.05s min needed) sandwiched between two locked OST=1 clips
-    # -> free gap is only 4s -> footage_deficit_sec > 0 -> window auto-expands!
-    # Neighbor clip 11 is OST=1 with subtitle starting 4.5s after clip start -> leading_silence_sec >= 2.0
+    # Case A: Clip 10 needs ~6.05s; free gap is 4.0s and locked neighbor Clip 11 has 4.5s leading silence
+    # -> solvable_sec (4.0 + 4.0 = 8.0s) resolves the deficit without unnecessary ±45s/±90s expansion!
     script_items = [
         {"_id": 9, "video_id": 1, "video_name": "ep01.mp4", "timestamp": "00:01:30,000-00:01:59,000", "picture": "ost0", "narration": "播放原片+1", "OST": 1},
         {"_id": 10, "video_id": 1, "video_name": "ep01.mp4", "timestamp": "00:02:00,000-00:02:02,000", "picture": "short", "narration": "这是一段非常非常长的解说词需要超过七秒以上的画面才够用来支撑旁白节奏。", "OST": 0},
@@ -229,11 +228,6 @@ def test_u09_deficit_auto_expansion_and_ost1_leading_silence(tmp_path: Path):
         "# 视频 1: ep01.mp4\n\n1\n00:02:07,500 --> 00:02:12,000\n正式开口对白\n",
         encoding="utf-8",
     )
-    broll_p = tmp_path / "broll_catalog.json"
-    broll_p.write_text(
-        json.dumps({"by_video": {"1": [{"start_sec": 50.0, "end_sec": 60.0, "duration_sec": 10.0, "timestamp": "00:00:50,000-00:01:00,000", "video_id": 1, "video_name": "ep01.mp4"}]}}, ensure_ascii=False),
-        encoding="utf-8",
-    )
 
     rc, res = _run_cli(
         "plan-recheck",
@@ -241,7 +235,7 @@ def test_u09_deficit_auto_expansion_and_ost1_leading_silence(tmp_path: Path):
         "--clip-ids", "10",
         "--video", str(tmp_path / "ep01.mp4"),
         "--subtitles", str(subs_p),
-        "--output-dir", str(tmp_path / "recheck"),
+        "--output-dir", str(tmp_path / "recheck_solvable"),
         "--compact",
         cwd=tmp_path,
     )
@@ -250,11 +244,34 @@ def test_u09_deficit_auto_expansion_and_ost1_leading_silence(tmp_path: Path):
     for sh in res["shards"]:
         sj = json.loads(Path(sh["shard_json"]).read_text(encoding="utf-8"))
         all_wins.extend(sj.get("windows", []))
-    # Window auto-expanded beyond base ±15s due to footage deficit between locked OST=1 neighbors
-    total_span = max(w["end_sec"] for w in all_wins) - min(w["start_sec"] for w in all_wins)
-    assert total_span >= 60.0, f"Expected expanded span >=60s, got {total_span}"
+    assert all_wins[0]["footage_deficit_sec"] == 0.0
     locked = [n for w in all_wins for n in w.get("locked_neighbors", [])]
     assert any(n.get("first_dialogue_sec") is not None and n.get("leading_silence_sec", 0.0) >= 2.0 for n in locked)
+
+    # Case B: True footage deficit (no leading silence on Clip 11, and real free gap exists outside ±15s at 01:15..01:30)
+    # -> window auto-expands beyond base ±15s to capture the earlier free footage!
+    subs_no_silence = tmp_path / "subtitles_tight.txt"
+    subs_no_silence.write_text(
+        "# 视频 1: ep01.mp4\n\n1\n00:02:03,200 --> 00:02:12,000\n立刻开口对白\n",
+        encoding="utf-8",
+    )
+    rc_exp, res_exp = _run_cli(
+        "plan-recheck",
+        "--script", str(script_p),
+        "--clip-ids", "10",
+        "--video", str(tmp_path / "ep01.mp4"),
+        "--subtitles", str(subs_no_silence),
+        "--output-dir", str(tmp_path / "recheck_expand"),
+        "--compact",
+        cwd=tmp_path,
+    )
+    assert rc_exp == 0, res_exp
+    exp_wins = []
+    for sh in res_exp["shards"]:
+        sj = json.loads(Path(sh["shard_json"]).read_text(encoding="utf-8"))
+        exp_wins.extend(sj.get("windows", []))
+    total_span = max(w["end_sec"] for w in exp_wins) - min(w["start_sec"] for w in exp_wins)
+    assert total_span >= 60.0, f"Expected expanded span >=60s on true deficit, got {total_span}"
 
 
 def test_u09_check_patch_inspect_clips_and_apply_patches_nudge(tmp_path: Path):
@@ -273,13 +290,37 @@ def test_u09_check_patch_inspect_clips_and_apply_patches_nudge(tmp_path: Path):
     assert r_i1["count"] == 1 and r_i1["missing_ids"] == [99]
     assert r_i2["count"] == 1 and r_i2["missing_ids"] == [99]
 
-    # 2. check-patch (both CLI & worker_tools)
+    # 2. check-patch (both CLI & worker_tools): overlapping patch must be explicitly invalid
     patch_p = tmp_path / "patch.json"
     patch_p.write_text(json.dumps([{"_id": 1, "timestamp": "00:00:10,000-00:00:17,000"}], ensure_ascii=False), encoding="utf-8")
     rc_c1, r_c1 = _run_cli("check-patch", "--script", str(script_p), "--patch", str(patch_p), "--compact", cwd=tmp_path)
     rc_c2, r_c2 = _run_wt("check-patch", "--script", str(script_p), "--patch", str(patch_p), "--compact", cwd=tmp_path)
     assert rc_c1 == 0 and rc_c2 == 0
     assert r_c1["patch_count"] == 1 and r_c2["patch_count"] == 1
+    assert r_c1["valid"] is False and r_c2["valid"] is False
+
+    # 2b. check-patch canonical replace_with + delete: true must validate cleanly
+    patch_canon = tmp_path / "patch_canon.json"
+    patch_canon.write_text(
+        json.dumps(
+            [
+                {
+                    "_id": 1,
+                    "replace_with": [
+                        {"timestamp": "00:00:10,000-00:00:13,000", "narration": "第一句"},
+                        {"timestamp": "00:00:13,000-00:00:16,000", "narration": "旁白。"},
+                    ],
+                },
+                {"_id": 3, "delete": True},
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    rc_ok1, r_ok1 = _run_cli("check-patch", "--script", str(script_p), "--patch", str(patch_canon), "--compact", cwd=tmp_path)
+    rc_ok2, r_ok2 = _run_wt("check-patch", "--script", str(script_p), "--patch", str(patch_canon), "--compact", cwd=tmp_path)
+    assert rc_ok1 == 0 and rc_ok2 == 0
+    assert r_ok1["valid"] is True and r_ok2["valid"] is True
 
     # 3. apply-patches --skip-missing --auto-nudge-overlaps 1.5
     out_p = tmp_path / "patched.json"
@@ -457,22 +498,31 @@ def test_u13_cps_pair_tts_engine_and_spoken_equivalent_chars(tmp_path: Path, mon
 
 def test_u14_audit_copy_hook_failure_and_agent_tools(tmp_path: Path):
     copy_p = tmp_path / "copy.txt"
-    # Deliberately flat opening without hook + one very long paragraph
+    # Deliberately flat opening without hook + banned cliché ("大家好", "今天给大家讲") + one very long paragraph
     copy_p.write_text(
-        "今天给大家讲一部普通的电视剧。\n\n"
+        "大家好，今天给大家讲一部普通的电视剧，这部剧拍得还不错，演员表现也可以。\n\n"
         + ("这是一段超级长的解说段落用来测试最长段落排行榜输出功能，" * 6) + "。\n\n"
         + "接下来主角走到了大厅里面看了一眼四周。\n",
         encoding="utf-8",
     )
-    rc1, r1 = _run_cli("audit-copy", "--copy", str(copy_p), "--compact", cwd=tmp_path)
-    rc2, r2 = _run_wt("audit-copy", "--copy", str(copy_p), "--compact", cwd=tmp_path)
+    pkg_p = tmp_path / "packaging.md"
+    pkg_p.write_text(
+        "# Packaging Plan\n"
+        "- **Selected Title**: 《测试剧》第1集解说\n"
+        "- **keep_secret**: 幕后黑手是管家\n"
+        "- **Core Drama**: 测试剧\n",
+        encoding="utf-8",
+    )
+    rc1, r1 = _run_cli("audit-copy", "--copy", str(copy_p), "--packaging", str(pkg_p), "--compact", cwd=tmp_path)
+    rc2, r2 = _run_wt("audit-copy", "--copy", str(copy_p), "--packaging", str(pkg_p), "--compact", cwd=tmp_path)
     assert rc1 == 0 and rc2 == 0
     assert "top_longest_paragraphs" in r1 and len(r1["top_longest_paragraphs"]) >= 1
     assert "top_longest_paragraphs" in r2 and len(r2["top_longest_paragraphs"]) >= 1
-    if r1.get("opening_hook_passed") is False:
-        assert r1["passed"] is False
-    if r2.get("opening_hook_passed") is False:
-        assert r2["passed"] is False
+    # Deterministic failing-hook assertions (no vacuous conditional!)
+    assert r1["hook_audit"]["passed"] is False and r1["passed"] is False
+    assert r2["hook_audit"]["passed"] is False and r2["passed"] is False
+    assert r1["hook_audit"]["total_score"] is not None
+    assert r2["hook_audit"]["total_score"] == r1["hook_audit"]["total_score"]
 
     # Verify agents/*.md tool declarations
     for fname in ("film-packager.md", "film-copywriter.md", "film-plot-analyst.md"):
@@ -565,11 +615,11 @@ def test_u15_jianying_exporter_unscaled_atempo_and_from_manifest(tmp_path: Path)
 # =============================================================================
 
 def test_u16_percent_drawtext_expansion_none_version_and_xstack(tmp_path: Path):
-    # 1. Version 2.12.0 in plugin.json & pyproject.toml
+    # 1. Version 2.13.0 in plugin.json & pyproject.toml
     plugin_ver = json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"]
     pyproj_txt = (PLUGIN_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert plugin_ver == "2.12.0"
-    assert 'version = "2.12.0"' in pyproj_txt
+    assert plugin_ver == "2.13.0"
+    assert 'version = "2.13.0"' in pyproj_txt
 
     # 2. All drawtext filters in media_engine.py carry :expansion=none:
     media_src = (SCRIPTS_DIR / "media_engine.py").read_text(encoding="utf-8")

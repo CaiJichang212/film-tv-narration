@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 PLATFORM_RULES: Dict[str, Dict[str, int]] = {
     "bilibili": {
@@ -23,20 +23,20 @@ PLATFORM_RULES: Dict[str, Dict[str, int]] = {
         "mobile_cutoff": 30,
         "thumb_ideal_min": 4,
         "thumb_ideal_max": 10,
-        "thumb_hard_max": 14,
+        "thumb_hard_max": 12,
     },
     "youtube": {
-        "max_chars": 38,
+        "max_chars": 35,
         "max_ascii_chars": 70,
         "ideal_min": 18,
-        "ideal_max": 34,
+        "ideal_max": 32,
         "front_window": 18,
         "front_ascii_window": 45,
         "mobile_cutoff": 28,
         "mobile_ascii_cutoff": 55,
         "thumb_ideal_min": 3,
         "thumb_ideal_max": 8,
-        "thumb_hard_max": 12,
+        "thumb_hard_max": 10,
         "thumb_ascii_ideal_max": 22,
         "thumb_ascii_hard_max": 30,
     },
@@ -48,17 +48,17 @@ PLATFORM_RULES: Dict[str, Dict[str, int]] = {
         "mobile_cutoff": 20,
         "thumb_ideal_min": 4,
         "thumb_ideal_max": 8,
-        "thumb_hard_max": 12,
+        "thumb_hard_max": 10,
     },
     "xiaohongshu": {
-        "max_chars": 22,
+        "max_chars": 20,
         "ideal_min": 12,
         "ideal_max": 20,
         "front_window": 10,
         "mobile_cutoff": 18,
         "thumb_ideal_min": 4,
         "thumb_ideal_max": 8,
-        "thumb_hard_max": 12,
+        "thumb_hard_max": 10,
     },
 }
 
@@ -110,7 +110,7 @@ STAKES_KEYWORDS: Tuple[str, ...] = (
 
 CONTRAST_MARKERS: Tuple[str, ...] = (
     "却", "竟", "竟然", "偏偏", "可", "然而", "没想到", "结果", "居然",
-    "反而", "根本不是", "而是", "谁料", "不料", "殊不知", "没想到", "反倒",
+    "反而", "根本不是", "而是", "谁料", "不料", "殊不知", "反倒",
 )
 
 QUESTION_MARKERS: Tuple[str, ...] = (
@@ -122,7 +122,7 @@ _GENERIC_STOPGRAMS: Set[str] = {
     "因为", "所以", "但是", "如果", "就是", "不是", "还是", "可以", "自己",
     "什么", "怎么", "时候", "第一", "第1", "神剧", "解说", "剧情", "视频",
     "电影", "韩剧", "美剧", "国产", "高分", "一口", "看完", "深度", "解析",
-    "系列", "回归", "开局", "竟然", "居然", "居然", "变成", "成了", "结果",
+    "系列", "回归", "开局", "竟然", "居然", "变成", "成了", "结果",
 }
 
 
@@ -131,8 +131,20 @@ def _is_cjk_heavy(text: str) -> bool:
     return cjk >= max(3, int(len(text) * 0.25))
 
 
-def _strip_brackets(text: str) -> str:
-    return re.sub(r"[《》【】\[\]()（）「」『』<>]", "", text)
+def _normalize_match_text(text: str) -> str:
+    cleaned = re.sub(r"[《》【】\[\]()（）「」『』<>\"'“”‘’`]", "", str(text or ""))
+    return re.sub(r"\s+", " ", cleaned).strip().lower()
+
+
+def _match_keywords_non_overlapping(text: str, keywords: Sequence[str]) -> Tuple[List[str], str]:
+    """Match keywords longest-first without overlapping spans; returns (hits, masked_text)."""
+    remaining = str(text or "")
+    hits: List[str] = []
+    for kw in sorted(set(keywords), key=len, reverse=True):
+        if kw and kw in remaining:
+            hits.append(kw)
+            remaining = remaining.replace(kw, "\x00" * len(kw))
+    return hits, remaining
 
 
 def normalize_core_drama_name(drama_name: str) -> str:
@@ -216,18 +228,19 @@ def score_opening_hook(
 
     # 1. Specificity & Stakes (0-25)
     has_num = bool(re.search(r"\d+|[一二三四五六七八九十百千万两]+(?:年|天|小时|分钟|秒|名|个|条|次|起)", excerpt))
-    stakes_hits = [w for w in STAKES_KEYWORDS if w in excerpt]
+    stakes_hits, _ = _match_keywords_non_overlapping(excerpt, STAKES_KEYWORDS)
     spec_score = 0
     if has_num:
         spec_score += 9
-    spec_score += min(16, len(set(stakes_hits)) * 4)
+    spec_score += min(16, len(stakes_hits) * 4)
     if spec_score < 12:
         warnings.append("开篇具体数字/利害赌注偏弱，建议强化时间跨度、具体危机或生死代价")
 
     # 2. Curiosity Gap & Contrast (0-25)
-    contrast_hits = [w for w in CONTRAST_MARKERS if w in excerpt]
-    question_hits = [w for w in QUESTION_MARKERS if w in excerpt]
-    curiosity_score = min(15, len(set(contrast_hits)) * 5) + min(10, len(set(question_hits)) * 5)
+    curiosity_src = re.sub(r"可[以能见爱怜惜怕疑靠行]", "\x00\x00", excerpt)
+    contrast_hits, curiosity_rem = _match_keywords_non_overlapping(curiosity_src, CONTRAST_MARKERS)
+    question_hits, _ = _match_keywords_non_overlapping(curiosity_rem, QUESTION_MARKERS)
+    curiosity_score = min(15, len(contrast_hits) * 5) + min(10, len(question_hits) * 5)
     if curiosity_score < 12:
         warnings.append("开篇转折反差或悬念提问不足，建议增加反常识转折与结尾悬念问句")
 
@@ -236,8 +249,10 @@ def score_opening_hook(
     alignment_hits: List[str] = []
     alignment_ratio = 1.0
     if promise_src:
-        p_tokens = _extract_tokens(promise_src, exclude_text=drama_name)
-        e_tokens = _extract_tokens(excerpt, exclude_text=drama_name)
+        core_drama_name = normalize_core_drama_name(drama_name) if drama_name else ""
+        excl_drama = f"{drama_name} {core_drama_name}".strip()
+        p_tokens = _extract_tokens(promise_src, exclude_text=excl_drama)
+        e_tokens = _extract_tokens(excerpt, exclude_text=excl_drama)
         if p_tokens:
             matched = sorted(p_tokens & e_tokens)
             alignment_hits = matched[:12]
@@ -362,7 +377,12 @@ def lint_packaging(
             warnings.append(f"开头括号前缀「{m_prefix.group(1)}」占用 {plen} 字，建议后置或精简")
 
     has_front_tension = (
-        bool(re.search(r"\d+|[一二三四五六七八九十百千万]+|[！!?？]", mobile_line1))
+        bool(
+            re.search(
+                r"\d+|(?<!第)[一二三四五六七八九十百千万两]+(?:年|月|天|日|夜|小时|分钟|秒|名|条|次|起|人|命|万|亿|倍|桩|局|场)|(?<!第)[二三四五六七八九十百千万两]+个|[！!?？]",
+                mobile_line1,
+            )
+        )
         or any(k in mobile_line1 for k in TENSION_KEYWORDS)
     )
     if not has_front_tension:
@@ -377,9 +397,15 @@ def lint_packaging(
     if conj_hits:
         warnings.append(f"标题包含稀释好奇心缺口的并列连词: {conj_hits}")
 
-    # 4. Spoiler redline check
+    # 4. Spoiler redline check (case-folded + bracket-normalized)
+    norm_title = _normalize_match_text(clean_title)
+    norm_thumb = _normalize_match_text(clean_thumb)
     forbid_clean = [str(w).strip() for w in spoiler_forbid if str(w).strip()]
-    spoiler_hits = [w for w in forbid_clean if w in clean_title or w in clean_thumb]
+    spoiler_hits = [
+        w
+        for w in forbid_clean
+        if (nw := _normalize_match_text(w)) and (nw in norm_title or nw in norm_thumb)
+    ]
     if spoiler_hits:
         errors.append(f"标题/封面命中剧透红线词（keep_secret）: {spoiler_hits}")
 
@@ -443,12 +469,18 @@ def lint_packaging(
     }
 
     if hook_text and hook_text.strip():
-        result["hook_audit"] = score_opening_hook(
+        hook_audit = score_opening_hook(
             hook_text,
             title=clean_title,
             thumb_text=clean_thumb,
             drama_name=drama_name,
         )
+        result["hook_audit"] = hook_audit
+        if not hook_audit.get("passed", False):
+            result["passed"] = False
+            result["errors"].append(
+                f"开篇前15秒钩子未达标（score={hook_audit.get('total_score', 0)} < 70 或包含寒暄开场）"
+            )
     return result
 
 
@@ -474,20 +506,20 @@ def parse_packaging_markdown(md_text: str) -> Dict[str, Any]:
         return ""
 
     selected["title"] = _extract_field([
-        r"(?:Selected\s*Title|选定标题|最终标题)\s*[:：]\s*(.+)$",
+        r"(?:Selected\s*Title|选定标题|最终标题)[*_` \t]*[:：]\s*(.+)$",
     ])
     selected["thumb_text"] = _extract_field([
-        r"(?:Selected\s*Thumb(?:nail)?\s*Text|选定封面文案|封面短文案)\s*[:：]\s*(.+)$",
+        r"(?:Selected\s*Thumb(?:nail)?\s*Text|选定封面文案|封面短文案)[*_` \t]*[:：]\s*(.+)$",
     ])
     selected["platform"] = _extract_field([
-        r"(?:Target\s*Platform|目标平台)\s*[:：]\s*([A-Za-z0-9_-]+)",
+        r"(?:Target\s*Platform|目标平台)[*_` \t]*[:：]\s*[*_` \t]*([A-Za-z0-9_-]+)",
     ]).lower()
     selected["drama_name"] = _extract_field([
-        r"(?:Drama\s*Name|作品名称|剧名)\s*[:：]\s*《?([^》\n]+)》?$",
+        r"(?:Drama\s*Name|作品名称|剧名)[*_` \t]*[:：]\s*[*_` \t]*《?([^》\n]+)》?$",
     ])
 
     ts_raw = _extract_field([
-        r"(?:Selected\s*Cover\s*Timestamps?|候选封面时间戳|封面时间戳)\s*[:：]\s*(.+)$",
+        r"(?:Selected\s*Cover\s*Timestamps?|候选封面时间戳|封面时间戳)[*_` \t]*[:：]\s*(.+)$",
     ])
     if ts_raw:
         selected["cover_timestamps"] = [
@@ -495,7 +527,7 @@ def parse_packaging_markdown(md_text: str) -> Dict[str, Any]:
         ]
 
     forbid_raw = _extract_field([
-        r"(?:keep_secret|Spoiler\s*Forbid|剧透红线(?:禁用词)?)\s*[:：]\s*(.+)$",
+        r"(?:keep_secret|Spoiler\s*Forbid|剧透红线(?:禁用词)?)[*_` \t]*[:：]\s*(.+)$",
     ])
     if forbid_raw:
         selected["spoiler_forbid"] = [
@@ -599,7 +631,7 @@ def audit_packaging_markdown(
     passed_candidates = sum(1 for c in candidate_audits if c["passed"])
     ranked = sorted(candidate_audits, key=lambda x: (x["passed"], x["packaging_score"]), reverse=True)
     top3 = ranked[:3]
-    top3_passed = bool(top3) and all(c["passed"] for c in top3)
+    top3_passed = len(top3) == 3 and all(c["passed"] for c in top3)
     gate_errors: List[str] = []
 
     if selected_audit is not None and not selected_audit["passed"]:

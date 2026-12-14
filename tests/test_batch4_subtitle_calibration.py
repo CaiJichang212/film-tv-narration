@@ -13,9 +13,12 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = PLUGIN_ROOT / "skills" / "film-tv-narration" / "scripts"
@@ -114,6 +117,7 @@ def test_transform_srt_and_ass_preserves_order_and_clamps_zero():
     assert "0:00:02.50,0:00:04.50" in ass_out
 
 
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg required")
 def test_detect_srt_audio_offset_ffmpeg_speech_envelope_real_clip(tmp_path: Path):
     """Synthesize a 30s test video with speech-band 1000Hz tone bursts and verify constant offset recovery."""
     video = tmp_path / "ep01.mp4"

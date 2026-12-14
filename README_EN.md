@@ -10,7 +10,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/CaiJichang212/film-tv-narration/releases"><img src="https://img.shields.io/badge/Version-v2.12.0-blue?style=flat-square" alt="Version v2.12.0" /></a>
+    <a href="https://github.com/CaiJichang212/film-tv-narration/releases"><img src="https://img.shields.io/badge/Version-v2.13.0-blue?style=flat-square" alt="Version v2.13.0" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-orange?style=flat-square" alt="License: PolyForm Noncommercial 1.0.0" /></a>
     <a href="https://github.com/CaiJichang212/film-tv-narration/stargazers"><img src="https://img.shields.io/github/stars/CaiJichang212/film-tv-narration?style=flat-square&logo=github" alt="GitHub Stars" /></a>
     <a href="https://github.com/CaiJichang212/film-tv-narration/network/members"><img src="https://img.shields.io/github/forks/CaiJichang212/film-tv-narration?style=flat-square&logo=git" alt="GitHub Forks" /></a>
@@ -89,7 +89,7 @@ Antigravity `swarm` enforces fixed task-level routing, separating **Orchestratio
 <summary><strong>Click to expand: Gemini 4 Neon Adaptive Escalation Criteria</strong></summary>
 
 - **Stage 4B (`slice-verify`) auto-escalates to `High`** (standard shards default to `Medium`) when a shard has frequent flashbacks/non-monotonic jumps (`non_monotonic_jumps >= 3`) or dense short clips (`short_ost0_ratio >= 0.35` with `>= 5` clips under `2.5s`).
-- **Stage 4C (`plan-recheck`) auto-escalates to `High`** (standard shards default to `Medium`) when any window uses `0.5s` dense sampling, a cross-act `--custom-window` / Hook clip (`_id <= 5`), `>= 3` clustered mismatches, `>= 2` coordinated `adjustable_neighbors`, or Round 2+ retries.
+- **Stage 4C (`plan-recheck`) auto-escalates to `High`** (standard shards default to `Medium`) when any window uses a cross-act `--custom-window` / Hook clip (`hook_or_custom_window`), `>= 3` clustered mismatches (`multi_clip_cluster>=3`), insufficient footage (`footage_deficit_sec > 0`), or Round 2+ retries.
 - **Rate-Limit Safety**: On `429` or quota limits, workers gracefully fall back down the Gemini 4 cost-safe ladder (`Gemini 4 Neon (High)` → `Gemini 4 Neon (Medium)` → `Gemini 4 Hydrogen (High/Medium)`) without silently switching to Claude models or expensive tiers.
 
 </details>
@@ -170,15 +170,15 @@ film-narration test-tts --text "Voice preview test." --output /tmp/preview.mp3
 ## 🔧 CLI Toolchain & Repository Structure
 
 <details>
-<summary><strong>Click to expand: 28+ Bundled Deterministic CLI Subcommands</strong></summary>
+<summary><strong>Click to expand: 35+ Bundled Deterministic CLI Subcommands</strong></summary>
 
 | Stage | Subcommands | Purpose |
 | :--- | :--- | :--- |
-| **Stage 1 Prep & Sync** | `audit-subtitles`, `calibrate-subtitles`, `detect-srt-offset`, `stage1-prep`, `probe`, `transcribe`, `prepare-subtitles`, `detect-scenes`, `extract-frames`, `extract-sheets`, `compress-images` | Batch encoding/offset/FPS-drift/mid-cut sync calibration, parallel prep, hardware scene detection, frame & sheet extraction |
+| **Stage 1 Prep & Sync** | `audit-subtitles`, `calibrate-subtitles`, `detect-srt-offset`, `stage1-prep`, `probe`, `transcribe`, `prepare-subtitles`, `detect-scenes`, `extract-frames`, `extract-sheets`, `compress-images`, `assemble-visual-notes` | Batch encoding/offset/FPS-drift/mid-cut sync calibration (`--piecewise`), parallel prep, hardware scene detection, frame & sheet extraction, visual baseline assembly |
 | **Stage 2.5–3 Packaging & Copy** | `lint-packaging`, `audit-copy` | Deterministic title/cover/spoiler/hook scoring and narration copy redline audit |
-| **Stage 4 Sharding & Visual QA** | `split-episode`, `merge-scripts`, `validate-script`, `verify-frames`, `slice-verify`, `plan-recheck`, `batch-recheck-sheets`, `apply-patches`, `assemble-vf-report` | 2/4-shard semantic alignment, script merging, dual-CPS anti-freeze validation, visual verification slicing, adaptive micro-window patching with `id_remap.json` |
-| **Stage 5 Render & Delivery** | `render`, `stage5-qa`, `export-jianying` | Concurrent TTS + hardware render, opt-in subtitle masking (OFF by default; `OST=1` skipped by default), `--tts-cache-dir auto`, `sync_audit`, post-render visual QA, Jianying draft export |
-| **State & Config** | `voice-config`, `test-tts`, `series-profile`, `run-state`, `emit-worker-tools` | Voice management, multi-episode profile continuity, Phase A → B handoff state, sandbox helper sync |
+| **Stage 4 Sharding & Visual QA** | `split-episode`, `check-shard`, `query-cuts`, `slice-ids`, `merge-scripts`, `validate-script`, `verify-frames`, `slice-verify`, `plan-recheck`, `batch-recheck-sheets`, `check-patch`, `inspect-clips`, `apply-patches`, `assemble-vf-report` | 2/4-shard semantic alignment, sandbox shard/patch validation & clip lookup, script merging, dual-CPS anti-freeze validation, visual verification slicing, adaptive micro-window patching with `id_remap.json` |
+| **Stage 5 Render & Delivery** | `render`, `stage5-qa`, `export-jianying` | Concurrent TTS + hardware render, opt-in subtitle masking (OFF by default; `OST=1` skipped by default), `--auto-bottom-bar`, `--tts-cache-dir auto`, `sync_audit`, post-render visual QA, Jianying draft export (`--from-manifest`) |
+| **State & Config** | `voice-config`, `voice-config-show`, `test-tts`, `series-profile`, `run-state`, `emit-worker-tools` | Voice management & redacted inspection, multi-episode profile continuity, Phase A → B handoff state, sandbox helper sync |
 
 </details>
 
@@ -187,7 +187,7 @@ film-narration test-tts --text "Voice preview test." --output /tmp/preview.mp3
 
 ```text
 narratoai-film-narration/
-├── plugin.json                         # Antigravity plugin manifest (v2.12.0)
+├── plugin.json                         # Antigravity plugin manifest (v2.13.0)
 ├── pyproject.toml & uv.lock            # Standalone Python 3.11+ dependencies
 ├── LICENSE                             # PolyForm Noncommercial License 1.0.0
 ├── bin/film-narration                  # Short-prefix CLI launcher
@@ -214,7 +214,8 @@ narratoai-film-narration/
 
 | Release | Key Milestones |
 | :--- | :--- |
-| **`v2.12`** | **Zero-Churn Swarm Convergence & Hard Render-QA Gate**: Introduced the two-phase `swarm_wait` iron rule, Last-Sibling Monotonic `seq` Barrier (`[shard-done]` → single `@coordinator [batch-done]`), batch-scoped `monitor` lifecycle (keeping Phase B `< 18` turns with prominent `phase_b_handoff.md` handoff at CP2 when `> 120` clips or `> 80k` context), and 60s `vf-fix` watchdog; codified `render-qa: FAIL` as a mandatory re-render gate auto-switching to `--auto-bottom-bar` (92% top-anchored + `86px` black bottom bar, ~30s re-render via `.tts_cache`); unblocked silent post-dialogue climax timestamps, added `broll_catalog.json` worldbuilding lookup, `[COPY_HALLUCINATION]` anti-loop tag, and strict `vf-fix` sandbox tool allowlist. |
+| **`v2.13`** | **End-to-End Reliability Hardening, Anti-Deadlock Swarm & Multi-Episode Parity**: Upgraded to the Strict 2-Turn Worker Barrier (`[shard-done]` alone → `read_board(limit=100)` counting `[shard-done]`/`[blocker]`), numbered batch monitors (`monitor-s1/s4a/s4b/s4c`), and `schedule`-backed watchdogs; unified `spoken_equivalent_chars` & `voice_rate` parity across CLI/`_worker_tools.py`/`media_engine.py`; hardened TTS secret redaction, atomic TOML writes, non-MiMo backends (SoulVoice/Qwen3/Doubao/Azure/local cloning), and cache identity; closed multi-episode `stage1-prep`/`plan-recheck --videos`/fuzzy subtitle pairing/`mlx` ASR/`check-patch` `replace_with` gaps, and synced `packaging_linter.py` plus authoritative `prompt-templates.md` line-range tables. |
+| **`v2.12`** | **Zero-Churn Swarm Convergence & Hard Render-QA Gate**: Introduced the two-phase `swarm_wait` iron rule, Last-Sibling Monotonic `seq` Barrier (`[shard-done]` → single `@coordinator [batch-done]`), batch-scoped `monitor` lifecycle (keeping Phase B `< 18` turns with prominent `phase_b_handoff.md` handoff at CP2 when `> 120` clips or `> 80k` context), and `vf-fix` watchdog; codified `render-qa: FAIL` as a mandatory re-render gate auto-switching to `--auto-bottom-bar` (92% top-anchored + proportional `8%` black bottom bar [`86px@1080p`], ~30s re-render via `.tts_cache`); unblocked silent post-dialogue climax timestamps, added `broll_catalog.json` worldbuilding lookup, `[COPY_HALLUCINATION]` anti-loop tag, and strict `vf-fix` sandbox tool allowlist. |
 | **`v2.11`** | **Cost-Optimized 1-Tier Claude Routing Downgrade**: Downgraded all `Claude Sonnet 5.5` thinking tiers by 1 level (`High → Medium`, `Medium → Low`, and former `Low` baseline/Round-1 confirmation workers to `Gemini 4 Neon (Medium)`). `slice-verify` and `plan-recheck` now default to `Low` and auto-escalate hard shards to `Medium`, preserving Cross-Model Judge accuracy while cutting Claude token quota usage. |
 | **`v2.10`** | **Opt-In Original-Subtitle Protection & Docs Sync**: Enforced default-OFF original-subtitle protection (`--subtitle-mask` only when explicitly requested by the user, plus `--no-subtitle-mask-all`); upgraded `split-episode` read-only subtitle buffer to `±45s`, added `plan-recheck` `recommended_waves` guidance, and synced all CLI/docs to `v2.10.0`. |
 | **`v2.6`–`v2.9`** | **End-to-End Speedups & Tier-1 Zero-Approval Tools**: Fast Stage 1 keyframe scene detection & outro gap anchors (`v2.6`); Stage 4 deterministic gates, `p10` min-duration parity & anti-false-positive VF parser (`v2.7`); zero-drift fast contact-sheet extraction, 4K bilingual subtitle mask (`OST=1` default skip) & `--tts-cache-dir auto` resilient TTS cache (`v2.8`); Tier-1 `_worker_tools.py` zero-approval tools, Phase B handoff overrides & Swarm anti-deadlock protocol (`v2.9`). |
@@ -231,9 +232,13 @@ narratoai-film-narration/
 
 Issues, feature proposals, new TTS adapters, and platform packaging templates are warmly welcome!
 
-Run the test suite locally:
+Run the test suite locally (sandbox-safe):
 
 ```bash
+# Recommended (macOS sandbox-safe wrapper)
+./bin/pytest
+
+# Or outside the sandbox via uv
 uv run pytest
 ```
 

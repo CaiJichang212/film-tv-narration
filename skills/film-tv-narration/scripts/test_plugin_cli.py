@@ -74,7 +74,7 @@ def test_plugin_manifest_structure_and_portability():
     for file_path in PLUGIN_ROOT.rglob("*"):
         if not file_path.is_file():
             continue
-        if file_path.name in {"mimo_tts.env", "test_plugin_cli.py"} or ".venv" in file_path.parts or "__pycache__" in file_path.parts:
+        if file_path.name in {"mimo_tts.env", "test_plugin_cli.py"} or ".venv" in file_path.parts or "__pycache__" in file_path.parts or "docs" in file_path.relative_to(PLUGIN_ROOT).parts[:1]:
             continue
         if file_path.suffix in {".py", ".md", ".json", ".toml", ".example"}:
             text = file_path.read_text(encoding="utf-8")
@@ -101,9 +101,14 @@ def test_voice_profile_mimo_auto_and_shared_user_edge_fallback(tmp_path: Path, m
     profile = voice_profile.load_voice_profile(profile_path, mimo_env_path=mimo_env)
     assert profile["active"]["tts_engine"] == "mimo_tts"
     assert profile["active"]["voice_name"] == "冰糖"
-    assert profile["engines"]["mimo_tts"]["api_key"] == "sk-mimo-unit-test-123456"
+    assert profile["engines"] == {}
 
-    redacted = voice_profile.redact_profile(profile)
+    eff_engine, eff_voice, _, _, _, eff_opts = voice_profile.resolve_effective_voice(profile, mimo_env_path=mimo_env)
+    assert eff_engine == "mimo_tts"
+    assert eff_voice == "冰糖"
+    assert eff_opts["api_key"] == "sk-mimo-unit-test-123456"
+
+    redacted = voice_profile.redact_profile({"engines": {"mimo_tts": {"api_key": "sk-mimo-unit-test-123456"}}})
     assert "***" in redacted["engines"]["mimo_tts"]["api_key"]
     assert "sk-mimo-unit-test-123456" not in json.dumps(redacted)
 
@@ -252,6 +257,7 @@ def test_cli_validate_script_and_voice_config(tmp_path: Path):
         str(tmp_path / "ep1.mp4"),
         "--narration-copy",
         str(copy_longer),
+        "--no-strict-copy",
         cwd=tmp_path,
     )
     assert code_warn == 0 and val_warn["valid"] is True
@@ -269,7 +275,6 @@ def test_cli_validate_script_and_voice_config(tmp_path: Path):
         str(tmp_path / "ep1.mp4"),
         "--narration-copy",
         str(copy_longer),
-        "--strict-copy",
         "--output",
         str(strict_out),
         cwd=tmp_path,
@@ -383,6 +388,7 @@ def test_standalone_ffmpeg_render_and_jianying_export(tmp_path: Path):
     assert draft["subtitle_count"] == 1
 
 
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg required")
 def test_ost0_short_tts_trims_clip_and_syncs_subtitles(tmp_path):
     """Regression test: when script window >> TTS duration, OST=0 must trim to TTS duration with no silent tail."""
     src_video = tmp_path / "long_sample.mp4"
@@ -640,6 +646,7 @@ def test_strip_subtitle_markup_and_prepare_subtitles(tmp_path: Path):
     assert cues[0].text == "你好世界"
 
 
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg required")
 def test_resolution_aware_subtitle_layout_and_sync_audit(tmp_path: Path):
     fs_576, mv_576, _, mc_land = media_engine._resolve_subtitle_layout(1024, 576, 0)
     fs_1080, mv_1080, _, _ = media_engine._resolve_subtitle_layout(1920, 1080, 0)
@@ -2005,6 +2012,7 @@ def test_prepare_subtitles_offset_shift(tmp_path: Path) -> None:
     assert "00:00:10,000 --> 00:00:13,000" in text
 
 
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg required")
 def test_detect_srt_audio_offset_synthetic(tmp_path: Path) -> None:
     # Build a 24s synthetic video with distinct alternating 2s speech-tone / 2s silence bursts
     # Tone bursts at: [2..4], [6..8], [10..12], [14..16], [18..20]

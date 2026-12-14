@@ -1,5 +1,10 @@
 # Local secrets & runtime artifacts (never commit or publish)
 config/mimo_tts.env
+*.env
+!*.env.example
+voice_config.toml
+.tts_cache/
+docs/postmortem_2026/
 .venv/
 __pycache__/
 *.pyc

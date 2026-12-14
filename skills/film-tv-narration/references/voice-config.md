@@ -65,7 +65,7 @@ film-narration test-tts \
 
 ## Per-Task Temporary Override
 
-During `render`, `test-tts`, or `export-jianying`, override the saved voice profile for a single run without modifying `voice_config.toml`:
+During `render`, `test-tts`, or `export-jianying`, override the saved voice profile (including engine-specific options via repeatable `--voice-option key=value`) for a single run without modifying `voice_config.toml`:
 
 ```bash
 film-narration render \
@@ -73,5 +73,6 @@ film-narration render \
   --videos movie.mp4 \
   --tts-engine edge_tts \
   --voice-name zh-CN-YunjianNeural \
-  --voice-rate 1.05
+  --voice-rate 1.05 \
+  --voice-option style_instruction="语速紧凑、悬疑低沉"
 ```

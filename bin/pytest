@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export PYTHONDONTWRITEBYTECODE="${PYTHONDONTWRITEBYTECODE:-1}"
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" >/dev/null 2>&1 && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" >/dev/null 2>&1 && pwd)"
+PLUGIN_DIR="$(dirname "$SCRIPT_DIR")"
+
+if [ -x "$PLUGIN_DIR/.venv/bin/python" ] && "$PLUGIN_DIR/.venv/bin/python" -c "import pytest" >/dev/null 2>&1; then
+  exec "$PLUGIN_DIR/.venv/bin/python" -m pytest -o cache_dir=/tmp/pytest_cache "$@"
+fi
+
+EXTRA_PY_PATHS=""
+for sp in "$PLUGIN_DIR"/.venv/lib/python*/site-packages; do
+  if [ -d "$sp" ]; then
+    EXTRA_PY_PATHS="${EXTRA_PY_PATHS:+${EXTRA_PY_PATHS}:}${sp}"
+  fi
+done
+if [ -n "$EXTRA_PY_PATHS" ]; then
+  export PYTHONPATH="${EXTRA_PY_PATHS}${PYTHONPATH:+:${PYTHONPATH}}"
+fi
+
+PY=""
+for cand in /opt/homebrew/bin/python3 /usr/local/bin/python3 python3; do
+  if command -v "$cand" >/dev/null 2>&1 && "$cand" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1; then
+    PY="$cand"
+    break
+  fi
+done
+if [ -z "$PY" ]; then
+  echo "Error: Python >= 3.11 is required for pytest." >&2
+  exit 1
+fi
+exec "$PY" -m pytest -o cache_dir=/tmp/pytest_cache "$@"

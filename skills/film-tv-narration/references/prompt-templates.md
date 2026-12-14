@@ -2,9 +2,12 @@
 
 Distilled directly from NarratoAI's `app/services/prompts/film_tv_narration/` modules so Antigravity's native Gemini 4 (generation & Evaluation/QA) workers produce scripts 100% compatible with NarratoAI's validator and rendering pipeline.
 
-> **Board Reporting Protocol (§1–§8)**:
+> **§0. Board Reporting Protocol (§1–§8)**:
 > - **Single-worker stages** (`plot-analyst`, `packager`, `copywriter`, `script-matcher`, `script-repairer`, `srt-helper`, `vf-recheck-final`, `render-qa`): invoke `post_message(text="@coordinator [done] ...")` when finished (or `@coordinator [blocker] ...` on error).
-> - **Parallel multi-worker batches** (`vc-*`, `sm-part-*`, `vf-check-*`, `vf-fix-*` with `batch_id`, `K`, `batch_start_seq`): post a **silent no-`@`** message `post_message(text="[shard-done] <batch_id> (k/K) <path>")`, then call `read_board(since=<batch_start_seq>)` — **ONLY** the worker whose `[shard-done]` has the highest `seq` among all `K` distinct shards posts the single `post_message(text="@coordinator [batch-done] <batch_id> (K/K)")` wakeup. On any error/blocker, post `@coordinator [blocker] ...` immediately without waiting.
+> - **Parallel multi-worker batches — Strict 2-Turn Worker Barrier** (`vc-*`, `sm-part-*`, `vf-check-*`, `vf-fix-*` with `batch_id`, `K`, `batch_start_seq`):
+>   - **Turn A (Post ALONE)**: invoke `post_message(text="[shard-done] <batch_id> (k/K) <path>")` **by itself** — NEVER call `read_board` in the same turn (prevents same-turn parallel-call deadlock).
+>   - **Turn B (Barrier Check)**: invoke `read_board(since=<batch_start_seq>, limit=100)`. Count distinct shards `1..K` that have posted a terminal status (**`[shard-done]` OR `[blocker]`**). ONLY if all `K` distinct shards have posted a terminal status AND your `[shard-done]` carries the highest `seq` among all `[shard-done]` posts, invoke `post_message(text="@coordinator [batch-done] <batch_id> (<done_count>/<K>)")`.
+>   - On any error/blocker, post `post_message(text="@coordinator [blocker] <batch_id> (k/K) <reason>")` immediately without waiting.
 
 ---
 
@@ -36,8 +39,8 @@ Distilled directly from NarratoAI's `app/services/prompts/film_tv_narration/` mo
 **Rules**:
 - **Do NOT read `_worker_tools.py`, `packaging_linter.py`, or any plugin source code** (wastes ~7k input tokens). Follow the inlined Linter Hard-Rules Quick Reference below:
   1. `Drama Name` 必须填纯净主剧名（如 `第二个信号`，不要拼 `第2集` / `S02E02` / 英文副标题；Linter 会自动剥离后缀但保持纯净最稳妥），且标题必须包含该核心剧名。
-  2. 平台字数红线：`bilibili` 标题 `≤40` 字（黄金 `20–35` 字，前 `15` 字生死线含数字/强冲突/情绪词，禁止 `≥8` 字冗余 `【...】` 开头）；`youtube` `≤38` 汉字/`≤70` 英文；`douyin` `≤30` 字；`xiaohongshu` `≤22` 字。
-  3. 封面短文案：`4–10` 字（硬上限 `≤14` 字，`youtube/douyin/xhs` 硬上限 `≤12` 字），只打 0.5 秒情绪/视觉暴击。
+  2. 平台字数红线：`bilibili` 标题 `≤40` 字（黄金 `20–35` 字，前 `15` 字生死线含数字/强冲突/情绪词，禁止 `≥8` 字冗余 `【...】` 开头）；`youtube` `≤35` 汉字/`≤70` 英文；`douyin` `≤30` 字；`xiaohongshu` `≤20` 字。
+  3. 封面短文案：`4–10` 字（`bilibili` 硬上限 `≤12` 字，`youtube/douyin/xiaohongshu` 硬上限 `≤10` 字），只打 0.5 秒情绪/视觉暴击。
   4. 标题 × 封面互补：二元组重合率必须 `≤45%`（`>65%` 直接报 Error），禁止把标题关键词原样复读到封面上。
   5. 严禁廉价营销号词（`震惊`/`惊呆了`/`全网疯传`/`不看后悔`/`千万别错过`/`必看神作`/`转发收藏` 等）与稀释连词（`并且`/`以及`/`与此同时`/`而且还`）。
   6. 严格隔离 `keep_secret` 剧透红线词（标题与封面均不得出现）与 `tease_outcome`（可用于制造悬念缺口）。
@@ -144,7 +147,7 @@ Distilled directly from NarratoAI's `app/services/prompts/film_tv_narration/` mo
 }
 ```
 - When `OST == 1`, `narration` must be `"播放原片+<_id>"` (e.g. `"播放原片+4"`).
-- **CRITICAL**: You MUST invoke `post_message` — writing text without calling `post_message` leaves you silent and deadlocks the coordinator. For a single `script-matcher`, post `@coordinator [done] ...`. For parallel `sm-part-1..K` batches, follow the **Last-Sibling Monotonic `seq` Barrier**: post silent no-`@` `[shard-done] <batch_id> (k/K) <path>`, then `read_board(since=<batch_start_seq>)` — ONLY the worker with the highest `seq` among all `K` distinct shards posts `@coordinator [batch-done] <batch_id> (K/K)` (post `@coordinator [blocker] ...` immediately on any error).
+- **CRITICAL**: You MUST invoke `post_message` — writing text without calling `post_message` leaves you silent and deadlocks the coordinator. For a single `script-matcher`, post `@coordinator [done] ...`. For parallel `sm-part-1..K` batches, follow the **Strict 2-Turn Worker Barrier (§0)**: **Turn A** calls `post_message(text="[shard-done] <batch_id> (k/K) <path>")` **ALONE** (never with `read_board` in the same turn); **Turn B** calls `read_board(since=<batch_start_seq>, limit=100)` — count distinct shards `1..K` with `[shard-done]` OR `[blocker]`, and ONLY if all `K` shards have posted a terminal status and your `[shard-done]` has the highest `seq`, post `@coordinator [batch-done] <batch_id> (<done_count>/<K>)` (post `@coordinator [blocker] <batch_id> (k/K) ...` immediately on any error).
 
 ---
 
@@ -168,7 +171,7 @@ Distilled directly from NarratoAI's `app/services/prompts/film_tv_narration/` mo
 - Preserve exact SRT index numbers and `HH:MM:SS,mmm --> HH:MM:SS,mmm` timestamps.
 - Do not merge or drop cues unless explicitly requested.
 - Output valid UTF-8 `.srt` content directly to the target path.
-- **CRITICAL**: You MUST invoke the `post_message` tool (e.g. `post_message(text="@coordinator [done] ...")`) — writing text without calling `post_message` leaves you silent and deadlocks the coordinator.
+- **CRITICAL**: You MUST invoke the `post_message` tool — writing text without calling `post_message` leaves you silent and deadlocks the coordinator. For a single `srt-helper`, post `@coordinator [done] ...`. If running in a parallel `srt-helper-*` batch, follow the **Strict 2-Turn Worker Barrier (§0)** (Turn A: `post_message("[shard-done] <batch_id> (k/K) <path>")` ALONE; Turn B: `read_board(since=<batch_start_seq>, limit=100)` counting `[shard-done]` OR `[blocker]` across `1..K`).
 
 ---
 
@@ -193,23 +196,28 @@ Write a concise Markdown report to the assigned report path (e.g., `<work_dir>/v
 - Exact 5-column Markdown table (**custom column headers are FORBIDDEN**; `Status` values must be `PASS` or `MISMATCH`):
   `| _id | OST | Status | Observed Scene | Issue & Suggested Action |`
 - Only flag real mismatches; keep `PASS` rows brief (≤15 chars for `Observed Scene`).
-- **CRITICAL**: You MUST invoke `post_message` — writing text without calling `post_message` leaves you silent and deadlocks the coordinator. For a single worker (`vf-recheck-final`), post `@coordinator [done] ...`. For parallel batches (`vc-*`, `vf-check-*`), follow the **Last-Sibling Monotonic `seq` Barrier**: post silent no-`@` `[shard-done] <batch_id> (k/K) <path>`, then `read_board(since=<batch_start_seq>)` — ONLY the worker with the highest `seq` among all `K` distinct shards posts `@coordinator [batch-done] <batch_id> (K/K)` (post `@coordinator [blocker] ...` immediately on any error).
+- **CRITICAL**: You MUST invoke `post_message` — writing text without calling `post_message` leaves you silent and deadlocks the coordinator. For a single worker (`vf-recheck-final`), post `@coordinator [done] ...`. For parallel batches (`vc-*`, `vf-check-*`), follow the **Strict 2-Turn Worker Barrier (§0)**: **Turn A** calls `post_message(text="[shard-done] <batch_id> (k/K) <path>")` **ALONE** (never with `read_board` in the same turn); **Turn B** calls `read_board(since=<batch_start_seq>, limit=100)` — count distinct shards `1..K` with `[shard-done]` OR `[blocker]`, and ONLY if all `K` shards have posted a terminal status and your `[shard-done]` has the highest `seq`, post `@coordinator [batch-done] <batch_id> (<done_count>/<K>)` (post `@coordinator [blocker] <batch_id> (k/K) ...` immediately on any error).
 
 ---
 
 ## 7. Visual Mismatch Micro-Window Patching (`vf-fix-1..N` — Gemini 4 Neon (Medium / High))
 
-**Goal**: Inspect micro-window contact sheets and `recheck_shard_k.json` / `window_context.json` generated by `film-narration plan-recheck --extract` (or `batch-recheck-sheets --script`) for a shard of Round-1 `MISMATCH` clips (`≤ 6–8` compact JPEGs per worker), locate the exact on-screen cut timestamps, and write a strict JSON patch file ready for `film-narration apply-patches`. (Thinking level: `Medium` for standard shards; `High` for `0.5s` dense windows, Hook/`custom_window` shards, `>=3`-clip clusters, multi-neighbor shifts, or Round 2+.)
+**Goal**: Inspect micro-window contact sheets and `recheck_shard_k.json` / `window_context.json` generated by `film-narration plan-recheck --extract` (or `batch-recheck-sheets --script`) for a shard of Round-1 `MISMATCH` clips (`≤ 6–8` compact JPEGs per worker), locate the exact on-screen cut timestamps, and write a strict JSON patch file ready for `film-narration apply-patches`. (Thinking level: `Medium` for standard shards; `High` when flagged by `plan-recheck` for `hook_or_custom_window`, `multi_clip_cluster>=3`, `footage_deficit_sec>0`, or on Round 2+.)
 
 **Rules**:
-1. Read your assigned `recheck_shard_k.json` (which already contains exact `sheet_paths`, `locked_neighbors`, `adjustable_neighbors`, `free_gaps`, `scene_cuts`, and each target clip's `min_duration_sec`) and inspect every assigned micro-window JPEG via `read_file` in one parallel batch, checking the exact burned-in timestamps (`HH:MM:SS.ss`).
+1. Read your assigned `recheck_shard_k.json` (which already contains exact `sheet_paths`, `locked_neighbors`, `adjustable_neighbors`, `free_gaps`, `scene_cuts`, optional `broll_candidates`, and each target clip's `min_duration_sec` / `OST=1` `first_dialogue_sec` & `leading_silence_sec`) and inspect every assigned micro-window JPEG via `read_file` in one parallel batch, checking the exact burned-in timestamps (`HH:MM:SS.ss`).
    - **Strict Tool & Read Bans**:
-     - **Strictly BAN bare `run_command`** (`ffmpeg`, `ffprobe`, `ls`, `find`, or ad-hoc `python3 -c` scripts) — the **ONLY** permitted shell commands are `python3 <work_dir>/_worker_tools.py check-patch ...` and `python3 <work_dir>/_worker_tools.py inspect-clips ...`.
-     - **Strictly BAN reading full script JSON** (`script_raw.json`, `script_validated.json`) or reading/`grep`ping plugin source code (`film_narration_cli.py`, `_worker_tools.py`). The validator does **NOT** enforce global monotonic timestamps (opening cold-hook clips and localized adjustments are allowed).
-   - **4-Turn Blocker Circuit-Breaker**: If any clip remains unresolved after **4 turns** (e.g. target scene absent from all assigned sheets or `[COPY_HALLUCINATION]`), stop searching immediately and post `@coordinator [blocker] <clip_ids> <reason>` so the Coordinator can supply a `--custom-window` or fallback shot.
+     - **Strictly BAN bare `run_command`** (`ffmpeg`, `ffprobe`, `ls`, `find`, or ad-hoc `python3 -c` scripts) — the **ONLY** permitted shell commands are:
+       - `python3 <work_dir>/_worker_tools.py check-patch --script <work_dir>/script_validated.json --patch <work_dir>/patch_<k>.json [--exclude-ranges "<ranges>"]`
+       - `python3 <work_dir>/_worker_tools.py inspect-clips --script <work_dir>/script_validated.json --ids <id1,id2,...>`
+     - **Strictly BAN calling `read_file` on full script JSON** (`script_raw.json`, `script_validated.json` — pass its path ONLY to the CLI flags above) or reading/`grep`ping plugin source code (`film_narration_cli.py`, `_worker_tools.py`). The validator does **NOT** enforce global monotonic timestamps (opening cold-hook clips and localized adjustments are allowed).
+   - **4-Turn Blocker Circuit-Breaker**: If any clip remains unresolved after **4 turns** (e.g. target scene absent from all assigned sheets or `[COPY_HALLUCINATION]`), stop searching immediately and post `@coordinator [blocker] <batch_id> (k/K) <clip_ids> <reason>` so the Coordinator can supply a `--custom-window` or fallback shot.
 2. For each assigned mismatched `_id`:
    - Choose a clean `[start, end]` window strictly inside one of the listed **`free_gaps`** (zero overlap with `locked_neighbors` and zero intrusion into hard-exclusion ranges) where **both** `20%` (`[1/2]`) and `75%` (`[2/2]`) clearly show the target scene/character/prop with zero intro/title-card/black-frame leakage.
-   - **Coordinated Neighbor Shift (`adjustable_neighbors`)**: If strict `free_gaps` cannot fit the target scene because an adjacent `OST=0` clip in `adjustable_neighbors` occupies the needed 2–4s window, you may emit a coordinated timestamp patch for that `adjustable_neighbor` in the **same** `patch_<k>.json`—provided the neighbor still meets its `min_duration_sec`, still matches its own visual scene on the sheet, and has zero overlap with all other clips. Never touch `locked_neighbors`.
+   - **Coordinated Neighbor Shift (`adjustable_neighbors`), `broll_candidates` & `OST=1` Leading-Silence Trimming**:
+     - If strict `free_gaps` cannot fit the target scene because an adjacent `OST=0` clip in `adjustable_neighbors` occupies the needed 2–4s window, emit a coordinated timestamp patch for that `adjustable_neighbor` in the **same** `patch_<k>.json`—provided the neighbor still meets its `min_duration_sec`, matches its own visual scene on the sheet, and has zero overlap with all other clips. Never touch `locked_neighbors` except when trimming excess leading silence on an `OST=1` neighbor as explicitly flagged below.
+     - For abstract/worldbuilding/lore mismatches lacking direct dialogue anchors, consult `broll_candidates` (when provided in `recheck_shard_k.json`) to pick a clean, non-overlapping establishing/atmosphere shot.
+     - For `OST=1` clips reporting `first_dialogue_sec` / `leading_silence_sec` (e.g. `OST1_EXCESS_LEAD_SILENCE`), trim the clip's start forward up to `first_dialogue_sec - 0.3s` so the clip opens directly on spoken dialogue instead of dead air or a preceding scene.
    - Respect the validator's dual-CPS pacing ceiling (**`p10_safe_cps <= 1.50`**, i.e., **`duration_sec >= min_duration_sec` from `recheck_shard_k.json`** to guarantee zero `tpad` freeze-frames; aim for `<= 1.30` for smooth pacing).
    - **Preserve 100% of `narration` text & Short-Window Comma Splitting (`replace_with`)**: Never delete, paraphrase, or add words. When a physical shot is too short for `min_duration_sec` and shifting fails in 1 round (or a sentence spans two distinct visual shots/close-ups lasting `1.5–2.5s`), **split the `OST=0` item cleanly at a comma/clause punctuation boundary via `replace_with` into 2 consecutive clips** so the concatenation of `narration` across sub-clips is character-for-character identical to the original and converges in 1 round.
 3. Output **strict JSON only** to the assigned patch file (`<work_dir>/patch_<k>.json`), matching `apply-patches` schema:
@@ -243,7 +251,9 @@ Write a concise Markdown report to the assigned report path (e.g., `<work_dir>/v
   ]
 }
 ```
-4. **CRITICAL**: You MUST invoke `post_message` — writing text without calling `post_message` leaves you silent and deadlocks the coordinator. Follow the **Last-Sibling Monotonic `seq` Barrier**: post silent no-`@` `[shard-done] <batch_id> (k/K) <patch_path> (<count> patched)`, then `read_board(since=<batch_start_seq>)` — ONLY the worker whose `[shard-done]` has the highest `seq` among all `K` distinct shards posts `@coordinator [batch-done] <batch_id> (K/K)` (post `@coordinator [blocker] ...` immediately on any error or after 4 unresolved turns).
+4. **Mandatory `check-patch` Self-Check & Strict 2-Turn Worker Barrier (§0)**:
+   - Before posting `[shard-done]`, you **MUST** run `python3 <work_dir>/_worker_tools.py check-patch --script <work_dir>/script_validated.json --patch <work_dir>/patch_<k>.json` (with `--exclude-ranges` if provided) and fix any reported errors until `"valid": true`.
+   - **CRITICAL**: You MUST invoke `post_message` — writing text without calling `post_message` leaves you silent and deadlocks the coordinator. Follow the **Strict 2-Turn Worker Barrier (§0)**: **Turn A** calls `post_message(text="[shard-done] <batch_id> (k/K) <patch_path> (<count> patched)")` **ALONE** (never with `read_board` in the same turn); **Turn B** calls `read_board(since=<batch_start_seq>, limit=100)` — count distinct shards `1..K` with `[shard-done]` OR `[blocker]`, and ONLY if all `K` shards have posted a terminal status and your `[shard-done]` has the highest `seq`, post `@coordinator [batch-done] <batch_id> (<done_count>/<K>)` (post `@coordinator [blocker] <batch_id> (k/K) ...` immediately on any error or after 4 unresolved turns).
 
 ---
 
@@ -257,8 +267,8 @@ Write a concise Markdown report to the assigned report path (e.g., `<work_dir>/v
 3. **Subtitle-to-Scene Sync**: Confirm the header timestamp/subtitle snippet matches the on-screen burned-in subtitle and visual scene. Note that QA contact sheet tiles carry `[OST=0]` or `[OST=1 原声]` labels: `[OST=0]` tiles show narration subtitles, while **`[OST=1 原声]` tiles intentionally preserve original subtitles without narration mask or burned narration subtitles (do NOT flag as FAIL)**.
 4. **No Artifacts or Leakage**: Confirm no intro/outro/credits/title-card leakage, stretched aspect ratio, or unexpected solid black frames.
 
-**Output Format** (post directly via `post_message` in ≤ 6 lines):
-- **CRITICAL**: You MUST invoke the `post_message` tool (e.g. `post_message(text="@coordinator [done] ...")`) — writing text without calling `post_message` leaves you silent and deadlocks the coordinator.
+**Output Format** (post directly via `post_message` in ≤ 6 lines; single-worker protocol per §0):
+- **CRITICAL**: You MUST invoke the `post_message` tool (`post_message(text="@coordinator [done] ...")`) — writing text without calling `post_message` leaves you silent and deadlocks the coordinator.
 - `Verdict`: `PASS` or `FAIL`
 - `CJK Glyphs`: `<pass/issue>`
 - `Framing & Sub Clearance`: `<pass/issue>`

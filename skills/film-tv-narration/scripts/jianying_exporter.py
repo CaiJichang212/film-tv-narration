@@ -6,14 +6,15 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Sequence
 
-from media_engine import resolve_resolution
+from media_engine import _split_subtitle_cues, resolve_resolution
 from tts_engine import build_atempo_filter_chain
 
 
@@ -37,9 +38,11 @@ def _probe_audio_duration_ms(audio_path: Path) -> int:
                 "default=noprint_wrappers=1:nokey=1",
                 str(audio_path),
             ],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             check=True,
+            timeout=30,
         )
         val = float((proc.stdout or "").strip())
         return max(0, int(round(val * 1000.0)))
@@ -65,9 +68,11 @@ def _synthesize_atempo_audio(src_audio: Path, dst_audio: Path, tempo_rate: float
                 filter_chain,
                 str(dst_audio),
             ],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             check=True,
+            timeout=120,
         )
         return dst_audio.exists() and dst_audio.stat().st_size > 0
     except Exception:
@@ -94,7 +99,10 @@ def export_plaintext_jianying_draft(
     if not root.exists():
         raise FileNotFoundError(f"Jianying draft directory does not exist: {root}")
 
-    safe_name = str(draft_name or f"NarratoAI_{int(time.time())}").strip()
+    raw_name = str(draft_name or f"NarratoAI_{int(time.time())}").strip()
+    safe_name = re.sub(r"[\\/]+", "_", raw_name).replace("..", "_").strip("._ ")
+    if not safe_name:
+        safe_name = f"NarratoAI_{int(time.time())}"
     draft_dir = root / safe_name
     media_dir = draft_dir / "media"
     media_dir.mkdir(parents=True, exist_ok=True)
@@ -158,15 +166,26 @@ def export_plaintext_jianying_draft(
             }
         )
 
-        raw_tts_ms = int(clip.get("tts_dur_ms") or 0)
+        paced_tts_ms = int(clip.get("tts_dur_ms") or 0)
         clip_unscaled = bool(clip.get("tts_raw_unscaled", tts_raw_unscaled))
         clip_rate = float(clip.get("voice_rate") or voice_rate or 1.0)
-        tts_target_us = min(dur_us, _us(raw_tts_ms)) if raw_tts_ms > 0 else dur_us
+        clip_volume = float(clip.get("tts_volume") if clip.get("tts_volume") is not None else 1.0)
+        tts_target_us = min(dur_us, _us(paced_tts_ms)) if paced_tts_ms > 0 else dur_us
 
         tts_path = str(clip.get("tts_path") or "").strip()
         if tts_path and Path(tts_path).exists():
             src_audio = Path(tts_path).expanduser().resolve()
             dst_audio = media_dir / f"tts_{idx:04d}{src_audio.suffix or '.mp3'}"
+
+            # Resolve true unpaced raw audio duration on disk to avoid truncation or double-scaling
+            raw_tts_ms = int(clip.get("raw_tts_dur_ms") or 0)
+            if raw_tts_ms <= 0:
+                raw_tts_ms = _probe_audio_duration_ms(src_audio)
+            if raw_tts_ms <= 0:
+                if clip_unscaled and abs(clip_rate - 1.0) > 0.01 and paced_tts_ms > 0:
+                    raw_tts_ms = int(round(paced_tts_ms * clip_rate))
+                else:
+                    raw_tts_ms = paced_tts_ms
 
             # Determine if raw TTS needs tempo pacing to prevent end-of-clip truncation
             effective_tempo = 1.0
@@ -202,7 +221,7 @@ def export_plaintext_jianying_draft(
                     speed_fallback_count += 1
                     audio_seg_speed = round(effective_tempo, 4)
                     full_src_us = _us(raw_tts_ms) if raw_tts_ms > 0 else _us(int(round(dur_ms * effective_tempo)))
-                    paced_tgt_ms = int(round((raw_tts_ms if raw_tts_ms > 0 else dur_ms) / effective_tempo))
+                    paced_tgt_ms = int(round(raw_tts_ms / effective_tempo)) if raw_tts_ms > 0 else dur_ms
                     audio_src_us = full_src_us
                     audio_tgt_us = min(dur_us, _us(paced_tgt_ms)) if paced_tgt_ms > 0 else dur_us
                     tts_target_us = audio_tgt_us
@@ -211,8 +230,10 @@ def export_plaintext_jianying_draft(
                     extra_refs.append(sp_id)
             else:
                 shutil.copy2(src_audio, dst_audio)
-                audio_src_us = tts_target_us
-                audio_tgt_us = tts_target_us
+                eff_ms = raw_tts_ms if raw_tts_ms > 0 else (paced_tts_ms if paced_tts_ms > 0 else dur_ms)
+                audio_src_us = min(dur_us, _us(eff_ms)) if eff_ms > 0 else dur_us
+                audio_tgt_us = audio_src_us
+                tts_target_us = audio_tgt_us
 
             audio_materials.append(
                 {
@@ -228,7 +249,7 @@ def export_plaintext_jianying_draft(
                 "material_id": a_mat_id,
                 "source_timerange": {"start": 0, "duration": audio_src_us},
                 "target_timerange": {"start": start_us, "duration": audio_tgt_us},
-                "volume": 1.0,
+                "volume": clip_volume,
                 "speed": audio_seg_speed,
             }
             if extra_refs:
@@ -238,21 +259,36 @@ def export_plaintext_jianying_draft(
         # Editable text subtitle track: OST=0 narration only (skip '播放原片+N' for OST=1)
         narration = str(clip.get("narration") or "").strip()
         if not is_ost1 and narration and not narration.startswith("播放原片"):
-            t_mat_id = str(uuid.uuid4()).upper()
-            text_materials.append(
-                {
-                    "id": t_mat_id,
-                    "type": "subtitle",
-                    "content": json.dumps({"text": narration}, ensure_ascii=False),
-                }
+            cue_dur_ms = max(100, tts_target_us // 1000)
+            max_chars = 16 if height > width else 24
+            sub_cues = _split_subtitle_cues(
+                start_ms,
+                start_ms + cue_dur_ms,
+                narration,
+                max_chars=max_chars,
             )
-            text_segments.append(
-                {
-                    "id": str(uuid.uuid4()).upper(),
-                    "material_id": t_mat_id,
-                    "target_timerange": {"start": start_us, "duration": tts_target_us},
-                }
-            )
+            if not sub_cues:
+                sub_cues = [(start_ms, start_ms + cue_dur_ms, narration)]
+            for c_start_ms, c_end_ms, chunk in sub_cues:
+                c_text = chunk.replace("\\N", "\n")
+                c_start_us = _us(c_start_ms)
+                c_dur_us = max(1, _us(c_end_ms - c_start_ms))
+                t_mat_id = str(uuid.uuid4()).upper()
+                text_materials.append(
+                    {
+                        "id": t_mat_id,
+                        "type": "subtitle",
+                        "content": json.dumps({"text": c_text}, ensure_ascii=False),
+                    }
+                )
+                text_segments.append(
+                    {
+                        "id": str(uuid.uuid4()).upper(),
+                        "material_id": t_mat_id,
+                        "target_timerange": {"start": c_start_us, "duration": c_dur_us},
+                        "clip": {"transform": {"x": 0.0, "y": -0.8}},
+                    }
+                )
 
     tracks = [
         {"id": str(uuid.uuid4()).upper(), "type": "video", "segments": video_segments},
@@ -313,8 +349,8 @@ def export_jianying_from_manifest(
     manifest_path: str | Path,
     draft_root_dir: str | Path,
     draft_name: str = "",
-    aspect: str = "16:9",
-    quality: str = "1080p",
+    aspect: str = "",
+    quality: str = "",
 ) -> Dict[str, Any]:
     """Export a Jianying draft directly from an existing render_manifest.json without re-rendering."""
     mp = Path(manifest_path).expanduser().resolve()

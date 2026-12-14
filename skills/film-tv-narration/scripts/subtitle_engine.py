@@ -8,9 +8,12 @@ from __future__ import annotations
 import math
 import os
 import re
+import shutil
+import subprocess
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 
 def __getattr__(name: str) -> Any:
@@ -20,13 +23,13 @@ def __getattr__(name: str) -> Any:
         return _requests
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-TIMESTAMP_RE = re.compile(r"^\d{2}:\d{2}:\d{2},\d{3}$")
+TIMESTAMP_RE = re.compile(r"^(?:\d{2}:)?\d{2}:\d{2},\d{3}$")
 SCRIPT_RANGE_RE = re.compile(
     r"^(?P<start>\d{2}:\d{2}:\d{2}[,.]\d{3})-(?P<end>\d{2}:\d{2}:\d{2}[,.]\d{3})$"
 )
 SRT_RANGE_RE = re.compile(
-    r"(?P<start>\d{2}:\d{2}:\d{2}[,.]\d{3})\s*-->\s*"
-    r"(?P<end>\d{2}:\d{2}:\d{2}[,.]\d{3})"
+    r"(?P<start>(?:\d{2}:)?\d{2}:\d{2}[,.]\d{3})\s*-->\s*"
+    r"(?P<end>(?:\d{2}:)?\d{2}:\d{2}[,.]\d{3})"
 )
 VIDEO_HEADER_RE = re.compile(r"^#\s*视频\s*(?P<video_id>\d+)(?:\s*[:：]\s*(?P<video_name>.+?))?\s*$")
 
@@ -42,14 +45,19 @@ OVERLONG_SOURCE_TRIM_RATIO = 1.35
 OVERLONG_SOURCE_TRIM_MIN_SEC = 6.0
 PUBLIC_SCRIPT_FIELDS = ["_id", "video_id", "video_name", "timestamp", "picture", "narration", "OST"]
 _HTML_TAG_RE = re.compile(r"</?[a-zA-Z][^>]*>")
-_ASS_OVERRIDE_RE = re.compile(r"\{\\[^}]*\}")
+_VTT_TIMESTAMP_TAG_RE = re.compile(r"<(?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{3}>")
+_ASS_OVERRIDE_RE = re.compile(r"\{[^}]*\\[^}]*\}")
 _ASS_TIME_RE = re.compile(r"^(?P<h>\d+):(?P<m>\d{1,2}):(?P<s>\d{1,2})[.,](?P<frac>\d{1,3})$")
-_ASS_DRAWING_RE = re.compile(r"\{\\[^}]*p[1-9][^}]*\}", re.IGNORECASE)
+_ASS_DRAWING_RE = re.compile(
+    r"\{[^}]*\\p[1-9]\d*(?![a-zA-Z])[^}]*\}.*?(?:\{[^}]*\\p0(?![a-zA-Z0-9])[^}]*\}|$)",
+    re.IGNORECASE,
+)
 
 
 def strip_subtitle_markup(text: str) -> str:
-    """Remove HTML (<font ...>, <i>, <b>) and ASS ({\\...}) inline styling tags from subtitle text."""
+    """Remove HTML (<font ...>, <i>, <b>), WebVTT (<00:00:12.500>), and ASS ({\\...}) inline styling tags from subtitle text."""
     cleaned = _HTML_TAG_RE.sub("", str(text or ""))
+    cleaned = _VTT_TIMESTAMP_TAG_RE.sub("", cleaned)
     cleaned = _ASS_OVERRIDE_RE.sub("", cleaned)
     return cleaned
 
@@ -72,10 +80,11 @@ def _ass_timestamp_to_ms(raw: str) -> Optional[int]:
 
 
 def _looks_like_ass(content: str, sub_path: str = "") -> bool:
+    raw = str(content or "")
+    low = raw.lower()
     if sub_path and Path(sub_path).suffix.lower() in {".ass", ".ssa"}:
-        return True
-    low = str(content or "").lower()
-    return "[events]" in low and "dialogue:" in low and not SRT_RANGE_RE.search(content)
+        return "dialogue:" in low or not SRT_RANGE_RE.search(raw)
+    return "[events]" in low and "dialogue:" in low and not SRT_RANGE_RE.search(raw)
 
 
 def ass_to_srt_text(content: str, *, strip_tags: bool = True) -> str:
@@ -126,9 +135,8 @@ def ass_to_srt_text(content: str, *, strip_tags: bool = True) -> str:
             continue
 
         raw_text = row.get("text", "")
-        if _ASS_DRAWING_RE.search(raw_text):
-            continue
-        text = raw_text.replace("\\N", " ").replace("\\n", " ").replace("\\h", " ")
+        cleaned_raw = _ASS_DRAWING_RE.sub("", raw_text)
+        text = cleaned_raw.replace("\\N", " ").replace("\\n", " ").replace("\\h", " ")
         if strip_tags:
             text = strip_subtitle_markup(text)
         text = re.sub(r"\s+", " ", text).strip()
@@ -138,8 +146,15 @@ def ass_to_srt_text(content: str, *, strip_tags: bool = True) -> str:
 
     parsed.sort(key=lambda item: (item[0], item[1], item[2]))
     blocks: List[str] = []
-    for idx, (s_ms, e_ms, _ord, text) in enumerate(parsed, start=1):
-        blocks.append(f"{idx}\n{ms_to_timestamp(s_ms)} --> {ms_to_timestamp(e_ms)}\n{text}")
+    seen_cues: set[Tuple[int, int, str]] = set()
+    cue_idx = 0
+    for s_ms, e_ms, _ord, text in parsed:
+        cue_key = (s_ms, e_ms, text)
+        if cue_key in seen_cues:
+            continue
+        seen_cues.add(cue_key)
+        cue_idx += 1
+        blocks.append(f"{cue_idx}\n{ms_to_timestamp(s_ms)} --> {ms_to_timestamp(e_ms)}\n{text}")
     return "\n\n".join(blocks) + ("\n" if blocks else "")
 
 
@@ -310,10 +325,12 @@ def parse_per_video_float_map(
 
 
 def detect_subtitle_encoding(path: str | Path) -> str:
-    """Detect subtitle file text encoding with BOM-first UTF-16/UTF-8 priority."""
+    """Detect subtitle file text encoding with BOM-first UTF-32/UTF-16/UTF-8 priority."""
     raw = Path(path).read_bytes()
     if raw.startswith(b"\xef\xbb\xbf"):
         return "utf-8-sig"
+    if raw.startswith(b"\xff\xfe\x00\x00") or raw.startswith(b"\x00\x00\xfe\xff"):
+        return "utf-32"
     if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
         return "utf-16"
     # Detect BOM-less UTF-16 by checking NUL byte density on even/odd positions
@@ -326,7 +343,7 @@ def detect_subtitle_encoding(path: str | Path) -> str:
             return "utf-16-le"
         if even_nuls / half > 0.25 and odd_nuls / half < 0.05:
             return "utf-16-be"
-    for enc in ("utf-8", "gb18030", "gbk", "utf-16"):
+    for enc in ("utf-8", "gb18030", "big5", "cp1252", "latin-1"):
         try:
             raw.decode(enc)
             return enc
@@ -336,10 +353,12 @@ def detect_subtitle_encoding(path: str | Path) -> str:
 
 
 def read_subtitle_text(path: str | Path) -> str:
-    """Read SRT/ASS/SSA/text subtitle file with BOM-first automatic encoding detection."""
+    """Read SRT/ASS/SSA/VTT/text subtitle file with BOM-first automatic encoding detection."""
     raw = Path(path).read_bytes()
     if raw.startswith(b"\xef\xbb\xbf"):
         return raw.decode("utf-8-sig", errors="replace")
+    if raw.startswith(b"\xff\xfe\x00\x00") or raw.startswith(b"\x00\x00\xfe\xff"):
+        return raw.decode("utf-32", errors="replace")
     if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
         return raw.decode("utf-16", errors="replace")
     enc = detect_subtitle_encoding(path)
@@ -353,9 +372,15 @@ def timestamp_to_ms(timestamp: str) -> int:
     value = str(timestamp or "").strip().replace(".", ",")
     if not TIMESTAMP_RE.match(value):
         raise ValueError(f"时间戳格式错误: {timestamp}")
-    hh, mm, rest = value.split(":")
+    parts = value.split(":")
+    if len(parts) == 2:
+        hh = 0
+        mm, rest = parts
+    else:
+        hh_s, mm, rest = parts
+        hh = int(hh_s)
     ss, ms = rest.split(",")
-    return ((int(hh) * 60 + int(mm)) * 60 + int(ss)) * 1000 + int(ms)
+    return ((hh * 60 + int(mm)) * 60 + int(ss)) * 1000 + int(ms)
 
 
 def ms_to_timestamp(ms: int) -> str:
@@ -391,23 +416,30 @@ def transform_srt_timestamps(
     *,
     scale: float = 1.0,
     offset_seconds: float = 0.0,
+    time_map_fn: Optional[Callable[[float], float]] = None,
 ) -> str:
-    """Apply affine transform (t_new = t * scale + offset_seconds) to all SRT timestamp ranges."""
+    """Apply affine transform (t_new = t * scale + offset_seconds) or custom time_map_fn(old_sec -> new_sec) to all SRT/VTT timestamp ranges."""
     sc = float(scale if scale is not None else 1.0)
-    if sc <= 0.0:
+    if time_map_fn is None and sc <= 0.0:
         raise ValueError(f"Subtitle time scale must be > 0, got {sc}")
     offset_ms = float(offset_seconds or 0.0) * 1000.0
-    if abs(sc - 1.0) <= 1e-7 and abs(offset_ms) <= 1e-3:
+    if time_map_fn is None and abs(sc - 1.0) <= 1e-7 and abs(offset_ms) <= 1e-3:
         return str(content or "")
 
     def _replace(match: re.Match[str]) -> str:
         s_ms = timestamp_to_ms(match.group("start"))
         e_ms = timestamp_to_ms(match.group("end"))
-        dur_ms = max(100, int(round((e_ms - s_ms) * sc)))
-        new_s = max(0, int(round(s_ms * sc + offset_ms)))
-        new_e = max(new_s + min(dur_ms, 100), int(round(e_ms * sc + offset_ms)))
-        if new_e <= new_s:
-            new_e = new_s + 100
+        if time_map_fn is not None:
+            new_s = max(0, int(round(float(time_map_fn(s_ms / 1000.0)) * 1000.0)))
+            new_e = max(0, int(round(float(time_map_fn(e_ms / 1000.0)) * 1000.0)))
+            if new_e <= new_s:
+                new_e = new_s + 100
+        else:
+            dur_ms = max(100, int(round((e_ms - s_ms) * sc)))
+            new_s = max(0, int(round(s_ms * sc + offset_ms)))
+            new_e = max(new_s + min(dur_ms, 100), int(round(e_ms * sc + offset_ms)))
+            if new_e <= new_s:
+                new_e = new_s + 100
         return f"{ms_to_timestamp(new_s)} --> {ms_to_timestamp(new_e)}"
 
     return SRT_RANGE_RE.sub(_replace, str(content or ""))
@@ -418,10 +450,11 @@ def transform_ass_timestamps(
     *,
     scale: float = 1.0,
     offset_seconds: float = 0.0,
+    time_map_fn: Optional[Callable[[float], float]] = None,
 ) -> Tuple[str, int]:
-    """Apply affine transform (t_new = t * scale + offset_seconds) to ASS/SSA Dialogue/Comment cues while preserving styles/tags."""
+    """Apply affine transform (t_new = t * scale + offset_seconds) or custom time_map_fn(old_sec -> new_sec) to ASS/SSA Dialogue/Comment cues while preserving styles/tags."""
     sc = float(scale if scale is not None else 1.0)
-    if sc <= 0.0:
+    if time_map_fn is None and sc <= 0.0:
         raise ValueError(f"Subtitle time scale must be > 0, got {sc}")
     offset_ms = float(offset_seconds or 0.0) * 1000.0
 
@@ -457,7 +490,14 @@ def transform_ass_timestamps(
                 s_ms = _ass_timestamp_to_ms(parts[start_idx])
                 e_ms = _ass_timestamp_to_ms(parts[end_idx])
                 if s_ms is not None and e_ms is not None:
-                    if abs(sc - 1.0) > 1e-7 or abs(offset_ms) > 1e-3:
+                    if time_map_fn is not None:
+                        new_s = max(0, int(round(float(time_map_fn(s_ms / 1000.0)) * 1000.0)))
+                        new_e = max(0, int(round(float(time_map_fn(e_ms / 1000.0)) * 1000.0)))
+                        if new_e <= new_s and e_ms > s_ms:
+                            new_e = new_s + 100
+                        parts[start_idx] = _ms_to_ass_timestamp(new_s)
+                        parts[end_idx] = _ms_to_ass_timestamp(new_e)
+                    elif abs(sc - 1.0) > 1e-7 or abs(offset_ms) > 1e-3:
                         dur_ms = max(100, int(round(max(0, e_ms - s_ms) * sc)))
                         new_s = max(0, int(round(s_ms * sc + offset_ms)))
                         new_e = max(new_s + min(dur_ms, 100), int(round(e_ms * sc + offset_ms)))
@@ -535,11 +575,6 @@ def calibrate_subtitle_file(
         "scale": round(float(scale), 6),
         "offset_seconds": round(float(offset_seconds), 3),
     }
-
-
-def shift_srt_timestamps(content: str, offset_seconds: float) -> str:
-    """Shift all SRT timestamp ranges in text by offset_seconds (clamped to >= 00:00:00,000)."""
-    return transform_srt_timestamps(content, scale=1.0, offset_seconds=offset_seconds)
 
 
 def combine_subtitles(
@@ -678,12 +713,14 @@ def _coerce_positive_int(value: Any) -> Optional[int]:
 
 _INTERNAL_PAUSE_PUNCT_RE = re.compile(r"(?:…+|—+|[，。！？；：、,!?;:])")
 _TRAILING_PUNCT_STRIP = "，。！？；：、—…,.!?;: \t\r\n"
+_QUOTE_BRACKET_CHARS = "“”\"'‘’()（）[]【】《》<>·~-"
 _SPOKEN_TOKEN_RE = re.compile(
     r"(?P<pct>\d+(?:\.\d+)?%)"
     r"|(?P<year>(?:1[89]|20)\d{2})(?=\s*年)"
     r"|(?P<num>\d+(?:\.\d+)?)"
     r"|(?P<word>[A-Za-z]+)"
     r"|(?P<cjk>[\u4e00-\u9fff])"
+    r"|(?P<other>[^\s，。！？；：、—…,.!?;:])"
 )
 
 
@@ -745,9 +782,10 @@ def _number_str_to_zh_syllables(num_str: str) -> int:
 def spoken_equivalent_chars(text: str) -> float:
     """Compute spoken-equivalent Chinese character count for TTS duration & pacing estimation.
 
-    - Expands multi-digit numbers/years/percentages to spoken Chinese syllable count.
-    - Weights internal Chinese/ASCII pause punctuation (，。！？；：、—… / ,!?;:) at +0.8
-      equivalent chars each (on top of base non-space spoken length).
+    - Expands multi-digit numbers/years (1800-2099)/leading-zero codes/percentages/>=10^8 亿 to spoken Chinese syllables.
+    - Weights non-quote/non-bracket symbols at 0.5 equivalent chars.
+    - Weights internal Chinese/ASCII pause punctuation (，。！？；：、—… / ,!?;:) at 1.8
+      equivalent chars each (1.0 base char + 0.8 pause weight) plus 1.0 for trailing punctuation.
     """
     raw = str(text or "").strip()
     if not raw:
@@ -771,8 +809,11 @@ def spoken_equivalent_chars(text: str) -> float:
                 spoken_units += max(1.0, len(w) * 0.5)
         elif m.group("cjk"):
             spoken_units += 1.0
+        elif m.group("other"):
+            if m.group("other") not in _QUOTE_BRACKET_CHARS:
+                spoken_units += 0.5
 
-    # Weight internal pause punctuation (excluding sentence-final trailing punctuation) at +0.8 each
+    # Weight internal pause clusters at 1.8 (1.0 base char + 0.8 pause) and trailing punctuation at 1.0
     body_for_pauses = raw.rstrip(_TRAILING_PUNCT_STRIP)
     internal_pauses = len(_INTERNAL_PAUSE_PUNCT_RE.findall(body_for_pauses))
     trailing_punct = 1.0 if len(body_for_pauses) < len(raw) else 0.0
@@ -830,7 +871,7 @@ def _max_narration_chars(
     """Hard ceiling using slow-tail p10_safe_cps preventing >1.50x slowdown / tpad freeze-frames."""
     duration_sec = max(0.0, (end_ms - start_ms) / 1000.0)
     cps = float(p10_safe_cps) if (p10_safe_cps and float(p10_safe_cps) > 0) else p10_safe_narration_cps(voice_rate)
-    return max(6, int(duration_sec * cps * PACING_P10_FREEZE_RATIO_LIMIT))
+    return max(2, int(duration_sec * cps * PACING_P10_FREEZE_RATIO_LIMIT))
 
 
 def _warn_narration_chars(
@@ -843,7 +884,7 @@ def _warn_narration_chars(
     """Soft warning ceiling (~1.30x slowdown against expected_cps) to keep visual pacing smooth."""
     duration_sec = max(0.0, (end_ms - start_ms) / 1000.0)
     cps = float(expected_cps) if (expected_cps and float(expected_cps) > 0) else effective_narration_cps(voice_rate)
-    return max(5, int(duration_sec * cps * PACING_WARN_RATIO_LIMIT))
+    return max(2, int(duration_sec * cps * PACING_WARN_RATIO_LIMIT))
 
 
 def normalize_script_video_sources(
@@ -1156,11 +1197,20 @@ def _episode_keys_compatible(
     return True
 
 
+def _canonical_path_key(path: str | Path) -> str:
+    p = Path(path).expanduser()
+    try:
+        return str(p.resolve())
+    except OSError:
+        return str(p)
+
+
 def discover_subtitle_for_video(
     video_path: str | Path,
     *,
     search_dirs: Optional[Sequence[str | Path]] = None,
-    extensions: Sequence[str] = (".srt", ".ass", ".ssa"),
+    extensions: Sequence[str] = (".srt", ".ass", ".ssa", ".vtt"),
+    exclude_paths: Optional[Iterable[str | Path]] = None,
 ) -> Optional[Path]:
     """Discover the best matching subtitle file for a video.
 
@@ -1174,14 +1224,12 @@ def discover_subtitle_for_video(
     vp = Path(video_path).expanduser()
     ext_list = [e.lower() if e.startswith(".") else f".{e.lower()}" for e in extensions]
     ext_rank = {e: idx for idx, e in enumerate(ext_list)}
+    excluded: set[str] = {_canonical_path_key(p) for p in (exclude_paths or ())}
 
     dirs: List[Path] = []
     seen_dirs: set[str] = set()
     for d in [vp.parent, *(Path(sd).expanduser() for sd in (search_dirs or ()))]:
-        try:
-            key = str(d.resolve())
-        except OSError:
-            key = str(d)
+        key = _canonical_path_key(d)
         if key not in seen_dirs and d.is_dir():
             seen_dirs.add(key)
             dirs.append(d)
@@ -1190,7 +1238,7 @@ def discover_subtitle_for_video(
     for d in dirs:
         for ext in ext_list:
             cand = d / f"{vp.stem}{ext}"
-            if cand.is_file():
+            if cand.is_file() and _canonical_path_key(cand) not in excluded:
                 return cand
 
     # Collect all candidate subtitle files across search dirs
@@ -1198,7 +1246,11 @@ def discover_subtitle_for_video(
     for dir_idx, d in enumerate(dirs):
         try:
             for entry in sorted(d.iterdir()):
-                if entry.is_file() and entry.suffix.lower() in ext_rank:
+                if (
+                    entry.is_file()
+                    and entry.suffix.lower() in ext_rank
+                    and _canonical_path_key(entry) not in excluded
+                ):
                     candidates.append((dir_idx, entry))
         except OSError:
             continue
@@ -1252,18 +1304,27 @@ def pair_subtitles_to_videos(
     subtitle_paths: Optional[Sequence[str | Path]] = None,
     *,
     search_dirs: Optional[Sequence[str | Path]] = None,
-    extensions: Sequence[str] = (".srt", ".ass", ".ssa"),
+    extensions: Sequence[str] = (".srt", ".ass", ".ssa", ".vtt"),
 ) -> Dict[str, Optional[Path]]:
     """Pair each video path with its best matching subtitle path (from explicit pool or directory discovery)."""
     if not subtitle_paths:
-        return {
-            str(vp): discover_subtitle_for_video(vp, search_dirs=search_dirs, extensions=extensions)
-            for vp in video_paths
-        }
+        used_paths: set[str] = set()
+        result: Dict[str, Optional[Path]] = {}
+        for vp in video_paths:
+            matched = discover_subtitle_for_video(
+                vp,
+                search_dirs=search_dirs,
+                extensions=extensions,
+                exclude_paths=used_paths,
+            )
+            result[str(vp)] = matched
+            if matched is not None:
+                used_paths.add(_canonical_path_key(matched))
+        return result
 
     pool = [Path(sp).expanduser() for sp in subtitle_paths]
     used: set[int] = set()
-    result: Dict[str, Optional[Path]] = {}
+    result = {}
     for vp_raw in video_paths:
         vp = Path(vp_raw).expanduser()
         vid_norm = normalize_media_stem(vp.name)
@@ -1281,7 +1342,21 @@ def pair_subtitles_to_videos(
                 if i not in used and normalize_media_stem(sp.name) == vid_norm:
                     chosen_idx = i
                     break
-        # Tier 3: episode key
+        # Tier 3: normalized stem containment (respecting episode key if present)
+        if chosen_idx is None and vid_norm and len(vid_norm) >= 3:
+            for i, sp in enumerate(pool):
+                if i in used:
+                    continue
+                sub_norm = normalize_media_stem(sp.name)
+                if not sub_norm or len(sub_norm) < 3:
+                    continue
+                if vid_norm in sub_norm or sub_norm in vid_norm:
+                    sub_ep = extract_episode_key(sp.name)
+                    if vid_ep is not None and sub_ep is not None and not _episode_keys_compatible(vid_ep, sub_ep):
+                        continue
+                    chosen_idx = i
+                    break
+        # Tier 4: episode key
         if chosen_idx is None and vid_ep is not None:
             for i, sp in enumerate(pool):
                 if i not in used and _episode_keys_compatible(vid_ep, extract_episode_key(sp.name)):
@@ -1294,6 +1369,52 @@ def pair_subtitles_to_videos(
         else:
             result[str(vp_raw)] = None
     return result
+
+
+_AUDIO_ONLY_EXTS = frozenset({".wav", ".mp3", ".m4a", ".flac", ".ogg", ".aac", ".opus"})
+
+
+def _extract_temp_audio_16k(src: Path, *, timeout: int = 300) -> Tuple[Path, Optional[str]]:
+    """Extract temporary 16kHz mono WAV audio via ffmpeg to avoid loading multi-GB video files into RAM."""
+    if src.suffix.lower() in _AUDIO_ONLY_EXTS:
+        return src, None
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return src, None
+    tmp_dir = tempfile.mkdtemp(prefix="narratoai_asr_")
+    wav_path = Path(tmp_dir) / f"{src.stem}_16k.wav"
+    cmd = [
+        ffmpeg_bin,
+        "-nostdin",
+        "-y",
+        "-v",
+        "error",
+        "-i",
+        str(src),
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        str(wav_path),
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=max(60, int(timeout)),
+            check=False,
+        )
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+    if proc.returncode != 0 or not wav_path.exists() or wav_path.stat().st_size == 0:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        stderr_tail = (proc.stderr or "").strip()[-400:]
+        raise RuntimeError(f"ffmpeg failed extracting 16kHz mono audio from {src.name}: {stderr_tail}")
+    return wav_path, tmp_dir
 
 
 def transcribe_video(
@@ -1309,9 +1430,7 @@ def transcribe_video(
     enable_spk: bool = False,
     timeout: int = 300,
 ) -> str:
-    """Standalone ASR transcription client supporting MiMo ASR, local FunASR-Pack, and FireRedASR."""
-    import requests
-
+    """Standalone ASR transcription client supporting MiMo ASR, local FunASR-Pack, FireRedASR, and Apple Silicon MLX Whisper."""
     src = Path(video_path).expanduser().resolve()
     if not src.exists():
         raise FileNotFoundError(f"Video file not found: {video_path}")
@@ -1319,24 +1438,59 @@ def transcribe_video(
     out.parent.mkdir(parents=True, exist_ok=True)
     backend = backend.strip().lower()
 
+    if backend == "mlx":
+        try:
+            import mlx_whisper  # type: ignore
+        except ImportError as exc:
+            raise RuntimeError(
+                "mlx_whisper is not installed. Install with: pip install mlx-whisper"
+            ) from exc
+        audio_path, tmp_dir = _extract_temp_audio_16k(src, timeout=timeout)
+        try:
+            mlx_kwargs: Dict[str, Any] = {}
+            if model and model.strip() and model.strip() != "mimo-v2.5-asr":
+                mlx_kwargs["path_or_hf_repo"] = model.strip()
+            if language and language.strip() and language.strip().lower() != "auto":
+                mlx_kwargs["language"] = language.strip()
+            result = mlx_whisper.transcribe(str(audio_path), **mlx_kwargs)
+        finally:
+            if tmp_dir:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+        segments = (result or {}).get("segments") or []
+        if segments:
+            srt_text = segments_to_srt(segments)
+        else:
+            raw_text = str((result or {}).get("text") or "").strip()
+            srt_text = f"1\n00:00:00,000 --> 00:00:05,000\n{raw_text}\n" if raw_text else ""
+        out.write_text(srt_text, encoding="utf-8")
+        return str(out)
+
     if backend == "mimo":
         if not api_key:
             raise RuntimeError("MiMo ASR API key is missing. Configure config/mimo_tts.env or pass --api-key.")
+        import requests
+
         base = (api_url or "https://api.xiaomimimo.com/v1").rstrip("/")
         endpoint = base if base.endswith("/audio/transcriptions") else f"{base}/audio/transcriptions"
         headers = {"Authorization": f"Bearer {api_key}"}
-        with src.open("rb") as fh:
-            resp = requests.post(
-                endpoint,
-                headers=headers,
-                files={"file": (src.name, fh, "application/octet-stream")},
-                data={
-                    "model": model or "mimo-v2.5-asr",
-                    "language": language or "zh",
-                    "response_format": "srt",
-                },
-                timeout=timeout,
-            )
+        upload_path, tmp_dir = _extract_temp_audio_16k(src, timeout=timeout)
+        try:
+            mime = "audio/wav" if upload_path.suffix.lower() == ".wav" else "application/octet-stream"
+            with upload_path.open("rb") as fh:
+                resp = requests.post(
+                    endpoint,
+                    headers=headers,
+                    files={"file": (upload_path.name, fh, mime)},
+                    data={
+                        "model": model or "mimo-v2.5-asr",
+                        "language": language or "zh",
+                        "response_format": "srt",
+                    },
+                    timeout=timeout,
+                )
+        finally:
+            if tmp_dir:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
         resp.raise_for_status()
         content_type = resp.headers.get("content-type", "")
         if "json" in content_type:
@@ -1348,6 +1502,8 @@ def transcribe_video(
         return str(out)
 
     if backend in {"local", "firered"}:
+        import requests
+
         default_url = "http://127.0.0.1:7867" if backend == "firered" else "http://127.0.0.1:7860"
         base = (api_url or default_url).rstrip("/")
         endpoint = base if base.endswith(("/asr", "/audio/transcriptions")) else f"{base}/asr"
@@ -1356,13 +1512,19 @@ def transcribe_video(
             if hotword:
                 form_data["hotword"] = hotword
             form_data["enable_spk"] = str(bool(enable_spk)).lower()
-        with src.open("rb") as fh:
-            resp = requests.post(
-                endpoint,
-                files={"file": (src.name, fh, "application/octet-stream")},
-                data=form_data,
-                timeout=timeout,
-            )
+        upload_path, tmp_dir = _extract_temp_audio_16k(src, timeout=timeout)
+        try:
+            mime = "audio/wav" if upload_path.suffix.lower() == ".wav" else "application/octet-stream"
+            with upload_path.open("rb") as fh:
+                resp = requests.post(
+                    endpoint,
+                    files={"file": (upload_path.name, fh, mime)},
+                    data=form_data,
+                    timeout=timeout,
+                )
+        finally:
+            if tmp_dir:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
         resp.raise_for_status()
         if "json" in resp.headers.get("content-type", ""):
             data = resp.json()
@@ -1377,4 +1539,4 @@ def transcribe_video(
         out.write_text(srt_text, encoding="utf-8")
         return str(out)
 
-    raise ValueError(f"Unsupported standalone ASR backend '{backend}'. Choose from: mimo, local, firered")
+    raise ValueError(f"Unsupported standalone ASR backend '{backend}'. Choose from: mimo, local, firered, mlx")

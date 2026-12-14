@@ -6,16 +6,23 @@
 from __future__ import annotations
 
 import copy
+import math
 import os
 import re
 import stat
+import sys
+import threading
+import urllib.parse
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 try:
     import tomllib  # Python 3.11+
 except ModuleNotFoundError:  # pragma: no cover
-    import tomli as tomllib  # type: ignore
+    try:
+        import tomli as tomllib  # type: ignore
+    except ModuleNotFoundError:
+        tomllib = None  # type: ignore
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 PLUGIN_ROOT = SCRIPT_DIR.parents[2]
@@ -28,13 +35,28 @@ DEFAULT_PROFILE_PATH = DEFAULT_PROFILE_DIR / "voice_config.toml"
 SECRET_FIELD_NAMES = frozenset(
     {
         "api_key",
+        "apikey",
+        "secret",
         "secret_key",
         "speech_key",
         "token",
+        "access_token",
+        "auth_token",
+        "authorization",
+        "password",
+        "passwd",
+        "client_secret",
         "sk",
         "ak",
     }
 )
+
+_SECRET_KEY_SUBSTR_RE = re.compile(r"(?:key|secret|token|password|passwd|auth|apikey)", re.IGNORECASE)
+_SECRET_KEY_WORD_RE = re.compile(r"(?:^|[_\-.])(?:sk|ak)(?:$|[_\-.])", re.IGNORECASE)
+_LEADING_ZERO_INT_RE = re.compile(r"^[+-]?0\d+$")
+
+MIN_VOICE_RATE = 0.25
+MAX_VOICE_RATE = 4.0
 
 _EXPORT_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$")
 _VAR_REF_RE = re.compile(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?")
@@ -197,6 +219,13 @@ def parse_shell_env_file(env_path: Path) -> Dict[str, str]:
     except OSError:
         return resolved
 
+    def _expand_var(match: re.Match[str]) -> str:
+        var_name = match.group(1)
+        env_val = os.environ.get(var_name, "")
+        if env_val != "":
+            return env_val
+        return resolved.get(var_name, "")
+
     for raw_line in raw_text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
@@ -209,16 +238,10 @@ def parse_shell_env_file(env_path: Path) -> Dict[str, str]:
             quote = raw_value[0]
             value = raw_value[1:-1]
             if quote == '"':
-                value = _VAR_REF_RE.sub(
-                    lambda m: resolved.get(m.group(1), os.environ.get(m.group(1), "")),
-                    value,
-                )
+                value = _VAR_REF_RE.sub(_expand_var, value)
         else:
             value = raw_value.split(" #", 1)[0].strip()
-            value = _VAR_REF_RE.sub(
-                lambda m: resolved.get(m.group(1), os.environ.get(m.group(1), "")),
-                value,
-            )
+            value = _VAR_REF_RE.sub(_expand_var, value)
         resolved[key] = value
     return resolved
 
@@ -243,23 +266,48 @@ def discover_mimo_env_path(explicit_path: Optional[Path] = None) -> Optional[Pat
     return None
 
 
+def _safe_int(raw: Any, default: int, *, min_value: Optional[int] = None) -> int:
+    try:
+        text = str(raw).strip()
+        if not text:
+            return default
+        val = int(float(text))
+    except (TypeError, ValueError):
+        return default
+    if min_value is not None and val < min_value:
+        return default
+    return val
+
+
 def load_mimo_speech_from_env(env_path: Optional[Path] = None) -> Dict[str, Any]:
     """Load MiMo TTS & ASR settings from discovered config file or process environment."""
     discovered = discover_mimo_env_path(env_path)
     env_vars = parse_shell_env_file(discovered) if discovered else {}
 
     def _get(name: str, default: str = "") -> str:
-        val = env_vars.get(name)
-        if val is not None and val != "":
-            return val
-        return os.environ.get(name, default)
+        env_val = os.environ.get(name)
+        if env_val is not None and env_val != "":
+            return env_val
+        file_val = env_vars.get(name)
+        if file_val is not None and file_val != "":
+            return file_val
+        return default
 
     tts_api_key = _get("MIMO_TTS_API_KEY") or _get("MIMO_SPEECH_API_KEY")
     asr_api_key = _get("MIMO_ASR_API_KEY") or _get("MIMO_SPEECH_API_KEY")
 
+    raw_provider = _get("TTS_PROVIDER", "").strip()
+    tts_provider = ""
+    if raw_provider:
+        try:
+            tts_provider = normalize_engine_name(raw_provider)
+        except ValueError:
+            tts_provider = ""
+
     return {
         "env_file": str(discovered) if discovered else "",
         "has_tts_key": bool(tts_api_key),
+        "tts_provider": tts_provider,
         "voice_name": _get("MIMO_TTS_VOICE", "冰糖"),
         "tts_options": {
             "api_key": tts_api_key,
@@ -267,8 +315,8 @@ def load_mimo_speech_from_env(env_path: Optional[Path] = None) -> Dict[str, Any]
             "model": _get("MIMO_TTS_MODEL", "mimo-v2.5-tts"),
             "style_instruction": "",
             "audio_format": "mp3",
-            "timeout": int(parse_typed_value(_get("TTS_TIMEOUT", "90"))),
-            "retries": int(parse_typed_value(_get("TTS_RETRIES", "2"))),
+            "timeout": _safe_int(_get("TTS_TIMEOUT", "90"), 90, min_value=1),
+            "retries": _safe_int(_get("TTS_RETRIES", "2"), 2, min_value=0),
             "env_file": str(discovered) if discovered else "",
         },
         "asr_options": {
@@ -281,25 +329,26 @@ def load_mimo_speech_from_env(env_path: Optional[Path] = None) -> Dict[str, Any]
 
 
 def default_voice_profile(mimo_env_path: Optional[Path] = None) -> Dict[str, Any]:
-    """Return default voice profile: MiMo TTS when configured, otherwise zero-config Edge TTS."""
+    """Return default voice profile: honor TTS_PROVIDER / MiMo env when configured, else zero-config Edge TTS.
+
+    Credentials from mimo_tts.env are never seeded into profile['engines']; they are resolved
+    dynamically inside resolve_effective_voice() so voice_config.toml does not persist env secrets.
+    """
     mimo = load_mimo_speech_from_env(mimo_env_path)
-    if mimo["has_tts_key"]:
-        return {
-            "active": {
-                "tts_engine": "mimo_tts",
-                "voice_name": mimo["voice_name"],
-                "voice_rate": 1.0,
-                "voice_pitch": 1.0,
-                "tts_volume": 1.0,
-            },
-            "engines": {
-                "mimo_tts": mimo["tts_options"],
-            },
-        }
+    provider = mimo.get("tts_provider", "")
+    if provider and provider != "mimo_tts":
+        engine_id = provider
+        voice_name = SUPPORTED_TTS_ENGINES[engine_id]["default_voice"]
+    elif mimo["has_tts_key"]:
+        engine_id = "mimo_tts"
+        voice_name = mimo["voice_name"]
+    else:
+        engine_id = "edge_tts"
+        voice_name = "zh-CN-YunxiNeural"
     return {
         "active": {
-            "tts_engine": "edge_tts",
-            "voice_name": "zh-CN-YunxiNeural",
+            "tts_engine": engine_id,
+            "voice_name": voice_name,
             "voice_rate": 1.0,
             "voice_pitch": 1.0,
             "tts_volume": 1.0,
@@ -318,43 +367,182 @@ def normalize_engine_name(engine: str) -> str:
     return value
 
 
-def parse_typed_value(raw: str) -> Any:
+def is_secret_key(key: str) -> bool:
+    """Return True if key name matches a secret/credential field pattern."""
+    k = str(key or "").strip().lower()
+    if not k:
+        return False
+    if k in SECRET_FIELD_NAMES:
+        return True
+    if _SECRET_KEY_SUBSTR_RE.search(k):
+        return True
+    if _SECRET_KEY_WORD_RE.search(k):
+        return True
+    return False
+
+
+def is_string_schema_option(key: str, engine_id: Optional[str] = None) -> bool:
+    """Return True if option key is defined as str in SUPPORTED_TTS_ENGINES schema."""
+    k = str(key or "").strip()
+    if not k:
+        return False
+    if engine_id:
+        try:
+            norm_engine = normalize_engine_name(engine_id)
+        except ValueError:
+            norm_engine = ""
+        if norm_engine and k in SUPPORTED_TTS_ENGINES[norm_engine]["options"]:
+            return isinstance(SUPPORTED_TTS_ENGINES[norm_engine]["options"][k], str)
+    for spec in SUPPORTED_TTS_ENGINES.values():
+        opts = spec.get("options", {})
+        if k in opts and isinstance(opts[k], str):
+            return True
+    return False
+
+
+def validate_voice_rate(rate: Any) -> float:
+    """Validate that voice_rate is a finite float within [0.25, 4.0]."""
+    try:
+        val = float(rate)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Invalid voice_rate {rate!r}: must be a number within [{MIN_VOICE_RATE}, {MAX_VOICE_RATE}]"
+        ) from exc
+    if not math.isfinite(val) or val < MIN_VOICE_RATE or val > MAX_VOICE_RATE:
+        raise ValueError(
+            f"Invalid voice_rate {rate!r}: must be finite and within [{MIN_VOICE_RATE}, {MAX_VOICE_RATE}]"
+        )
+    return val
+
+
+def _validate_finite_float(name: str, value: Any) -> float:
+    try:
+        val = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid {name} {value!r}: must be a finite number") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"Invalid {name} {value!r}: must be a finite number")
+    return val
+
+
+def parse_typed_value(
+    raw: str,
+    *,
+    key: Optional[str] = None,
+    engine_id: Optional[str] = None,
+) -> Any:
     text = str(raw).strip()
+    if key is not None and (is_secret_key(key) or is_string_schema_option(key, engine_id)):
+        return text
     lower = text.lower()
     if lower == "true":
         return True
     if lower == "false":
         return False
+    # Preserve leading-zero strings (e.g. "007", "00123") and scientific/hex-like strings (e.g. "48291e30")
+    if _LEADING_ZERO_INT_RE.match(text) or "e" in lower:
+        return text
     try:
-        if "." not in text and "e" not in lower:
+        if "." not in text:
             return int(text)
     except ValueError:
         pass
     try:
-        return float(text)
+        val = float(text)
+        if not math.isfinite(val):
+            return text
+        return val
     except ValueError:
         return text
 
 
+def parse_option_value(key: str, raw: str, engine_id: Optional[str] = None) -> Any:
+    """Parse a CLI option value while preserving strings for secret keys and string-schema fields."""
+    return parse_typed_value(raw, key=key, engine_id=engine_id)
+
+
+def parse_kv_options(pairs: Optional[List[str]], engine_id: Optional[str] = None) -> Dict[str, Any]:
+    """Parse key=value CLI option pairs without type-coercing string-schema or secret keys."""
+    parsed: Dict[str, Any] = {}
+    for item in pairs or []:
+        if "=" not in item:
+            raise ValueError(f"Invalid --option '{item}': expected key=value format")
+        key, raw_val = item.split("=", 1)
+        key = key.strip()
+        if not key:
+            raise ValueError(f"Invalid --option '{item}': empty key")
+        parsed[key] = parse_option_value(key, raw_val, engine_id=engine_id)
+    return parsed
+
+
 def mask_secret(value: Any) -> Any:
-    if not isinstance(value, str) or not value:
-        return value
-    if len(value) <= 6:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        if not value:
+            return value
+        text = value
+    else:
+        text = str(value)
+        if not text:
+            return text
+    if len(text) <= 12:
         return "***"
-    return f"{value[:3]}***{value[-3:]}"
+    return f"{text[:3]}***{text[-3:]}"
+
+
+def _redact_url_secrets(text: str) -> str:
+    if "://" not in text:
+        return text
+    try:
+        parsed = urllib.parse.urlsplit(text)
+    except ValueError:
+        return text
+    netloc = parsed.netloc
+    changed = False
+    if "@" in netloc:
+        userinfo, hostport = netloc.rsplit("@", 1)
+        if ":" in userinfo:
+            netloc = f"***:***@{hostport}"
+        else:
+            netloc = f"***@{hostport}"
+        changed = True
+    query = parsed.query
+    if query:
+        pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
+        new_pairs: List[Tuple[str, str]] = []
+        for qk, qv in pairs:
+            if is_secret_key(qk) and qv:
+                new_pairs.append((qk, "***"))
+                changed = True
+            else:
+                new_pairs.append((qk, qv))
+        if changed:
+            query = urllib.parse.urlencode(new_pairs, safe="*")
+    if not changed:
+        return text
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, query, parsed.fragment))
+
+
+def _redact_recursive(value: Any, *, key: Optional[str] = None) -> Any:
+    if isinstance(value, dict):
+        return {k: _redact_recursive(v, key=str(k)) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_recursive(item, key=key) for item in value]
+    if isinstance(value, tuple):
+        return [_redact_recursive(item, key=key) for item in value]
+    if key is not None and is_secret_key(key):
+        if value is None or value == "":
+            return value
+        return mask_secret(value)
+    if isinstance(value, str) and "://" in value:
+        return _redact_url_secrets(value)
+    return value
 
 
 def redact_profile(profile: Dict[str, Any]) -> Dict[str, Any]:
     clean = copy.deepcopy(profile)
-    engines = clean.get("engines", {})
-    if isinstance(engines, dict):
-        for engine_cfg in engines.values():
-            if not isinstance(engine_cfg, dict):
-                continue
-            for key, val in list(engine_cfg.items()):
-                if key.lower() in SECRET_FIELD_NAMES and isinstance(val, str) and val:
-                    engine_cfg[key] = mask_secret(val)
-    return clean
+    return _redact_recursive(clean)
 
 
 def load_voice_profile(
@@ -366,9 +554,21 @@ def load_voice_profile(
     try:
         if not path.exists():
             return profile
+    except OSError:
+        return profile
+
+    if tomllib is None:
+        raise RuntimeError(
+            f"Cannot read {path}: 'tomllib' requires Python 3.11+ (or install 'tomli')."
+        )
+
+    try:
         with path.open("rb") as fh:
             loaded = tomllib.load(fh)
     except OSError:
+        return profile
+    except tomllib.TOMLDecodeError as exc:
+        print(f"[WARN] Failed to parse voice profile {path}: {exc}; falling back to defaults.", file=sys.stderr)
         return profile
 
     if isinstance(loaded.get("active"), dict):
@@ -382,11 +582,36 @@ def load_voice_profile(
     return profile
 
 
+def _escape_toml_string(text: str) -> str:
+    out: List[str] = []
+    for ch in text:
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\b":
+            out.append("\\b")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\f":
+            out.append("\\f")
+        elif ch == "\r":
+            out.append("\\r")
+        else:
+            code = ord(ch)
+            if code < 0x20 or code == 0x7F:
+                out.append(f"\\u{code:04x}")
+            else:
+                out.append(ch)
+    return "".join(out)
+
+
 def _format_toml_key(key: str) -> str:
     if re.match(r"^[A-Za-z0-9_-]+$", key):
         return key
-    escaped = key.replace("\\", "\\\\").replace('"', '\\"')
-    return f'"{escaped}"'
+    return f'"{_escape_toml_string(key)}"'
 
 
 def _format_toml_value(value: Any) -> str:
@@ -395,24 +620,34 @@ def _format_toml_value(value: Any) -> str:
     if isinstance(value, int):
         return str(value)
     if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"Non-finite float cannot be serialized to TOML: {value!r}")
         return repr(value)
     if isinstance(value, str):
-        escaped = (
-            value.replace("\\", "\\\\")
-            .replace('"', '\\"')
-            .replace("\b", "\\b")
-            .replace("\t", "\\t")
-            .replace("\n", "\\n")
-            .replace("\f", "\\f")
-            .replace("\r", "\\r")
-        )
-        return f'"{escaped}"'
+        return f'"{_escape_toml_string(value)}"'
     if isinstance(value, (list, tuple)):
-        return "[" + ", ".join(_format_toml_value(v) for v in value) + "]"
+        return "[" + ", ".join(_format_toml_value(v) for v in value if v is not None) + "]"
     if isinstance(value, dict):
-        items = ", ".join(f"{_format_toml_key(str(k))} = {_format_toml_value(v)}" for k, v in value.items() if v is not None)
+        items = ", ".join(
+            f"{_format_toml_key(str(k))} = {_format_toml_value(v)}"
+            for k, v in value.items()
+            if v is not None
+        )
         return "{ " + items + " }"
     return _format_toml_value(str(value))
+
+
+def _sanitize_for_toml(obj: Any) -> Any:
+    """Recursively strip None values and validate finite floats before TOML serialization."""
+    if isinstance(obj, dict):
+        return {str(k): _sanitize_for_toml(v) for k, v in obj.items() if v is not None}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_for_toml(v) for v in obj if v is not None]
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError(f"Non-finite float cannot be serialized to TOML: {obj!r}")
+        return obj
+    return obj
 
 
 def _dump_toml_stdlib(data: Dict[str, Any]) -> str:
@@ -446,17 +681,32 @@ def _dump_toml_stdlib(data: Dict[str, Any]) -> str:
 def save_voice_profile(profile: Dict[str, Any], profile_path: Optional[Path] = None) -> Path:
     path = Path(profile_path) if profile_path else DEFAULT_PROFILE_PATH
     path.parent.mkdir(parents=True, exist_ok=True)
+    clean_profile = _sanitize_for_toml(profile)
     try:
         import tomli_w  # Lazy import so voice_profile works in pure stdlib environments
 
-        with path.open("wb") as fh:
-            tomli_w.dump(profile, fh)
+        payload_bytes = tomli_w.dumps(clean_profile).encode("utf-8")
     except ModuleNotFoundError:
-        path.write_text(_dump_toml_stdlib(profile), encoding="utf-8")
+        payload_bytes = _dump_toml_stdlib(clean_profile).encode("utf-8")
+
+    tmp_path = path.parent / f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
-        os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
-    except OSError:
-        pass
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            os.chmod(tmp_path, stat.S_IRUSR | stat.S_IWUSR)
+        except OSError:
+            pass
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return path
 
 
@@ -486,16 +736,21 @@ def update_voice_profile(
     if voice_name is not None:
         active["voice_name"] = voice_name
     if voice_rate is not None:
-        active["voice_rate"] = float(voice_rate)
+        active["voice_rate"] = validate_voice_rate(voice_rate)
     if voice_pitch is not None:
-        active["voice_pitch"] = float(voice_pitch)
+        active["voice_pitch"] = _validate_finite_float("voice_pitch", voice_pitch)
     if tts_volume is not None:
-        active["tts_volume"] = float(tts_volume)
+        active["tts_volume"] = _validate_finite_float("tts_volume", tts_volume)
 
     if options:
         engine_cfg = engines.setdefault(engine_id, {})
         for key, value in options.items():
-            engine_cfg[key] = value
+            if value is None:
+                continue
+            if (is_secret_key(key) or is_string_schema_option(key, engine_id)) and not isinstance(value, str):
+                engine_cfg[key] = str(value)
+            else:
+                engine_cfg[key] = value
 
     return updated
 
@@ -531,31 +786,50 @@ def resolve_effective_voice(
     override_pitch: Optional[float] = None,
     override_volume: Optional[float] = None,
     override_options: Optional[Dict[str, Any]] = None,
+    mimo_env_path: Optional[Path] = None,
 ) -> Tuple[str, str, float, float, float, Dict[str, Any]]:
     active = profile.get("active", {})
-    engine_id = normalize_engine_name(override_engine or active.get("tts_engine", "edge_tts"))
+    env_provider_raw = os.environ.get("TTS_PROVIDER", "").strip()
+    env_provider = ""
+    if env_provider_raw:
+        try:
+            env_provider = normalize_engine_name(env_provider_raw)
+        except ValueError:
+            env_provider = ""
+
+    raw_engine = override_engine or active.get("tts_engine") or env_provider or "edge_tts"
+    engine_id = normalize_engine_name(raw_engine)
     spec = SUPPORTED_TTS_ENGINES[engine_id]
 
     merged_options = copy.deepcopy(spec["options"])
     saved_options = profile.get("engines", {}).get(engine_id, {})
-    if isinstance(saved_options, dict):
-        merged_options.update(saved_options)
-    if override_options:
-        merged_options.update(override_options)
+    saved_dict = saved_options if isinstance(saved_options, dict) else {}
+    override_dict = override_options if isinstance(override_options, dict) else {}
 
-    if engine_id == "mimo_tts" and not merged_options.get("api_key"):
-        env_hint = Path(merged_options["env_file"]) if merged_options.get("env_file") else None
+    if engine_id == "mimo_tts":
+        env_hint_raw = override_dict.get("env_file") or saved_dict.get("env_file")
+        env_hint = Path(str(env_hint_raw)).expanduser() if env_hint_raw else mimo_env_path
         mimo = load_mimo_speech_from_env(env_hint)
         for k, v in mimo["tts_options"].items():
-            if not merged_options.get(k) and v:
+            if v is not None and v != "":
                 merged_options[k] = v
+
+    for k, v in saved_dict.items():
+        if v is None:
+            continue
+        if isinstance(v, str) and v == "" and merged_options.get(k):
+            continue
+        merged_options[k] = v
+
+    if override_dict:
+        merged_options.update(override_dict)
 
     raw_voice = override_voice_name if override_voice_name is not None else active.get("voice_name", "")
     if override_engine and override_voice_name is None and normalize_engine_name(override_engine) != active.get("tts_engine"):
         raw_voice = spec["default_voice"]
 
     voice_name = str(raw_voice or spec["default_voice"]).strip()
-    rate = float(override_rate if override_rate is not None else active.get("voice_rate", 1.0))
-    pitch = float(override_pitch if override_pitch is not None else active.get("voice_pitch", 1.0))
-    volume = float(override_volume if override_volume is not None else active.get("tts_volume", 1.0))
+    rate = validate_voice_rate(override_rate if override_rate is not None else active.get("voice_rate", 1.0))
+    pitch = _validate_finite_float("voice_pitch", override_pitch if override_pitch is not None else active.get("voice_pitch", 1.0))
+    volume = _validate_finite_float("tts_volume", override_volume if override_volume is not None else active.get("tts_volume", 1.0))
     return engine_id, voice_name, rate, pitch, volume, merged_options

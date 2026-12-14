@@ -13,7 +13,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/CaiJichang212/film-tv-narration/releases"><img src="https://img.shields.io/badge/Version-v2.12.0-blue?style=flat-square" alt="Version v2.12.0" /></a>
+    <a href="https://github.com/CaiJichang212/film-tv-narration/releases"><img src="https://img.shields.io/badge/Version-v2.13.0-blue?style=flat-square" alt="Version v2.13.0" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-orange?style=flat-square" alt="License: PolyForm Noncommercial 1.0.0" /></a>
     <a href="https://github.com/CaiJichang212/film-tv-narration/stargazers"><img src="https://img.shields.io/github/stars/CaiJichang212/film-tv-narration?style=flat-square&logo=github" alt="GitHub Stars" /></a>
     <a href="https://github.com/CaiJichang212/film-tv-narration/network/members"><img src="https://img.shields.io/github/forks/CaiJichang212/film-tv-narration?style=flat-square&logo=git" alt="GitHub Forks" /></a>
@@ -92,7 +92,7 @@ flowchart LR
 <summary><strong>点击查看：Gemini 4 Neon 难度自适应升级规则（slice-verify / plan-recheck）</strong></summary>
 
 - **Stage 4B (`slice-verify`) 自动升级为 `High`**（标准分片默认 `Medium`）：分片内存在高频闪回/非线性跳转（`non_monotonic_jumps >= 3`）或短镜头密集（`short_ost0_ratio >= 0.35` 且 `< 2.5s` 片段 `>= 5`）。
-- **Stage 4C (`plan-recheck`) 自动升级为 `High`**（标准分片默认 `Medium`）：分片包含 `0.5s` 超密采样窗、跨幕 Hook / `--custom-window`、`>= 3` 连续错配聚类、多邻接片段协同平移（`adjustable_neighbors >= 2`），或进入 Round 2+ 复修。
+- **Stage 4C (`plan-recheck`) 自动升级为 `High`**（标准分片默认 `Medium`）：分片包含跨幕 Hook / `--custom-window`（`hook_or_custom_window`）、`>= 3` 连续错配聚类（`multi_clip_cluster>=3`）、可用画面时长不足（`footage_deficit_sec > 0`），或进入 Round 2+ 复修。
 - **限流与成本保护**：若触发 `429` 或配额限制，遵循 Gemini 4 预设阶梯安全降级（`Gemini 4 Neon (High)` → `Gemini 4 Neon (Medium)` → `Gemini 4 Hydrogen (High/Medium)`），绝不静默切换至 Claude 模型或昂贵档位。
 
 </details>
@@ -180,15 +180,15 @@ film-narration test-tts --text "试听测试" --output /tmp/preview.mp3
 ## 🔧 CLI 工具链与目录结构
 
 <details>
-<summary><strong>点击展开：核心 CLI 子命令速览（28+ 个确定性工具）</strong></summary>
+<summary><strong>点击展开：核心 CLI 子命令速览（35+ 个确定性工具）</strong></summary>
 
 | 阶段 | 子命令 | 功能说明 |
 | :--- | :--- | :--- |
-| **Stage 1 准备与校准** | `audit-subtitles`, `calibrate-subtitles`, `detect-srt-offset`, `stage1-prep`, `probe`, `transcribe`, `prepare-subtitles`, `detect-scenes`, `extract-frames`, `extract-sheets`, `compress-images` | 批量字幕编码/偏移/帧率漂移/删减体检与校准、一键并行预处理、硬件转场检测、抽帧与图集压缩 |
+| **Stage 1 准备与校准** | `audit-subtitles`, `calibrate-subtitles`, `detect-srt-offset`, `stage1-prep`, `probe`, `transcribe`, `prepare-subtitles`, `detect-scenes`, `extract-frames`, `extract-sheets`, `compress-images`, `assemble-visual-notes` | 批量字幕编码/偏移/帧率漂移/删减体检与分段校准（`--piecewise`）、一键并行预处理、硬件转场检测、抽帧压缩与视觉基线合并 |
 | **Stage 2.5–3 包装与文案** | `lint-packaging`, `audit-copy` | 标题/封面/防剧透/开篇钩子确定性评分与文案红线审计 |
-| **Stage 4 分片与视觉闭环** | `split-episode`, `merge-scripts`, `validate-script`, `verify-frames`, `slice-verify`, `plan-recheck`, `batch-recheck-sheets`, `apply-patches`, `assemble-vf-report` | 2/4 分片对齐、合并重编号、双 CPS 防定格校验、全量抽帧分片、微窗聚类精修、防幽灵 ID 补丁合入 |
-| **Stage 5 渲染与交付** | `render`, `stage5-qa`, `export-jianying` | 并发 TTS + 硬件加速渲染、按需原片字幕遮罩（默认不覆盖，`OST=1` 默认跳过）、`--tts-cache-dir auto`、`sync_audit`、成片视觉抽检、剪映草稿导出 |
-| **状态与配置管理** | `voice-config`, `test-tts`, `series-profile`, `run-state`, `emit-worker-tools` | 语音配置与试听、多集系列参数复用、双会话交接状态持久化、沙盒无依赖辅助脚本同步 |
+| **Stage 4 分片与视觉闭环** | `split-episode`, `check-shard`, `query-cuts`, `slice-ids`, `merge-scripts`, `validate-script`, `verify-frames`, `slice-verify`, `plan-recheck`, `batch-recheck-sheets`, `check-patch`, `inspect-clips`, `apply-patches`, `assemble-vf-report` | 2/4 分片对齐、沙箱单分片/补丁校验与片段检索、合并重编号、双 CPS 防定格校验、全量抽帧分片、微窗聚类精修、防幽灵 ID 补丁合入 |
+| **Stage 5 渲染与交付** | `render`, `stage5-qa`, `export-jianying` | 并发 TTS + 硬件加速渲染、按需原片字幕遮罩（默认不覆盖，`OST=1` 默认跳过）、`--auto-bottom-bar`、`--tts-cache-dir auto`、`sync_audit`、成片视觉抽检、剪映草稿导出（支持 `--from-manifest`） |
+| **状态与配置管理** | `voice-config`, `voice-config-show`, `test-tts`, `series-profile`, `run-state`, `emit-worker-tools` | 语音配置与脱敏查看、试听、多集系列参数复用、双会话交接状态持久化、沙盒无依赖辅助脚本同步 |
 
 </details>
 
@@ -197,7 +197,7 @@ film-narration test-tts --text "试听测试" --output /tmp/preview.mp3
 
 ```text
 narratoai-film-narration/
-├── plugin.json                         # Antigravity 插件清单（v2.12.0）
+├── plugin.json                         # Antigravity 插件清单（v2.13.0）
 ├── pyproject.toml & uv.lock            # 独立 Python 3.11+ 依赖定义
 ├── bin/film-narration                  # 短前缀 CLI 启动器
 ├── assets/logo.svg                     # 插件矢量图标
@@ -223,7 +223,8 @@ narratoai-film-narration/
 
 | 版本 | 核心里程碑 |
 | :--- | :--- |
-| **`v2.12`** | **Swarm 零抖动收敛与渲染硬门禁**：引入两阶段 `swarm_wait` 铁律、末位单调 `seq` 屏障（`[shard-done]` → 单次 `@coordinator [batch-done]`）与批次级 `monitor` 生命周期（Phase B `< 18` 轮，CP2 `>120` 片段/`>80k` 上下文自动强提示 `phase_b_handoff.md`）；确立 `render-qa: FAIL` 硬重渲门禁（自动切换 `--auto-bottom-bar` 92% 顶对齐 + `86px` 黑底条复用 `.tts_cache` ~30s 极速重渲）；放开片尾无对白高潮镜头时间戳、`broll_catalog.json` 世界观画面检索、`[COPY_HALLUCINATION]` 防无限寻窗标签，以及 `vf-fix` 60s 看门狗与严格沙盒工具白名单。 |
+| **`v2.13`** | **全链路可靠性加固、Swarm 防死锁与多集一致性修复**：升级为严格两轮 Worker 屏障（`[shard-done]` 单独一轮 → `read_board(limit=100)` 统计 `[shard-done]`/`[blocker]`）、编号批次监控（`monitor-s1/s4a/s4b/s4c`）与 `schedule` 兜底看门狗；统一 `spoken_equivalent_chars` 与 `voice_rate` 跨 CLI/`_worker_tools.py`/`media_engine.py` 口径；加固 TTS 密钥脱敏/原子写盘/多引擎后端（SoulVoice/Qwen3/Doubao/Azure/本地克隆）及缓存防投毒；补齐多集 `stage1-prep` / `plan-recheck --videos` / 模糊字幕配对 / `mlx` 转写 / `check-patch` `replace_with` 校验，并同步 `packaging_linter.py` 与权威 `prompt-templates.md` 行号索引。 |
+| **`v2.12`** | **Swarm 零抖动收敛与渲染硬门禁**：引入两阶段 `swarm_wait` 铁律、末位单调 `seq` 屏障（`[shard-done]` → 单次 `@coordinator [batch-done]`）与批次级 `monitor` 生命周期（Phase B `< 18` 轮，CP2 `>120` 片段/`>80k` 上下文自动强提示 `phase_b_handoff.md`）；确立 `render-qa: FAIL` 硬重渲门禁（自动切换 `--auto-bottom-bar` 92% 顶对齐 + 等比例 `8%` 黑底条 [`86px@1080p`]，复用 `.tts_cache` ~30s 极速重渲）；放开片尾无对白高潮镜头时间戳、`broll_catalog.json` 世界观画面检索、`[COPY_HALLUCINATION]` 防无限寻窗标签，以及 `vf-fix` 看门狗与严格沙盒工具白名单。 |
 | **`v2.11`** | **Claude 跨模型路由全线降档省额**：将全线 `Claude Sonnet 5.5` 思考等级统一退化 1 档（`High → Medium`、`Medium → Low`、原 `Low` 轻度基线/首轮复检退化为 `Gemini 4 Neon (Medium)`），`slice-verify` / `plan-recheck` 默认推荐 `Low` 并按需升级至 `Medium`，保留核心异构视觉评审能力的同时显著降低 Claude Token 额度开销。 |
 | **`v2.10`** | **默认原字幕保护与全链路对齐**：确立**默认不覆盖视频原字幕**策略（`--subtitle-mask` 默认关闭，仅在用户明确要求时开启，并新增 `--no-subtitle-mask-all` 清除项）；`split-episode` 只读字幕缓冲升级至 `±45s`、`plan-recheck` 支持超限波次建议（`recommended_waves`），并完成全线 CLI/文档同步。 |
 | **`v2.6`–`v2.9`** | **全链路提速与零审批工具体系**：Stage 1 关键帧级高速转场检测与片尾留白锚点（`v2.6`）；Stage 4 确定性门禁、`p10` 最短时长对齐与 VF 防误报解析（`v2.7`）；Stage 4B/4C/5 零漂移高速联系表抽帧、4K 双语字幕遮罩（`OST=1` 默认跳过）与 `--tts-cache-dir auto` 内容寻址容错缓存（`v2.8`）；Tier-1 `_worker_tools.py` 沙盒零审批工具集、Phase B 交接覆盖与 Swarm 防死锁协议（`v2.9`）。 |
@@ -240,9 +241,13 @@ narratoai-film-narration/
 
 欢迎提交 Issue 反馈问题、分享你的爆款解说提示词模板，或通过 Pull Request 贡献新的 TTS 引擎与平台包装规则。
 
-运行本地测试套件：
+运行本地测试套件（支持沙箱内免审批直跑）：
 
 ```bash
+# 推荐（macOS 沙箱安全封装）
+./bin/pytest
+
+# 或在沙箱外使用 uv
 uv run pytest
 ```
 

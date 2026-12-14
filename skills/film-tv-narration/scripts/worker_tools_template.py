@@ -18,6 +18,7 @@ import math
 import os
 import re
 import sys
+import urllib.parse
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -26,7 +27,7 @@ try:
 except ImportError:
     tomllib = None  # type: ignore[assignment]
 
-WORKER_TOOLS_VERSION = "2.12.0"
+WORKER_TOOLS_VERSION = "2.13.0"
 _COMPACT_MODE = False
 _EXPECTED_CPS_AT_1_2X = 5.65
 _P10_SAFE_CPS_AT_1_2X = 4.85
@@ -39,16 +40,22 @@ _CALIBRATED_HEADER_RE = re.compile(r"^#\s*(?:Calibrated\s+(?:offset|scale)|Offse
 _SRT_ARROW_RE = re.compile(r"(?P<start>\d{2}:\d{2}:\d{2}[,.]\d{3})\s*-->\s*(?P<end>\d{2}:\d{2}:\d{2}[,.]\d{3})")
 
 _PLATFORM_RULES: Dict[str, Dict[str, int]] = {
-    "bilibili": {"max_chars": 40, "ideal_min": 20, "ideal_max": 35, "front_window": 15, "mobile_cutoff": 30, "thumb_ideal_min": 4, "thumb_ideal_max": 10, "thumb_hard_max": 14},
-    "youtube": {"max_chars": 38, "max_ascii_chars": 70, "ideal_min": 18, "ideal_max": 34, "front_window": 18, "front_ascii_window": 45, "mobile_cutoff": 28, "mobile_ascii_cutoff": 55, "thumb_ideal_min": 3, "thumb_ideal_max": 8, "thumb_hard_max": 12, "thumb_ascii_ideal_max": 22, "thumb_ascii_hard_max": 30},
-    "douyin": {"max_chars": 30, "ideal_min": 14, "ideal_max": 24, "front_window": 10, "mobile_cutoff": 20, "thumb_ideal_min": 4, "thumb_ideal_max": 8, "thumb_hard_max": 12},
-    "xiaohongshu": {"max_chars": 22, "ideal_min": 12, "ideal_max": 20, "front_window": 10, "mobile_cutoff": 18, "thumb_ideal_min": 4, "thumb_ideal_max": 8, "thumb_hard_max": 12},
+    "bilibili": {"max_chars": 40, "ideal_min": 20, "ideal_max": 35, "front_window": 15, "mobile_cutoff": 30, "thumb_ideal_min": 4, "thumb_ideal_max": 10, "thumb_hard_max": 12},
+    "youtube": {"max_chars": 35, "max_ascii_chars": 70, "ideal_min": 18, "ideal_max": 32, "front_window": 18, "front_ascii_window": 45, "mobile_cutoff": 28, "mobile_ascii_cutoff": 55, "thumb_ideal_min": 3, "thumb_ideal_max": 8, "thumb_hard_max": 10, "thumb_ascii_ideal_max": 22, "thumb_ascii_hard_max": 30},
+    "douyin": {"max_chars": 30, "ideal_min": 14, "ideal_max": 24, "front_window": 10, "mobile_cutoff": 20, "thumb_ideal_min": 4, "thumb_ideal_max": 8, "thumb_hard_max": 10},
+    "xiaohongshu": {"max_chars": 20, "ideal_min": 12, "ideal_max": 20, "front_window": 10, "mobile_cutoff": 18, "thumb_ideal_min": 4, "thumb_ideal_max": 8, "thumb_hard_max": 10},
 }
 _CLICKBAIT_WORDS = ("震惊", "惊呆了", "全网疯传", "不看后悔", "千万别错过", "必看神作", "居然发生这种事", "看到最后我哭了", "太震撼了", "转发收藏")
 _DILUTING_CONJ = ("并且", "以及", "与此同时", "而且还")
-_GREETING_OPENERS = ("大家好", "欢迎来到", "欢迎收看", "今天给大家带来", "今天我们来聊聊", "本期视频", "废话不多说")
-_TENSION_KW = ("死", "杀", "疯", "崩", "失忆", "反转", "黑化", "真相", "秘密", "绝望", "骗", "救", "逃", "毁", "爆", "神剧", "回归", "惨", "炸", "赌", "命", "血", "暗", "冤", "仇", "泪", "刀", "险", "洗牌", "对立", "反目", "灭口", "重逢", "篡改", "造假", "失控", "深渊")
-_CONTRAST_KW = ("却", "竟", "竟然", "偏偏", "可", "然而", "没想到", "结果", "居然", "反而", "根本不是", "而是", "谁料", "不料")
+_GREETING_OPENERS = ("大家好", "欢迎来到", "欢迎收看", "今天给大家带来", "今天我们来聊聊", "本期视频", "废话不多说", "hello everyone", "welcome back")
+_TENSION_KW = ("死", "杀", "疯", "崩", "失忆", "反转", "黑化", "真相", "秘密", "绝望", "骗", "救", "逃", "毁", "爆", "神剧", "回归", "惨", "炸", "赌", "命", "血", "暗", "冤", "仇", "泪", "刀", "险", "毒", "陷阱", "洗牌", "对立", "反目", "灭口", "重逢", "篡改", "造假", "失控", "深渊")
+_STAKES_KW = (
+    "惨死", "重伤", "灭口", "追杀", "绝望", "失忆", "命案", "篡改", "造假",
+    "崩溃", "生死", "坠落", "大火", "烈火", "血", "杀掉", "冤", "深渊",
+    "洗牌", "危急", "危机", "背叛", "陷阱", "牺牲", "真相", "赌局", "失控",
+    "死", "杀", "骗", "逃", "险", "仇", "罪",
+)
+_CONTRAST_KW = ("却", "竟", "竟然", "偏偏", "可", "然而", "没想到", "结果", "居然", "反而", "根本不是", "而是", "谁料", "不料", "殊不知", "反倒")
 _QUESTION_KW = ("？", "?", "究竟", "到底", "怎么", "为何", "为什么", "谁")
 _STOPGRAMS: Set[str] = {"这个", "那个", "我们", "他们", "她们", "你们", "一个", "已经", "没有", "因为", "所以", "但是", "如果", "就是", "不是", "还是", "可以", "自己", "什么", "怎么", "时候", "第一", "第1", "神剧", "解说", "剧情", "视频", "电影", "韩剧", "美剧", "国产", "高分", "一口", "看完", "深度", "解析", "系列", "回归", "开局", "竟然", "居然", "变成", "成了", "结果"}
 _ANCHOR_STOPWORDS = frozenset({
@@ -73,8 +80,9 @@ _EXCLUSION_HINT_RE = re.compile(
     r"(?:\*\*)?(?:Hard\s+Exclusion\s+Ranges?|Exclusion\s+Hints?|Exclude\s+Ranges?|硬排除(?:区间)?|片头(?:排除)?|片尾(?:排除)?)(?:\*\*)?\s*[:：]\s*([^\n]+)",
     re.IGNORECASE,
 )
-_SECRET_KEY_SUBSTRS = ("key", "secret", "token", "password", "auth")
-_SECRET_EXACT_KEYS = frozenset({"sk", "ak"})
+_SECRET_KEY_SUBSTR_RE = re.compile(r"(?:key|secret|token|password|passwd|auth|credential|apikey)", re.IGNORECASE)
+_SECRET_KEY_WORD_RE = re.compile(r"(?:^|[_\-\s])(?:sk|ak)(?:$|[_\-\s])", re.IGNORECASE)
+_SECRET_EXACT_KEYS = frozenset({"sk", "ak", "api_key", "apikey", "token", "access_token", "auth_token", "authorization", "password", "secret", "client_secret"})
 _SUB_VIDEO_HDR_RE = re.compile(r"^#\s*视频\s*(\d+)(?:\s*[:：]\s*(.+?))?\s*$")
 _SUB_FILE_HDR_RE = re.compile(r"^#?\s*字幕文件\s*[:：]")
 _EXPORT_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$")
@@ -127,37 +135,94 @@ def _merge_hardcoded_subtitles(current: Optional[str], incoming: Optional[str]) 
     return inc or cur
 
 
-def _mask_secret_str(val: str) -> str:
-    if not val:
-        return val
-    if len(val) <= 6:
+def _is_secret_key(key: str) -> bool:
+    k = str(key or "").strip().lower()
+    if not k:
+        return False
+    if k in _SECRET_EXACT_KEYS:
+        return True
+    if _SECRET_KEY_SUBSTR_RE.search(k):
+        return True
+    if _SECRET_KEY_WORD_RE.search(k):
+        return True
+    return False
+
+
+def _mask_secret_str(val: Any) -> Any:
+    if val is None:
+        return None
+    if isinstance(val, str):
+        if not val:
+            return val
+        text = val
+    else:
+        text = str(val)
+        if not text:
+            return text
+    if len(text) <= 12:
         return "***"
-    return f"{val[:3]}***{val[-3:]}"
+    return f"{text[:3]}***{text[-3:]}"
+
+
+def _redact_url_secrets(text: str) -> str:
+    if "://" not in text:
+        return text
+    try:
+        parsed = urllib.parse.urlsplit(text)
+    except ValueError:
+        return text
+    netloc = parsed.netloc
+    changed = False
+    if "@" in netloc:
+        userinfo, hostport = netloc.rsplit("@", 1)
+        if ":" in userinfo:
+            netloc = f"***:***@{hostport}"
+        else:
+            netloc = f"***@{hostport}"
+        changed = True
+    query = parsed.query
+    if query:
+        pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
+        new_pairs: List[Tuple[str, str]] = []
+        for qk, qv in pairs:
+            if _is_secret_key(qk) and qv:
+                new_pairs.append((qk, "***"))
+                changed = True
+            else:
+                new_pairs.append((qk, qv))
+        if changed:
+            query = urllib.parse.urlencode(new_pairs, safe="*")
+    if not changed:
+        return text
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, query, parsed.fragment))
 
 
 def _redact_recursive(obj: Any, *, force_mask: bool = False) -> Any:
     if isinstance(obj, dict):
         out: Dict[str, Any] = {}
         for k, v in obj.items():
-            kl = str(k).lower()
-            is_sec = force_mask or kl in _SECRET_EXACT_KEYS or any(s in kl for s in _SECRET_KEY_SUBSTRS)
+            is_sec = force_mask or _is_secret_key(str(k))
             out[k] = _redact_recursive(v, force_mask=is_sec)
         return out
     if isinstance(obj, list):
         return [_redact_recursive(item, force_mask=force_mask) for item in obj]
-    if force_mask and isinstance(obj, str) and obj:
+    if force_mask:
+        if obj is None or obj == "":
+            return obj
         return _mask_secret_str(obj)
+    if isinstance(obj, str):
+        return _redact_url_secrets(obj)
     return obj
 
 
 def _flatten_term_args(raw: Any) -> List[str]:
-    """Flatten nargs='+' or comma/Chinese-comma/whitespace-delimited term arguments."""
+    """Flatten nargs='+' or comma/semicolon-delimited term arguments without splitting spaces."""
     if not raw:
         return []
     items = [raw] if isinstance(raw, str) else list(raw)
     out: List[str] = []
     for entry in items:
-        for tok in re.split(r"[,，\s]+", str(entry or "").strip()):
+        for tok in re.split(r"[,，;；]+", str(entry or "").strip()):
             tok = tok.strip()
             if tok and tok not in out:
                 out.append(tok)
@@ -343,6 +408,7 @@ parse_per_video_float_map = _parse_per_video_float_map
 
 
 def _int_to_zh_syllables(n: int) -> int:
+    """Estimate spoken Chinese syllable count for a non-negative integer."""
     if n < 0:
         return 1 + _int_to_zh_syllables(-n)
     if n <= 10:
@@ -350,7 +416,7 @@ def _int_to_zh_syllables(n: int) -> int:
     if n < 20:
         return 2
     if n < 100:
-        return 2 if (n % 10 == 0) else 3
+        return 2 if n % 10 == 0 else 3
     if n < 1000:
         rem = n % 100
         if rem == 0:
@@ -358,80 +424,97 @@ def _int_to_zh_syllables(n: int) -> int:
         if rem < 10:
             return 4
         return 2 + _int_to_zh_syllables(rem)
-    if n < 10000:
+    if n < 10_000:
         rem = n % 1000
         if rem == 0:
             return 2
         if rem < 100:
             return 3 + _int_to_zh_syllables(rem)
         return 2 + _int_to_zh_syllables(rem)
-    w, rem = divmod(n, 10000)
-    base = _int_to_zh_syllables(w) + 1
+    if n < 100_000_000:
+        wan = n // 10_000
+        rem = n % 10_000
+        base = _int_to_zh_syllables(wan) + 1
+        if rem == 0:
+            return base
+        if rem < 1000:
+            return base + 1 + _int_to_zh_syllables(rem)
+        return base + _int_to_zh_syllables(rem)
+    yi = n // 100_000_000
+    rem = n % 100_000_000
+    base = _int_to_zh_syllables(yi) + 1
     if rem == 0:
         return base
-    if rem < 1000:
-        return base + 1 + _int_to_zh_syllables(rem)
     return base + _int_to_zh_syllables(rem)
 
 
+def _number_str_to_zh_syllables(num_str: str) -> int:
+    if "." in num_str:
+        int_part, frac_part = num_str.split(".", 1)
+        return _int_to_zh_syllables(int(int_part or "0")) + 1 + len(frac_part)
+    n = int(num_str)
+    # 4-digit years like 1989 / 2012 are read digit-by-digit ("一九八九" = 4)
+    if len(num_str) == 4 and 1800 <= n <= 2099:
+        return 4
+    # Leading-zero codes (e.g. 007) are read digit-by-digit
+    if len(num_str) > 1 and num_str.startswith("0"):
+        return len(num_str)
+    return _int_to_zh_syllables(n)
+
+
+_INTERNAL_PAUSE_PUNCT_RE = re.compile(r"(?:…+|—+|[，。！？；：、,!?;:])")
+_TRAILING_PUNCT_STRIP = "，。！？；：、—…,.!?;: \t\r\n"
+_QUOTE_BRACKET_CHARS = "“”\"'‘’()（）[]【】《》<>·~-"
 _SPOKEN_TOKEN_RE = re.compile(
-    r"(?P<year>(?:19|20)\d{2})(?=(?:年|年代))"
-    r"|(?P<pct>\d+(?:\.\d+)?)%"
-    r"|(?P<dec>\d+)\.(?P<frac>\d+)"
-    r"|(?P<num>\d+)"
-    r"|(?P<pause>[，。！？；：、—…,!?;:])"
+    r"(?P<pct>\d+(?:\.\d+)?%)"
+    r"|(?P<year>(?:1[89]|20)\d{2})(?=\s*年)"
+    r"|(?P<num>\d+(?:\.\d+)?)"
     r"|(?P<word>[A-Za-z]+)"
-    r"|(?P<char>.)"
+    r"|(?P<cjk>[\u4e00-\u9fff])"
+    r"|(?P<other>[^\s，。！？；：、—…,.!?;:])"
 )
 
 
 def _spoken_equivalent_chars(text: str) -> float:
-    """Estimate spoken Chinese-equivalent char length with pause punctuation (+0.8) & number/year expansion."""
-    cleaned = re.sub(r"\s+", "", str(text or ""))
-    if not cleaned:
+    """Compute spoken-equivalent Chinese character count for TTS duration & pacing estimation.
+
+    - Expands multi-digit numbers/years (1800-2099)/leading-zero codes/percentages/>=10^8 亿 to spoken Chinese syllables.
+    - Weights non-quote/non-bracket symbols at 0.5 equivalent chars.
+    - Weights internal Chinese/ASCII pause punctuation (，。！？；：、—… / ,!?;:) at 1.8
+      equivalent chars each (1.0 base char + 0.8 pause weight) plus 1.0 for trailing punctuation.
+    """
+    raw = str(text or "").strip()
+    if not raw:
         return 0.0
-    # Strip trailing end-of-utterance punctuation so only internal pauses add +0.8 weight
-    body = re.sub(r"[。！？!?…]+$", "", cleaned)
-    if not body:
-        return 0.0
-    total = 0.0
-    for m in _SPOKEN_TOKEN_RE.finditer(body):
-        if m.group("year") is not None:
-            total += 4.0
-        elif m.group("pct") is not None:
-            p_raw = m.group("pct")
-            if "." in p_raw:
-                a, b = p_raw.split(".", 1)
-                total += 3.0 + _int_to_zh_syllables(int(a)) + 1.0 + len(b)
-            else:
-                total += 3.0 + _int_to_zh_syllables(int(p_raw))
-        elif m.group("dec") is not None:
-            total += _int_to_zh_syllables(int(m.group("dec"))) + 1.0 + len(m.group("frac"))
-        elif m.group("num") is not None:
-            num_s = m.group("num")
-            if len(num_s) == 4 and 1900 <= int(num_s) <= 2099:
-                total += 4.0
-            elif len(num_s) > 8:
-                total += float(len(num_s))
-            else:
-                total += float(_int_to_zh_syllables(int(num_s)))
-        elif m.group("pause") is not None:
-            total += 0.8
-        elif m.group("word") is not None:
+
+    spoken_units = 0.0
+    for m in _SPOKEN_TOKEN_RE.finditer(raw):
+        if m.group("pct"):
+            num_part = m.group("pct")[:-1]
+            spoken_units += 3 + _number_str_to_zh_syllables(num_part)
+        elif m.group("year"):
+            # Spoken digit-by-digit ("一九八九" = 4 syllables) plus natural year cadence
+            spoken_units += 4.0
+        elif m.group("num"):
+            spoken_units += float(_number_str_to_zh_syllables(m.group("num")))
+        elif m.group("word"):
             w = m.group("word")
             if w.isupper() and len(w) <= 5:
-                total += float(len(w))
+                spoken_units += float(len(w))
             else:
-                total += max(1.0, round(len(w) * 0.5, 2))
-        else:
-            ch = m.group("char")
-            if re.match(r"[\u4e00-\u9fff]", ch):
-                total += 1.0
-            elif ch in "“”\"'‘’()（）[]【】《》<>·~-":
-                total += 0.0
-            else:
-                total += 0.5
-    return round(total, 2)
+                spoken_units += max(1.0, len(w) * 0.5)
+        elif m.group("cjk"):
+            spoken_units += 1.0
+        elif m.group("other"):
+            if m.group("other") not in _QUOTE_BRACKET_CHARS:
+                spoken_units += 0.5
+
+    # Weight internal pause clusters at 1.8 (1.0 base char + 0.8 pause) and trailing punctuation at 1.0
+    body_for_pauses = raw.rstrip(_TRAILING_PUNCT_STRIP)
+    internal_pauses = len(_INTERNAL_PAUSE_PUNCT_RE.findall(body_for_pauses))
+    trailing_punct = 1.0 if len(body_for_pauses) < len(raw) else 0.0
+    total = spoken_units + internal_pauses * 1.8 + trailing_punct
+    return round(max(total, float(spoken_units)), 3)
 
 
 spoken_equivalent_chars = _spoken_equivalent_chars
@@ -501,7 +584,7 @@ def normalize_core_drama_name(drama_name: str) -> str:
 def _detect_cameo_soft_exclude_ranges(subtitle_text: str, pad_ms: int = 2000) -> List[Dict[str, Any]]:
     """Scan subtitles for cameo/credit/preview lines and return buffered soft-exclude intervals."""
     ts_re = re.compile(r"(\d{2}:\d{2}:\d{2}[,.]\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}[,.]\d{3})")
-    vid_re = re.compile(r"^#\s*视频\s*(\d+)\s*:")
+    vid_re = re.compile(r"^#\s*视频\s*(\d+)(?:\s*[:：]\s*(.*))?$")
     cur_vid = 1
     raw_hits: List[Tuple[int, int, int, str]] = []
     lines = str(subtitle_text or "").splitlines()
@@ -540,6 +623,7 @@ def _detect_cameo_soft_exclude_ranges(subtitle_text: str, pad_ms: int = 2000) ->
     for vid, s_ms, e_ms, txt in raw_hits:
         if merged and merged[-1]["video_id"] == vid and s_ms <= merged[-1]["end_ms"]:
             merged[-1]["end_ms"] = max(merged[-1]["end_ms"], e_ms)
+            merged[-1]["end_sec"] = round(merged[-1]["end_ms"] / 1000.0, 2)
             merged[-1]["range"] = f"{_ms_to_timestamp(merged[-1]['start_ms'])}-{_ms_to_timestamp(merged[-1]['end_ms'])}"
             if txt not in merged[-1]["matched_text"]:
                 merged[-1]["matched_text"] += f" / {txt}"
@@ -575,16 +659,78 @@ def _extract_pkg_tokens(text: str, exclude_text: str = "") -> Set[str]:
     return toks
 
 
+def _normalize_match_text(text: str) -> str:
+    cleaned = re.sub(r"[《》【】\[\]()（）「」『』<>\"'“”‘’`]", "", str(text or ""))
+    return re.sub(r"\s+", " ", cleaned).strip().lower()
+
+
+def _match_keywords_non_overlapping(text: str, keywords: Sequence[str]) -> Tuple[List[str], str]:
+    """Match keywords longest-first without overlapping spans; returns (hits, masked_text)."""
+    remaining = str(text or "")
+    hits: List[str] = []
+    for kw in sorted(set(keywords), key=len, reverse=True):
+        if kw and kw in remaining:
+            hits.append(kw)
+            remaining = remaining.replace(kw, "\x00" * len(kw))
+    return hits, remaining
+
+
+def _extract_opening_excerpt(text: str) -> str:
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", raw) if p.strip()]
+    excerpt = paragraphs[0] if paragraphs else raw
+    if len(re.sub(r"\s+", "", excerpt)) > 220:
+        sents = [s for s in re.split(r"(?<=[。！？!?…])", excerpt) if s.strip()]
+        acc = ""
+        for s in sents:
+            if len(re.sub(r"\s+", "", acc + s)) <= 200 or not acc:
+                acc += s
+            else:
+                break
+        excerpt = acc.strip()
+    return excerpt
+
+
 def _score_hook_light(text: str, title: str = "", thumb: str = "", drama_name: str = "") -> Dict[str, Any]:
-    paras = [p.strip() for p in re.split(r"\n\s*\n", str(text or "").strip()) if p.strip()]
-    ex = paras[0] if paras else str(text or "").strip()
-    if len(re.sub(r"\s+", "", ex)) > 220:
-        ex = ex[:200]
+    raw = str(text or "").strip()
+    if not raw:
+        return {
+            "total_score": 0,
+            "passed": False,
+            "dimensions": {
+                "specificity_stakes": 0,
+                "curiosity_contrast": 0,
+                "promise_alignment": 0,
+                "spoken_pacing": 0,
+            },
+            "opening_excerpt": "",
+            "warnings": ["开篇文案为空"],
+        }
+
+    ex = _extract_opening_excerpt(raw)
     warns: List[str] = []
+
+    # 1. Specificity & Stakes (0-25)
     has_num = bool(re.search(r"\d+|[一二三四五六七八九十百千万两]+(?:年|天|小时|分钟|秒|名|个|条|次|起)", ex))
-    spec = (9 if has_num else 0) + min(16, len({w for w in _TENSION_KW if w in ex}) * 4)
-    cur = min(15, len({w for w in _CONTRAST_KW if w in ex}) * 5) + min(10, len({w for w in _QUESTION_KW if w in ex}) * 5)
+    stakes_hits, _ = _match_keywords_non_overlapping(ex, _STAKES_KW)
+    spec = (9 if has_num else 0) + min(16, len(stakes_hits) * 4)
+    if spec < 12:
+        warns.append("开篇具体数字/利害赌注偏弱，建议强化时间跨度、具体危机或生死代价")
+
+    # 2. Curiosity Gap & Contrast (0-25)
+    curiosity_src = re.sub(r"可[以能见爱怜惜怕疑靠行]", "\x00\x00", ex)
+    contrast_hits, curiosity_rem = _match_keywords_non_overlapping(curiosity_src, _CONTRAST_KW)
+    question_hits, _ = _match_keywords_non_overlapping(curiosity_rem, _QUESTION_KW)
+    cur = min(15, len(contrast_hits) * 5) + min(10, len(question_hits) * 5)
+    if cur < 12:
+        warns.append("开篇转折反差或悬念提问不足，建议增加反常识转折与结尾悬念问句")
+
+    # 3. Promise Alignment with Title + Thumbnail (0-25)
     align = 20
+    alignment_hits: List[str] = []
+    alignment_ratio = 1.0
     psrc = f"{title} {thumb}".strip()
     core_dn = normalize_core_drama_name(drama_name) if drama_name else ""
     excl_dn = f"{drama_name} {core_dn}".strip()
@@ -593,25 +739,55 @@ def _score_hook_light(text: str, title: str = "", thumb: str = "", drama_name: s
         et = _extract_pkg_tokens(ex, excl_dn)
         if pt:
             m = sorted(pt & et)
-            r = len(m) / len(pt)
-            align = 25 if (r >= 0.35 or len(m) >= 4) else 20 if (r >= 0.22 or len(m) >= 3) else 15 if (r >= 0.12 or len(m) >= 2) else 10 if len(m) == 1 else 4
+            alignment_hits = m[:12]
+            alignment_ratio = round(len(m) / len(pt), 3)
+            align = (
+                25 if (alignment_ratio >= 0.35 or len(m) >= 4)
+                else 20 if (alignment_ratio >= 0.22 or len(m) >= 3)
+                else 15 if (alignment_ratio >= 0.12 or len(m) >= 2)
+                else 10 if len(m) == 1
+                else 4
+            )
             if align < 15:
-                warns.append(f"开篇与标题/封面呼应度偏低（命中 {len(m)}/{len(pt)}）")
+                warns.append(f"开篇前15秒与标题/封面承诺呼应度偏低（命中词元 {len(m)}/{len(pt)}），存在标题党流失风险")
+
+    # 4. Spoken Pacing & Cleanliness (0-25)
     pacing = 25
     gh = [g for g in _GREETING_OPENERS if g in ex.lower()]
     if gh:
         pacing -= 15
-        warns.append(f"开篇含寒暄套话: {gh}")
+        warns.append(f"开篇包含低效寒暄/套话: {gh}")
     sents = [s.strip() for s in re.split(r"[。！？!?]+", ex) if s.strip()]
     slens = [len(re.sub(r"\s+", "", s)) for s in sents]
     avg_l = round(sum(slens) / max(1, len(slens)), 1)
+    max_l = max(slens) if slens else 0
     if len(sents) < 2:
         pacing -= 6
+        warns.append("开篇句子切分偏少，建议拆成多句短平快口播句")
     if avg_l > 36:
         pacing -= 6
+        warns.append(f"开篇平均句长偏长（{avg_l}字），建议控制在 15–32 字以提升口播节奏")
+    if max_l > 55:
+        pacing -= 4
+        warns.append(f"开篇存在超长句（{max_l}字），不利于字幕切分与配音气口")
     pacing = max(0, pacing)
     total = spec + cur + align + pacing
-    return {"total_score": total, "passed": total >= 70 and not gh, "dimensions": {"specificity_stakes": spec, "curiosity_contrast": cur, "promise_alignment": align, "spoken_pacing": pacing}, "warnings": warns}
+    return {
+        "total_score": total,
+        "passed": total >= 70 and not gh,
+        "dimensions": {
+            "specificity_stakes": spec,
+            "curiosity_contrast": cur,
+            "promise_alignment": align,
+            "spoken_pacing": pacing,
+        },
+        "alignment_ratio": alignment_ratio,
+        "alignment_hits": alignment_hits,
+        "avg_sentence_chars": avg_l,
+        "opening_chars": len(re.sub(r"\s+", "", ex)),
+        "opening_excerpt": ex[:120] + ("..." if len(ex) > 120 else ""),
+        "warnings": warns,
+    }
 
 
 def _lint_one_pkg(title: str, thumb: str = "", platform: str = "bilibili", drama_name: str = "", forbid: Sequence[str] = (), hook_text: str = "") -> Dict[str, Any]:
@@ -638,7 +814,13 @@ def _lint_one_pkg(title: str, thumb: str = "", platform: str = "bilibili", drama
             errs.append(f"开头冗余括号前缀占用 {len(mp.group(1))} 字")
         elif len(mp.group(1)) >= 5:
             warns.append(f"开头括号前缀占用 {len(mp.group(1))} 字")
-    if not (re.search(r"\d+|[一二三四五六七八九十百千万]+|[！!?？]", line1) or any(k in line1 for k in _TENSION_KW)):
+    if not (
+        re.search(
+            r"\d+|(?<!第)[一二三四五六七八九十百千万两]+(?:年|月|天|日|夜|小时|分钟|秒|名|条|次|起|人|命|万|亿|倍|桩|局|场)|(?<!第)[二三四五六七八九十百千万两]+个|[！!?？]",
+            line1,
+        )
+        or any(k in line1 for k in _TENSION_KW)
+    ):
         warns.append(f"前 {fw} 字缺少强冲突或情绪钩子")
     cb = [w for w in _CLICKBAIT_WORDS if w in ct or w in cth]
     if cb:
@@ -646,7 +828,13 @@ def _lint_one_pkg(title: str, thumb: str = "", platform: str = "bilibili", drama
     cj = [w for w in _DILUTING_CONJ if w in ct]
     if cj:
         warns.append(f"含稀释并列连词: {cj}")
-    sp = [w.strip() for w in forbid if w.strip() and (w.strip() in ct or w.strip() in cth)]
+    norm_ct = _normalize_match_text(ct)
+    norm_cth = _normalize_match_text(cth)
+    sp = [
+        w.strip()
+        for w in forbid
+        if w.strip() and (nw := _normalize_match_text(w)) and (nw in norm_ct or nw in norm_cth)
+    ]
     if sp:
         errs.append(f"命中剧透红线词: {sp}")
     core_dn = normalize_core_drama_name(drama_name) if drama_name else ""
@@ -691,8 +879,14 @@ def _lint_one_pkg(title: str, thumb: str = "", platform: str = "bilibili", drama
         "errors": errs,
         "warnings": warns,
     }
-    if hook_text:
-        out["hook_audit"] = _score_hook_light(hook_text, ct, cth, drama_name)
+    if hook_text and hook_text.strip():
+        ha = _score_hook_light(hook_text, ct, cth, drama_name)
+        out["hook_audit"] = ha
+        if not ha.get("passed", False):
+            out["passed"] = False
+            out["errors"].append(
+                f"开篇前15秒钩子未达标（score={ha.get('total_score', 0)} < 70 或包含寒暄开场）"
+            )
     return out
 
 
@@ -706,11 +900,18 @@ def _parse_pkg_md(md_text: str) -> Dict[str, Any]:
                     return v
         return ""
     sel = {
-        "title": _ef([r"(?:Selected\s*Title|选定标题|最终标题)\s*[:：]\s*(.+)$"]),
-        "thumb_text": _ef([r"(?:Selected\s*Thumb(?:nail)?\s*Text|选定封面文案|封面短文案)\s*[:：]\s*(.+)$"]),
-        "platform": _ef([r"(?:Target\s*Platform|目标平台)\s*[:：]\s*([A-Za-z0-9_-]+)"]).lower(),
-        "drama_name": _ef([r"(?:Drama\s*Name|作品名称|剧名)\s*[:：]\s*《?([^》\n]+)》?$"]),
-        "spoiler_forbid": [w.strip().strip("`\"'“”") for w in re.split(r"[,，、;；/|]+", _ef([r"(?:keep_secret|Spoiler\s*Forbid|剧透红线(?:禁用词)?)\s*[:：]\s*(.+)$"])) if w.strip() and w.strip() not in {"无", "None", "N/A"}],
+        "title": _ef([r"(?:Selected\s*Title|选定标题|最终标题)[*_` \t]*[:：]\s*(.+)$"]),
+        "thumb_text": _ef([r"(?:Selected\s*Thumb(?:nail)?\s*Text|选定封面文案|封面短文案)[*_` \t]*[:：]\s*(.+)$"]),
+        "platform": _ef([r"(?:Target\s*Platform|目标平台)[*_` \t]*[:：]\s*[*_` \t]*([A-Za-z0-9_-]+)"]).lower(),
+        "drama_name": _ef([r"(?:Drama\s*Name|作品名称|剧名)[*_` \t]*[:：]\s*[*_` \t]*《?([^》\n]+)》?$"]),
+        "spoiler_forbid": [
+            w.strip().strip("`\"'“”*_ ")
+            for w in re.split(
+                r"[,，、;；/|]+",
+                _ef([r"(?:keep_secret|Spoiler\s*Forbid|剧透红线(?:禁用词)?)[*_` \t]*[:：]\s*(.+)$"]),
+            )
+            if w.strip() and w.strip().strip("`\"'“”*_ ") not in {"", "无", "None", "N/A"}
+        ],
     }
     cands: List[Dict[str, str]] = []
     lines = md_text.splitlines()
@@ -755,7 +956,7 @@ def cmd_lint_packaging(args: argparse.Namespace) -> None:
         passed_c = sum(1 for c in cand_res if c["passed"])
         ranked = sorted(cand_res, key=lambda x: (x["passed"], x["packaging_score"]), reverse=True)
         top3 = ranked[:3]
-        top3_passed = bool(top3) and all(c["passed"] for c in top3)
+        top3_passed = len(top3) == 3 and all(c["passed"] for c in top3)
         gate_errors: List[str] = []
         if sel_res is not None and not sel_res["passed"]:
             gate_errors.append("选定标题/封面未通过规则校验")
@@ -853,14 +1054,29 @@ def cmd_audit_copy(args: argparse.Namespace) -> None:
         issues.append(f"缺少必含词: {missing_required}")
 
     hook_audit: Optional[Dict[str, Any]] = None
+    opening_keep_secret_hits: List[str] = []
     pt, pth, pdn = getattr(args, "title", "") or "", getattr(args, "thumb", "") or "", getattr(args, "drama_name", "") or ""
-    if getattr(args, "packaging", "") and Path(args.packaging).expanduser().exists():
-        parsed_pkg = _parse_pkg_md(Path(args.packaging).expanduser().read_text(encoding="utf-8"))
+    pkg_arg = getattr(args, "packaging", "") or ""
+    if pkg_arg:
+        pkg_path = Path(pkg_arg).expanduser().resolve()
+        if not pkg_path.exists():
+            _emit({"status": "error", "message": f"Packaging file not found: {pkg_arg}"}, exit_code=1)
+        parsed_pkg = _parse_pkg_md(pkg_path.read_text(encoding="utf-8"))
         sel = parsed_pkg["selected"]
         pt = pt or sel.get("title") or (parsed_pkg["candidates"][0]["title"] if parsed_pkg["candidates"] else "")
         pth = pth or sel.get("thumb_text") or (parsed_pkg["candidates"][0]["thumb_text"] if parsed_pkg["candidates"] else "")
         pdn = pdn or sel.get("drama_name") or ""
-    if pt or pth or getattr(args, "packaging", ""):
+        pkg_keep_secret = sel.get("spoiler_forbid") or []
+        if pkg_keep_secret:
+            open_ex = _extract_opening_excerpt(text)
+            norm_open = _normalize_match_text(open_ex)
+            for term in pkg_keep_secret:
+                nt = _normalize_match_text(term)
+                if nt and nt in norm_open and term not in opening_keep_secret_hits:
+                    opening_keep_secret_hits.append(term)
+            if opening_keep_secret_hits:
+                issues.append(f"开篇前15秒命中剧透红线词 (keep_secret): {opening_keep_secret_hits}")
+    if pt or pth or pkg_arg:
         hook_audit = _score_hook_light(text, pt, pth, pdn)
         if not hook_audit.get("passed", True):
             issues.append(f"开篇钩子审核未通过（得分 {hook_audit.get('total_score', 0)}/100）")
@@ -893,23 +1109,53 @@ def cmd_audit_copy(args: argparse.Namespace) -> None:
     }
     if hook_audit is not None:
         payload["hook_audit"] = hook_audit
+    if pkg_arg:
+        payload["opening_keep_secret_hits"] = opening_keep_secret_hits
     _emit(payload)
 
 
+def _resolve_validation_voice_rate(
+    voice_rate: float = 0.0,
+    *,
+    profile_path: Optional[Path] = None,
+) -> float:
+    """Resolve effective voice_rate: explicit (>0) -> voice_config.toml -> 1.0 default."""
+    try:
+        explicit = float(voice_rate or 0.0)
+    except (TypeError, ValueError):
+        explicit = 0.0
+    if explicit > 0:
+        return max(0.5, min(2.5, explicit))
+    pp = profile_path or DEFAULT_VOICE_PROFILE_PATH
+    try:
+        if tomllib is not None and pp.exists():
+            with pp.open("rb") as fh:
+                prof = tomllib.load(fh)
+            active = prof.get("active") or {}
+            raw_rate = active.get("voice_rate")
+            if raw_rate is not None and float(raw_rate) > 0:
+                return max(0.5, min(2.5, float(raw_rate)))
+    except OSError:
+        pass
+    except Exception as exc:
+        print(f"[WARN] Failed to parse voice_config.toml ({pp}): {exc}", file=sys.stderr)
+    return 1.0
+
+
 def _resolve_validation_cps_pair(
-    voice_rate: float = 1.2,
+    voice_rate: float = 0.0,
     *,
     expected_cps: float = 0.0,
     p10_safe_cps: float = 0.0,
     profile_path: Optional[Path] = None,
 ) -> Tuple[float, float]:
     """Resolve (expected_cps, p10_safe_cps) from explicit args -> voice_config.toml -> calibrated defaults."""
-    rate = max(0.5, min(2.5, float(voice_rate or 1.2)))
+    rate = _resolve_validation_voice_rate(voice_rate, profile_path=profile_path)
     exp = float(expected_cps or 0.0)
     p10 = float(p10_safe_cps or 0.0)
     if exp <= 0 or p10 <= 0:
+        pp = profile_path or DEFAULT_VOICE_PROFILE_PATH
         try:
-            pp = profile_path or DEFAULT_VOICE_PROFILE_PATH
             if tomllib is not None and pp.exists():
                 with pp.open("rb") as fh:
                     prof = tomllib.load(fh)
@@ -924,12 +1170,15 @@ def _resolve_validation_cps_pair(
                     raw_p10 = active.get("p10_safe_cps") or eng_cfg.get("p10_safe_cps") or 0.0
                     if float(raw_p10) > 0:
                         p10 = float(raw_p10)
-        except Exception:
+        except OSError:
             pass
+        except Exception as exc:
+            print(f"[WARN] Failed to read CPS overrides from {pp}: {exc}", file=sys.stderr)
+    exp_custom = exp > 0
     if exp <= 0:
         exp = round(_EXPECTED_CPS_AT_1_2X * (rate / 1.2), 3)
     if p10 <= 0:
-        p10 = round(exp * 0.85, 3) if exp > 0 else round(_P10_SAFE_CPS_AT_1_2X * (rate / 1.2), 3)
+        p10 = round(exp * 0.85, 3) if exp_custom else round(_P10_SAFE_CPS_AT_1_2X * (rate / 1.2), 3)
     return round(exp, 3), round(p10, 3)
 
 
@@ -943,7 +1192,7 @@ def _validate_script_stdlib(
     copy_path: str = "",
     strict_copy: bool = True,
     exclude_ranges_raw: str = "",
-    voice_rate: float = 1.2,
+    voice_rate: float = 0.0,
     expected_cps: float = 0.0,
     p10_safe_cps: float = 0.0,
     output_path: str = "",
@@ -959,21 +1208,38 @@ def _validate_script_stdlib(
 
     cameo_ranges: List[Dict[str, Any]] = []
     sub_video_ids: Set[int] = set()
+    sub_bounds_by_vid: Dict[int, Tuple[int, int]] = {}
     if subtitles_path and Path(subtitles_path).expanduser().exists():
         sub_txt = _read_text_auto_encoding(Path(subtitles_path).expanduser())
         cameo_ranges = _detect_cameo_soft_exclude_ranges(sub_txt)
+        cur_sub_vid = 1
         for ln in sub_txt.splitlines():
-            mv = _SUB_VIDEO_HDR_RE.match(ln.strip())
+            s_ln = ln.strip()
+            mv = _SUB_VIDEO_HDR_RE.match(s_ln)
             if mv:
-                sub_video_ids.add(int(mv.group(1)))
+                cur_sub_vid = int(mv.group(1))
+                sub_video_ids.add(cur_sub_vid)
+                continue
+            mt = _SRT_ARROW_RE.search(s_ln)
+            if mt:
+                cs_ms = int(round(_parse_time_to_sec(mt.group("start")) * 1000))
+                ce_ms = int(round(_parse_time_to_sec(mt.group("end")) * 1000))
+                if ce_ms > cs_ms:
+                    if cur_sub_vid not in sub_bounds_by_vid:
+                        sub_bounds_by_vid[cur_sub_vid] = (cs_ms, ce_ms)
+                    else:
+                        prev_min, prev_max = sub_bounds_by_vid[cur_sub_vid]
+                        sub_bounds_by_vid[cur_sub_vid] = (min(prev_min, cs_ms), max(prev_max, ce_ms))
 
-    expect_video_name = bool(sub_video_ids) or any(isinstance(x, dict) and "video_name" in x for x in items)
     ranges_by_vid: Dict[int, List[Tuple[int, int, int]]] = {}
     ost0_ms = 0
     ost1_ms = 0
     eff_ost0_s = 0.0
     eff_ost1_s = 0.0
     consec_ost1 = 0
+    prev_ost: Optional[int] = None
+    prev_vid: Optional[int] = None
+    prev_cid: Optional[int] = None
     seen_ids: Set[int] = set()
 
     for idx, it in enumerate(items, start=1):
@@ -1001,7 +1267,7 @@ def _validate_script_stdlib(
         if sub_video_ids and vid not in sub_video_ids:
             errors.append(f"_id={cid}: video_id={vid} not in subtitle videos {sorted(sub_video_ids)}")
 
-        if ("video_name" in it or expect_video_name) and not str(it.get("video_name") or "").strip():
+        if not str(it.get("video_name") or "").strip():
             errors.append(f"_id={cid}: missing required field 'video_name'")
         if not str(it.get("picture") or "").strip():
             errors.append(f"_id={cid}: missing required field 'picture'")
@@ -1040,6 +1306,13 @@ def _validate_script_stdlib(
         for cr in cameo_ranges:
             if cr["video_id"] == vid and s_ms < cr["end_ms"] and e_ms > cr["start_ms"]:
                 warnings.append(f"CAMEO_CREDIT_OVERLAP: _id={cid} ({it.get('timestamp', '')}) overlaps {cr['range']} ({cr['matched_text']})")
+        if vid in sub_bounds_by_vid:
+            sub_min_s, sub_max_e = sub_bounds_by_vid[vid]
+            if s_ms > sub_max_e + 5000 or e_ms < max(0, sub_min_s - 5000):
+                errors.append(
+                    f"_id={cid}: timestamp {it.get('timestamp', '')} outside video_id={vid} subtitle bounds "
+                    f"({_ms_to_timestamp(sub_min_s)}-{_ms_to_timestamp(sub_max_e)})"
+                )
         dur_ms = e_ms - s_ms
         dur_s = dur_ms / 1000.0
         if ost == 1:
@@ -1048,6 +1321,10 @@ def _validate_script_stdlib(
             consec_ost1 += 1
             if consec_ost1 >= 3:
                 errors.append(f"_id={cid}: 3+ consecutive OST=1")
+            if prev_ost == 1 and prev_vid is not None and vid != prev_vid:
+                errors.append(
+                    f"_id={cid}: cross-video consecutive OST=1 (video_id={prev_vid} _id={prev_cid} -> video_id={vid} _id={cid})"
+                )
             if not nar.startswith("播放原片"):
                 errors.append(f"_id={cid}: OST=1 narration must start with 播放原片")
         else:
@@ -1060,8 +1337,8 @@ def _validate_script_stdlib(
             eff_ost0_s += min(dur_s, est_tts_s)
             est_ratio = est_tts_s / max(0.01, dur_s)
             p10_ratio = p10_tts_s / max(0.01, dur_s)
-            max_chars = max(6, int(dur_s * eff_p10_cps * _P10_FREEZE_RATIO_LIMIT))
-            warn_chars = max(5, int(dur_s * eff_expected_cps * _WARN_RATIO_LIMIT))
+            max_chars = max(2, int(dur_s * eff_p10_cps * _P10_FREEZE_RATIO_LIMIT))
+            warn_chars = max(2, int(dur_s * eff_expected_cps * _WARN_RATIO_LIMIT))
             if p10_ratio > _P10_FREEZE_RATIO_LIMIT and spoken_chars > max_chars:
                 errors.append(
                     f"_id={cid}: slow-tail freeze risk ({spoken_chars:.1f} spoken chars / {chars} raw > p10 limit {max_chars} for {dur_s:.2f}s; "
@@ -1074,6 +1351,9 @@ def _validate_script_stdlib(
                     f"OVERLONG_SOURCE_TRIM: _id={cid} window too long ({dur_s:.1f}s vs est TTS {est_tts_s:.1f}s, "
                     f"src/tts={dur_s / est_tts_s:.2f}x > {_OVERLONG_TRIM_RATIO:.2f}x); tighten window to avoid heavy_trim"
                 )
+        prev_ost = ost
+        prev_vid = vid
+        prev_cid = cid
 
     copy_audit: Optional[Dict[str, Any]] = None
     if copy_path and Path(copy_path).expanduser().exists():
@@ -1182,11 +1462,6 @@ def _parse_write_range_spec(raw: str) -> Tuple[Optional[int], int, Optional[int]
     return start_vid, s_ms, end_vid, e_ms
 
 
-def _parse_write_range_ms(raw: str) -> Tuple[int, Optional[int]]:
-    _, s_ms, _, e_ms = _parse_write_range_spec(raw)
-    return s_ms, e_ms
-
-
 def cmd_check_shard(args: argparse.Namespace) -> None:
     items = _extract_items(json.loads(Path(args.script).expanduser().read_text(encoding="utf-8")))
     sub_arg = getattr(args, "subtitles", "") or ""
@@ -1225,7 +1500,7 @@ def cmd_check_shard(args: argparse.Namespace) -> None:
         copy_path=args.copy or "",
         strict_copy=False,
         exclude_ranges_raw=args.exclude_ranges or "",
-        voice_rate=float(args.voice_rate),
+        voice_rate=float(getattr(args, "voice_rate", 0.0) or 0.0),
         expected_cps=float(getattr(args, "expected_cps", 0.0) or 0.0),
         p10_safe_cps=float(getattr(args, "p10_safe_cps", 0.0) or 0.0),
         require_opening_ost0=is_first_shard,
@@ -1285,13 +1560,10 @@ def cmd_check_shard(args: argparse.Namespace) -> None:
                     f"_id={cid} (v{clip_vid}:{it.get('timestamp', '')}) outside write_range {write_range_arg} "
                     f"(+/-5s tolerance exceeded by {outside_ms / 1000.0:.1f}s)"
                 )
-                sev = "error" if outside_ms > far_ms else "warning"
+                sev = "error"
                 wr_violations.append({"_id": cid, "video_id": clip_vid, "severity": sev, "outside_sec": round(outside_ms / 1000.0, 2), "timestamp": it.get("timestamp", "")})
-                if sev == "error":
-                    res["valid"] = False
-                    res["errors"].append(f"WRITE_RANGE_OUT_OF_BOUNDS: {msg}")
-                else:
-                    res["warnings"].append(f"WRITE_RANGE_DRIFT: {msg}")
+                res["valid"] = False
+                res["errors"].append(f"WRITE_RANGE_OUT_OF_BOUNDS: {msg}")
         res["write_range"] = write_range_arg
         res["write_range_violations"] = wr_violations
 
@@ -1335,7 +1607,7 @@ def cmd_validate_script(args: argparse.Namespace) -> None:
         copy_path=args.narration_copy or "",
         strict_copy=bool(args.strict_copy),
         exclude_ranges_raw=args.exclude_ranges or "",
-        voice_rate=float(args.voice_rate or 1.2),
+        voice_rate=float(getattr(args, "voice_rate", 0.0) or 0.0),
         expected_cps=float(getattr(args, "expected_cps", 0.0) or 0.0),
         p10_safe_cps=float(getattr(args, "p10_safe_cps", 0.0) or 0.0),
         output_path=args.output or "",
@@ -1373,7 +1645,7 @@ def cmd_merge_scripts(args: argparse.Namespace) -> None:
             copy_path=args.narration_copy or "",
             strict_copy=bool(args.strict_copy),
             exclude_ranges_raw=args.exclude_ranges or "",
-            voice_rate=float(args.voice_rate or 1.2),
+            voice_rate=float(getattr(args, "voice_rate", 0.0) or 0.0),
             expected_cps=float(getattr(args, "expected_cps", 0.0) or 0.0),
             p10_safe_cps=float(getattr(args, "p10_safe_cps", 0.0) or 0.0),
             output_path=args.validated_output or "",
@@ -1381,19 +1653,68 @@ def cmd_merge_scripts(args: argparse.Namespace) -> None:
     _emit(payload)
 
 
-def cmd_query_cuts(args: argparse.Namespace) -> None:
-    lo = _parse_time_to_sec(args.start)
-    hi = _parse_time_to_sec(args.end) if args.end else float("inf")
-    cuts: List[Dict[str, Any]] = []
-    for raw_line in Path(args.scene_cuts).expanduser().read_text(encoding="utf-8").splitlines():
+_SCENE_CUT_VIDEO_HDR_RE = re.compile(r"^#\s*Scene\s+cuts\s+for\s+video\s+(\d+)\b", re.IGNORECASE)
+
+
+def _load_scene_cut_entries(sc_path: Path) -> Dict[int, List[Tuple[float, str]]]:
+    """Load scene cuts from .txt or .json grouped by video_id (default 1)."""
+    by_vid: Dict[int, List[Tuple[float, str]]] = {}
+    if sc_path.suffix.lower() == ".json":
+        sdata = json.loads(sc_path.read_text(encoding="utf-8"))
+        entries = (sdata.get("cuts", sdata) if isinstance(sdata, dict) else sdata) or []
+        for c in entries:
+            if not isinstance(c, dict):
+                continue
+            vid = int(c.get("video_id", 1) or 1)
+            sec = float(c.get("seconds", 0.0))
+            hms = str(c.get("hms") or "")
+            line = f"{hms} ({sec:.2f}s)" if hms else f"{sec:.2f}s"
+            by_vid.setdefault(vid, []).append((sec, line))
+        return by_vid
+
+    cur_vid = 1
+    for raw_line in _read_text_auto_encoding(sc_path).splitlines():
         line = raw_line.strip()
-        if not line or line.startswith("#"):
+        if not line:
+            continue
+        mv = _SCENE_CUT_VIDEO_HDR_RE.match(line)
+        if mv:
+            cur_vid = int(mv.group(1))
+            by_vid.setdefault(cur_vid, [])
+            continue
+        if line.startswith("#"):
             continue
         m = _SCENE_CUT_RE.search(line)
         sec = float(m.group("sec")) if m else _parse_time_to_sec(line.split()[0])
-        if lo <= sec <= hi:
-            cuts.append({"seconds": round(sec, 2), "line": line})
-    _emit({"status": "ok", "start_sec": lo, "end_sec": hi if hi != float("inf") else None, "count": len(cuts), "cuts": cuts})
+        by_vid.setdefault(cur_vid, []).append((sec, line))
+    return by_vid
+
+
+def cmd_query_cuts(args: argparse.Namespace) -> None:
+    lo = _parse_time_to_sec(args.start)
+    hi = _parse_time_to_sec(args.end) if args.end else float("inf")
+    req_vid = int(getattr(args, "video_id", 0) or 0)
+    sc_path = Path(args.scene_cuts).expanduser().resolve()
+    if not sc_path.exists():
+        _emit({"status": "error", "message": f"Scene cuts file not found: {args.scene_cuts}"}, exit_code=1)
+    by_vid = _load_scene_cut_entries(sc_path)
+    cuts: List[Dict[str, Any]] = []
+    for vid in sorted(by_vid.keys()):
+        if req_vid > 0 and vid != req_vid:
+            continue
+        for sec, line in by_vid[vid]:
+            if lo <= sec <= hi:
+                cuts.append({"video_id": vid, "seconds": round(sec, 2), "line": line})
+    payload: Dict[str, Any] = {
+        "status": "ok",
+        "start_sec": lo,
+        "end_sec": hi if hi != float("inf") else None,
+        "count": len(cuts),
+        "cuts": cuts,
+    }
+    if req_vid > 0:
+        payload["video_id"] = req_vid
+    _emit(payload)
 
 
 def _extract_patch_entries(raw_patch: Any) -> List[Dict[str, Any]]:
@@ -1420,7 +1741,7 @@ def cmd_check_patch(args: argparse.Namespace) -> None:
     patch_entries = _extract_patch_entries(json.loads(patch_path.read_text(encoding="utf-8")))
     ex_ranges = _parse_exclude_ranges(args.exclude_ranges or "")
     eff_expected_cps, eff_p10_cps = _resolve_validation_cps_pair(
-        float(args.voice_rate or 1.2),
+        float(getattr(args, "voice_rate", 0.0) or 0.0),
         expected_cps=float(getattr(args, "expected_cps", 0.0) or 0.0),
         p10_safe_cps=float(getattr(args, "p10_safe_cps", 0.0) or 0.0),
     )
@@ -1446,21 +1767,51 @@ def cmd_check_patch(args: argparse.Namespace) -> None:
             errors.append(f"patch #{p_idx}: target _id={cid} not found in script")
             continue
         action = str(patch.get("action") or patch.get("op") or "update").strip().lower()
-        if action in {"delete", "remove"}:
+        if bool(patch.get("delete")) or action in {"delete", "remove"}:
             deleted_ids.add(cid)
             continue
-        if action in {"split", "replace"} and isinstance(patch.get("clips") or patch.get("items"), list):
-            new_clips = [dict(c) for c in (patch.get("clips") or patch.get("items")) if isinstance(c, dict)]
+        raw_repl = None
+        if "replace_with" in patch and patch.get("replace_with") is not None:
+            raw_repl = patch.get("replace_with")
+        elif action in {"split", "replace"} and isinstance(patch.get("clips") or patch.get("items"), list):
+            raw_repl = patch.get("clips") or patch.get("items")
+        if raw_repl is not None:
+            if not isinstance(raw_repl, list):
+                errors.append(f"patch #{p_idx}: replace_with for _id={cid} must be a list")
+                continue
+            new_clips = [dict(c) for c in raw_repl if isinstance(c, dict)]
             if not new_clips:
-                errors.append(f"patch #{p_idx}: action='{action}' for _id={cid} has empty clips list")
+                errors.append(f"patch #{p_idx}: replace_with/clips for _id={cid} is empty")
                 continue
             base = working[id_to_pos[cid]]
             filled: List[Dict[str, Any]] = []
             for nc in new_clips:
-                merged_c = dict(base)
+                merged_c: Dict[str, Any] = {}
+                for inherit_k in ("video_id", "video_name", "picture", "OST"):
+                    if inherit_k in base and base[inherit_k] is not None:
+                        merged_c[inherit_k] = base[inherit_k]
                 merged_c.update(nc)
                 merged_c["_id"] = cid
                 filled.append(merged_c)
+            try:
+                orig_ost = int(base.get("OST", 0) or 0)
+            except (TypeError, ValueError):
+                orig_ost = 0
+            if orig_ost == 0:
+                orig_nar = re.sub(r"\s+", "", str(base.get("narration") or ""))
+                repl_nar_parts: List[str] = []
+                for fc in filled:
+                    try:
+                        fc_ost = int(fc.get("OST", 0) or 0)
+                    except (TypeError, ValueError):
+                        fc_ost = 0
+                    if fc_ost == 0:
+                        repl_nar_parts.append(str(fc.get("narration") or ""))
+                repl_nar = re.sub(r"\s+", "", "".join(repl_nar_parts))
+                if orig_nar != repl_nar:
+                    errors.append(
+                        f"_id={cid}: replace_with narration mismatch (orig={len(orig_nar)} chars vs replacement={len(repl_nar)} chars); must preserve 100% narration text"
+                    )
             replacements[cid] = filled
             continue
         target_item = working[id_to_pos[cid]]
@@ -1480,6 +1831,10 @@ def cmd_check_patch(args: argparse.Namespace) -> None:
 
     checked_set = set(checked_ids)
     ranges_by_vid: Dict[int, List[Tuple[int, int, int]]] = {}
+    consec_ost1 = 0
+    prev_ost: Optional[int] = None
+    prev_vid: Optional[int] = None
+    prev_cid: Optional[int] = None
     for idx, it in enumerate(final_items, start=1):
         cid = int(it.get("_id", idx))
         try:
@@ -1488,6 +1843,29 @@ def cmd_check_patch(args: argparse.Namespace) -> None:
             if cid in checked_set:
                 errors.append(f"_id={cid}: invalid video_id")
             vid = 1
+        try:
+            ost = int(it.get("OST", 0))
+            if ost not in (0, 1):
+                raise ValueError()
+        except (TypeError, ValueError):
+            if cid in checked_set:
+                errors.append(f"_id={cid}: OST must be 0 or 1")
+            ost = 0
+
+        if ost == 1:
+            consec_ost1 += 1
+            if consec_ost1 >= 3:
+                errors.append(f"_id={cid}: 3+ consecutive OST=1")
+            if prev_ost == 1 and prev_vid is not None and vid != prev_vid:
+                errors.append(
+                    f"_id={cid}: cross-video consecutive OST=1 (video_id={prev_vid} _id={prev_cid} -> video_id={vid} _id={cid})"
+                )
+        else:
+            consec_ost1 = 0
+        prev_ost = ost
+        prev_vid = vid
+        prev_cid = cid
+
         try:
             s_ms, e_ms = _parse_script_range_ms(it.get("timestamp", ""))
         except ValueError as exc:
@@ -1500,7 +1878,9 @@ def cmd_check_patch(args: argparse.Namespace) -> None:
             continue
         for ps, pe, pid in ranges_by_vid.get(vid, []):
             if s_ms < pe and e_ms > ps and (cid in checked_set or pid in checked_set):
-                errors.append(f"_id={cid} overlaps _id={pid} (video_id={vid})")
+                ov_ms = min(e_ms, pe) - max(s_ms, ps)
+                if ov_ms > 0:
+                    errors.append(f"_id={cid} overlaps _id={pid} by {ov_ms}ms (video_id={vid})")
         ranges_by_vid.setdefault(vid, []).append((s_ms, e_ms, cid))
 
         if cid not in checked_set:
@@ -1509,11 +1889,6 @@ def cmd_check_patch(args: argparse.Namespace) -> None:
             if (ex_vid is None or ex_vid == vid) and s_ms < ee and e_ms > es:
                 errors.append(f"_id={cid} hits exclude range")
         dur_s = (e_ms - s_ms) / 1000.0
-        try:
-            ost = int(it.get("OST", 0))
-        except (TypeError, ValueError):
-            errors.append(f"_id={cid}: OST must be 0 or 1")
-            ost = 0
         nar = str(it.get("narration") or "").strip()
         if ost == 1:
             if not nar.startswith("播放原片"):
@@ -1524,8 +1899,8 @@ def cmd_check_patch(args: argparse.Namespace) -> None:
             p10_tts_s = spoken_chars / max(0.1, eff_p10_cps)
             est_ratio = est_tts_s / max(0.01, dur_s)
             p10_ratio = p10_tts_s / max(0.01, dur_s)
-            max_chars = max(6, int(dur_s * eff_p10_cps * _P10_FREEZE_RATIO_LIMIT))
-            warn_chars = max(5, int(dur_s * eff_expected_cps * _WARN_RATIO_LIMIT))
+            max_chars = max(2, int(dur_s * eff_p10_cps * _P10_FREEZE_RATIO_LIMIT))
+            warn_chars = max(2, int(dur_s * eff_expected_cps * _WARN_RATIO_LIMIT))
             if p10_ratio > _P10_FREEZE_RATIO_LIMIT and spoken_chars > max_chars:
                 errors.append(
                     f"_id={cid}: slow-tail freeze risk ({spoken_chars:.1f} spoken chars > p10 limit {max_chars} for {dur_s:.2f}s; "
@@ -2072,6 +2447,7 @@ class _VfTableParseError(Exception):
 _VF_STATUS_TOKEN_RE = re.compile(r"(?<![A-Z])(?:PASS(?:ED)?|OK|MISMATCH(?:ED)?|FAIL(?:ED)?|SKIP(?:PED)?)(?![A-Z])")
 _VF_MISMATCH_TOKEN_RE = re.compile(r"(?<![A-Z])(?:MISMATCH(?:ED)?|FAIL(?:ED)?)(?![A-Z])")
 _VF_SKIP_TOKEN_RE = re.compile(r"(?<![A-Z])SKIP(?:PED)?(?![A-Z])")
+_VF_STATUS_HEADERS = frozenset({"status", "result", "verdict", "visual match", "match", "状态", "结论", "结果", "核验", "核验结果", "核验状态"})
 
 
 def _parse_vf_markdown_rows(text: str, *, source: str = "") -> Tuple[Dict[int, Dict[str, str]], Optional[str]]:
@@ -2101,7 +2477,9 @@ def _parse_vf_markdown_rows(text: str, *, source: str = "") -> Tuple[Dict[int, D
             ),
             None,
         )
-        st_idx = next((i for i, h in enumerate(hdr_norm) if any(k in h for k in ("status", "result", "verdict", "visual match", "match", "状态", "结论", "结果", "核验"))), None)
+        st_idx = next((i for i, h in enumerate(hdr_norm) if h in _VF_STATUS_HEADERS), None)
+        if st_idx is None:
+            st_idx = next((i for i, h in enumerate(hdr_norm) if any(k in h for k in ("status", "result", "verdict", "visual match", "状态", "结论", "结果", "核验"))), None)
         if id_idx is not None and st_idx is not None:
             skip_table = False
             ost_idx = next((i for i, h in enumerate(hdr_norm) if "ost" in h or "原声" in h), None)
@@ -2519,9 +2897,11 @@ def _read_text_auto_encoding(path: Path) -> str:
     raw = path.read_bytes()
     if raw.startswith(b"\xef\xbb\xbf"):
         return raw.decode("utf-8-sig", errors="replace")
+    if raw.startswith(b"\xff\xfe\x00\x00") or raw.startswith(b"\x00\x00\xfe\xff"):
+        return raw.decode("utf-32", errors="replace")
     if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
         return raw.decode("utf-16", errors="replace")
-    for enc in ("utf-8", "gb18030", "gbk", "utf-16"):
+    for enc in ("utf-8", "gb18030", "big5", "cp1252", "latin-1"):
         try:
             return raw.decode(enc)
         except UnicodeDecodeError:
@@ -2578,10 +2958,6 @@ def _transform_srt_timestamps(
     return "".join(out_lines)
 
 
-def _shift_srt_timestamps(content: str, offset_seconds: float) -> str:
-    return _transform_srt_timestamps(content, scale=1.0, offset_seconds=offset_seconds)
-
-
 def _detect_unapplied_subtitle_calibration(sub_path: Path, raw_sub: str, out_dir: Path) -> Optional[Dict[str, Any]]:
     if "_calibrated" in sub_path.stem.lower() or _CALIBRATED_HEADER_RE.search(raw_sub or ""):
         return None
@@ -2627,8 +3003,8 @@ def _detect_unapplied_subtitle_calibration(sub_path: Path, raw_sub: str, out_dir
                         "suspected_cuts": cdata.get("suspected_cuts", []),
                         "source_path": cal_p,
                     }
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"[WARN] Failed to parse calibration report ({cal_p}): {exc}", file=sys.stderr)
     for d in dirs:
         prep_p = d / "stage1_prep_manifest.json"
         if prep_p.exists():
@@ -2664,16 +3040,9 @@ def _detect_unapplied_subtitle_calibration(sub_path: Path, raw_sub: str, out_dir
                         "suspected_cuts": est.get("suspected_cuts", []),
                         "source_path": prep_p,
                     }
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"[WARN] Failed to parse stage1 prep manifest ({prep_p}): {exc}", file=sys.stderr)
     return None
-
-
-def _detect_unapplied_subtitle_offset(sub_path: Path, raw_sub: str, out_dir: Path) -> Optional[Tuple[float, Path]]:
-    info = _detect_unapplied_subtitle_calibration(sub_path, raw_sub, out_dir)
-    if info is None:
-        return None
-    return float(info["offset_seconds"]), info["source_path"]
 
 
 _HOOK_TS_RE = re.compile(r"\b(\d{1,2}:\d{2}:\d{2})\b")
@@ -2779,19 +3148,19 @@ def _extract_packaging_hook_brief(packaging_path: Path, out_dir: Path) -> Dict[s
     else:
         for line in raw.splitlines():
             s = line.strip()
-            m_title = re.match(r"^[-*]?\s*Selected Title\s*[:：]\s*(.+)$", s, re.IGNORECASE)
+            m_title = re.match(r"^[-*]?\s*[*_` \t]*Selected Title[*_` \t]*[:：]\s*(.+)$", s, re.IGNORECASE)
             if m_title and not selected_title:
-                selected_title = m_title.group(1).strip().strip("`")
+                selected_title = m_title.group(1).strip().strip("`*_ ")
                 continue
-            m_thumb = re.match(r"^[-*]?\s*Selected Thumbnail Text\s*[:：]\s*(.+)$", s, re.IGNORECASE)
+            m_thumb = re.match(r"^[-*]?\s*[*_` \t]*Selected Thumbnail Text[*_` \t]*[:：]\s*(.+)$", s, re.IGNORECASE)
             if m_thumb and not selected_thumb:
-                selected_thumb = m_thumb.group(1).strip().strip("`")
+                selected_thumb = m_thumb.group(1).strip().strip("`*_ ")
                 continue
-            m_cov = re.match(r"^[-*]?\s*Selected Cover Timestamps\s*[:：]\s*(.+)$", s, re.IGNORECASE)
+            m_cov = re.match(r"^[-*]?\s*[*_` \t]*Selected Cover Timestamps[*_` \t]*[:：]\s*(.+)$", s, re.IGNORECASE)
             if m_cov:
                 _add_ts(m_cov.group(1))
                 continue
-            m_sec = re.match(r"^[-*]?\s*keep_secret\s*[:：]\s*(.+)$", s, re.IGNORECASE)
+            m_sec = re.match(r"^[-*]?\s*[*_` \t]*keep_secret[*_` \t]*[:：]\s*(.+)$", s, re.IGNORECASE)
             if m_sec:
                 _add_secret(m_sec.group(1))
                 continue
@@ -3067,10 +3436,6 @@ def cmd_split_episode(args: argparse.Namespace) -> None:
     if args.copy:
         manual_lines = [int(x.strip()) for x in (args.copy_split_lines or "").split(",") if x.strip()] or None
         copy_parts, split_lines_out = _partition_copy_text(raw_copy, shard_count, copy_split_line=int(args.copy_split_line or 0), copy_split_lines=manual_lines)
-        for k, c_text in enumerate(copy_parts):
-            p = out_dir / f"copy_part{k + 1}.txt"
-            p.write_text(c_text + ("\n" if c_text else ""), encoding="utf-8")
-            copy_paths.append(p)
 
     alignment_mode, opening_hook_hint = "explicit", False
     if explicit_cuts is not None:
@@ -3078,7 +3443,11 @@ def cmd_split_episode(args: argparse.Namespace) -> None:
     else:
         aligned_cuts = None
         if copy_parts and virtual_blocks:
-            aligned_cuts, opening_hook_hint = _align_copy_shards_to_subtitles(copy_parts, virtual_blocks, plot_analysis_text=plot_text)
+            aligned_cuts, opening_hook_hint = _align_copy_shards_to_subtitles(
+                copy_parts,
+                virtual_blocks,
+                plot_analysis_text=plot_text if len(video_ids) == 1 else "",
+            )
         if aligned_cuts is not None:
             cut_points_sec, alignment_mode = aligned_cuts, "semantic_anchor"
         else:
@@ -3115,8 +3484,6 @@ def cmd_split_episode(args: argparse.Namespace) -> None:
                     moved = paras.pop()
                     copy_parts[k] = "\n\n".join(paras)
                     copy_parts[k + 1] = moved + ("\n\n" + copy_parts[k + 1] if copy_parts[k + 1].strip() else "")
-                    copy_paths[k].write_text(copy_parts[k] + ("\n" if copy_parts[k] else ""), encoding="utf-8")
-                    copy_paths[k + 1].write_text(copy_parts[k + 1] + ("\n" if copy_parts[k + 1] else ""), encoding="utf-8")
                     migrated_paragraphs.append({
                         "from_shard": k + 1,
                         "to_shard": k + 2,
@@ -3139,15 +3506,18 @@ def cmd_split_episode(args: argparse.Namespace) -> None:
     buf_ms = int(round(read_buffer_sec * 1000))
     sub_buckets: List[List[Tuple[int, str]]] = [[] for _ in range(shard_count)]
     core_counts = [0] * shard_count
-    for vms, vid, _local_ms, block_text in virtual_blocks_full:
+    core_vids: List[Set[int]] = [set() for _ in range(shard_count)]
+    for vms, vid, _local_ms, _block_text in virtual_blocks_full:
         owner = 0
         while owner < len(cut_points_ms) and vms >= cut_points_ms[owner]:
             owner += 1
         core_counts[owner] += 1
+        core_vids[owner].add(vid)
+    for vms, vid, _local_ms, block_text in virtual_blocks_full:
         for k in range(shard_count):
             w_lo = (cut_points_ms[k - 1] - buf_ms) if k > 0 else 0
             w_hi = (cut_points_ms[k] + buf_ms) if k < len(cut_points_ms) else 10**12
-            if w_lo <= vms < w_hi:
+            if w_lo <= vms < w_hi and (not core_vids[k] or vid in core_vids[k]):
                 sub_buckets[k].append((vid, block_text))
 
     # SHARD_BOUNDARY_DRIFT < 0.85 gate
@@ -3199,6 +3569,12 @@ def cmd_split_episode(args: argparse.Namespace) -> None:
                 exit_code=1,
             )
 
+    if copy_parts:
+        for k, c_text in enumerate(copy_parts):
+            p = out_dir / f"copy_part{k + 1}.txt"
+            p.write_text(c_text + ("\n" if c_text else ""), encoding="utf-8")
+            copy_paths.append(p)
+
     global_headers = [h for h in header_lines if not _SUB_VIDEO_HDR_RE.match(h)]
     sub_paths: List[Path] = []
     for k in range(shard_count):
@@ -3236,26 +3612,29 @@ def cmd_split_episode(args: argparse.Namespace) -> None:
     scene_cut_paths: List[str] = []
     if args.scene_cuts and Path(args.scene_cuts).expanduser().exists():
         sc_p = Path(args.scene_cuts).expanduser().resolve()
-        all_cuts: List[Tuple[float, str]] = []
-        if sc_p.suffix.lower() == ".json":
-            sdata = json.loads(sc_p.read_text(encoding="utf-8"))
-            for c in (sdata.get("cuts", sdata) if isinstance(sdata, dict) else sdata) or []:
-                sec = float(c.get("seconds", 0.0))
-                hms = str(c.get("hms") or "")
-                all_cuts.append((sec, f"{hms} ({sec:.2f}s)" if hms else f"{sec:.2f}s"))
-        else:
-            for ln in sc_p.read_text(encoding="utf-8").splitlines():
-                s = ln.strip()
-                if not s or s.startswith("#"):
-                    continue
-                m = _SCENE_CUT_RE.search(s)
-                all_cuts.append((float(m.group("sec")) if m else _parse_time_to_sec(s.split()[0]), s))
+        cuts_by_vid = _load_scene_cut_entries(sc_p)
+        all_v_cuts: List[Tuple[float, int, str]] = []
+        for vid in sorted(cuts_by_vid.keys()):
+            base_s = ep_base_ms.get(vid, 0) / 1000.0
+            for sec, line in cuts_by_vid[vid]:
+                all_v_cuts.append((base_s + sec, vid, line))
         for k in range(shard_count):
             lo = (cut_points_sec[k - 1] - max(2.0, read_buffer_sec)) if k > 0 else 0.0
             hi = (cut_points_sec[k] + max(2.0, read_buffer_sec)) if k < len(cut_points_sec) else float("inf")
-            sc_lines = [line for sec, line in all_cuts if lo <= sec <= hi]
+            matched_cuts = [
+                (vid, line)
+                for vsec, vid, line in all_v_cuts
+                if lo <= vsec <= hi and (not core_vids[k] or vid in core_vids[k])
+            ]
+            sc_lines: List[str] = []
+            last_sc_vid: Optional[int] = None
+            for vid, line in matched_cuts:
+                if multi_ep and vid != last_sc_vid:
+                    sc_lines.append(f"# Scene cuts for video {vid}")
+                    last_sc_vid = vid
+                sc_lines.append(line)
             out_sc = out_dir / f"scene_cuts_part{k + 1}.txt"
-            hdr = f"# Scene cuts part {k + 1}/{shard_count} ({lo:.1f}s - {hi:.1f}s, total={len(sc_lines)})" if hi != float("inf") else f"# Scene cuts part {k + 1}/{shard_count} ({lo:.1f}s - end, total={len(sc_lines)})"
+            hdr = f"# Scene cuts part {k + 1}/{shard_count} ({lo:.1f}s - {hi:.1f}s, total={len(matched_cuts)})" if hi != float("inf") else f"# Scene cuts part {k + 1}/{shard_count} ({lo:.1f}s - end, total={len(matched_cuts)})"
             out_sc.write_text("\n".join([hdr, *sc_lines]) + "\n", encoding="utf-8")
             scene_cut_paths.append(str(out_sc))
 
@@ -3435,6 +3814,7 @@ def _discover_mimo_env_path(
     if profile_path is not None:
         candidates.append(profile_path.parent / "mimo_tts.env")
     candidates.extend([
+        Path.home() / ".gemini" / "config" / "plugins" / "narratoai-film-narration" / "config" / "mimo_tts.env",
         Path.home() / ".gemini" / "antigravity" / "plugins" / "narratoai-film-narration" / "config" / "mimo_tts.env",
         Path.home() / ".gemini" / "plugins" / "narratoai-film-narration" / "config" / "mimo_tts.env",
         Path.home() / ".config" / "video-recap" / "config.env",
@@ -3455,17 +3835,49 @@ def _discover_mimo_env_path(
 
 def cmd_voice_config_show(args: argparse.Namespace) -> None:
     profile_path = Path(args.profile).expanduser().resolve() if args.profile else DEFAULT_VOICE_PROFILE_PATH
-    exists = profile_path.exists()
+    sandbox_restricted = False
+    profile_error = ""
+    exists = False
     raw_profile: Dict[str, Any] = {}
-    if exists:
-        if tomllib is None:
-            _emit({"status": "error", "message": "Python 3.11+ tomllib is required to parse voice_config.toml"}, exit_code=1)
-        with profile_path.open("rb") as fh:
-            raw_profile = tomllib.load(fh)
+    try:
+        exists = profile_path.exists()
+        if exists:
+            if tomllib is None:
+                _emit({"status": "error", "message": "Python 3.11+ tomllib is required to parse voice_config.toml"}, exit_code=1)
+            with profile_path.open("rb") as fh:
+                raw_profile = tomllib.load(fh)
+    except OSError as exc:
+        sandbox_restricted = True
+        profile_error = str(exc)
+        exists = False
+        raw_profile = {}
+    except Exception as exc:
+        print(f"[WARN] Failed to parse voice_config.toml ({profile_path}): {exc}", file=sys.stderr)
+        profile_error = str(exc)
+        raw_profile = {}
 
     explicit_mimo = Path(args.mimo_env).expanduser().resolve() if getattr(args, "mimo_env", "") else None
     mimo_env_path = _discover_mimo_env_path(explicit_mimo, profile_path=profile_path)
-    mimo_vars = _parse_shell_env_file(mimo_env_path) if mimo_env_path else {}
+    mimo_vars: Dict[str, str] = {}
+    if mimo_env_path:
+        try:
+            mimo_vars = _parse_shell_env_file(mimo_env_path)
+            if not mimo_vars and mimo_env_path.exists():
+                # Double-check read permission explicitly
+                mimo_env_path.open("rb").close()
+        except OSError as exc:
+            sandbox_restricted = True
+            if not profile_error:
+                profile_error = str(exc)
+            mimo_vars = {}
+    elif explicit_mimo is not None:
+        try:
+            explicit_mimo.exists()
+        except OSError as exc:
+            sandbox_restricted = True
+            if not profile_error:
+                profile_error = str(exc)
+
     mimo_tts_key = (
         mimo_vars.get("MIMO_TTS_API_KEY")
         or mimo_vars.get("MIMO_SPEECH_API_KEY")
@@ -3476,8 +3888,9 @@ def cmd_voice_config_show(args: argparse.Namespace) -> None:
     has_mimo_key = bool(mimo_tts_key)
 
     redacted_profile = _redact_recursive(raw_profile)
-    redacted_mimo = _redact_recursive(mimo_vars)
-    if exists:
+    filtered_mimo_vars = {k: v for k, v in mimo_vars.items() if str(k).startswith(("MIMO_", "TTS_"))}
+    redacted_mimo = _redact_recursive(filtered_mimo_vars)
+    if exists and raw_profile:
         active = raw_profile.get("active") or {}
         eff_engine = str(active.get("tts_engine") or active.get("engine") or "").strip()
         if not eff_engine:
@@ -3501,6 +3914,9 @@ def cmd_voice_config_show(args: argparse.Namespace) -> None:
                 }
             },
         })
+    elif sandbox_restricted:
+        eff_engine = "unknown"
+        eff_hint = "sandbox_restricted (run `film-narration voice-config show` outside sandbox)"
     else:
         eff_engine = "edge_tts"
         eff_hint = "edge_tts (default)"
@@ -3515,6 +3931,10 @@ def cmd_voice_config_show(args: argparse.Namespace) -> None:
         "mimo_env_path": str(mimo_env_path) if mimo_env_path else "",
         "profile": redacted_profile,
     }
+    if sandbox_restricted:
+        payload["sandbox_restricted"] = True
+    if profile_error:
+        payload["profile_error"] = profile_error
     if redacted_mimo:
         payload["mimo_env_config"] = redacted_mimo
     _emit(payload)
@@ -3559,7 +3979,7 @@ def main() -> None:
     p_cs.add_argument("--subtitles", default="")
     p_cs.add_argument("--write-range", default="")
     p_cs.add_argument("--exclude-ranges", default="")
-    p_cs.add_argument("--voice-rate", type=float, default=1.2)
+    p_cs.add_argument("--voice-rate", type=float, default=0.0)
     p_cs.add_argument("--expected-cps", type=float, default=0.0)
     p_cs.add_argument("--p10-safe-cps", type=float, default=0.0)
     p_cs.add_argument("--target-ost-ratio", type=float, default=30.0)
@@ -3575,10 +3995,11 @@ def main() -> None:
     p_vs.add_argument("--strict-copy", dest="strict_copy", action="store_true", default=True)
     p_vs.add_argument("--no-strict-copy", dest="strict_copy", action="store_false")
     p_vs.add_argument("--exclude-ranges", default="")
-    p_vs.add_argument("--voice-rate", type=float, default=1.2)
+    p_vs.add_argument("--voice-rate", type=float, default=0.0)
     p_vs.add_argument("--expected-cps", type=float, default=0.0)
     p_vs.add_argument("--p10-safe-cps", type=float, default=0.0)
     p_vs.add_argument("--output", default="")
+    p_vs.add_argument("--videos", nargs="*", default=[])
     p_vs.add_argument("--no-probe", action="store_true", default=True)
     p_vs.add_argument("--compact", action="store_true")
     p_vs.set_defaults(func=cmd_validate_script)
@@ -3591,10 +4012,11 @@ def main() -> None:
     p_ms.add_argument("--strict-copy", dest="strict_copy", action="store_true", default=True)
     p_ms.add_argument("--no-strict-copy", dest="strict_copy", action="store_false")
     p_ms.add_argument("--exclude-ranges", default="")
-    p_ms.add_argument("--voice-rate", type=float, default=1.2)
+    p_ms.add_argument("--voice-rate", type=float, default=0.0)
     p_ms.add_argument("--expected-cps", type=float, default=0.0)
     p_ms.add_argument("--p10-safe-cps", type=float, default=0.0)
     p_ms.add_argument("--validated-output", default="")
+    p_ms.add_argument("--videos", nargs="*", default=[])
     p_ms.add_argument("--json-only", action="store_true", default=True)
     p_ms.add_argument("--compact", action="store_true")
     p_ms.set_defaults(func=cmd_merge_scripts)
@@ -3603,6 +4025,7 @@ def main() -> None:
     p_qc.add_argument("--scene-cuts", required=True)
     p_qc.add_argument("--start", default="0")
     p_qc.add_argument("--end", default="")
+    p_qc.add_argument("--video-id", type=int, default=0)
     p_qc.add_argument("--compact", action="store_true")
     p_qc.set_defaults(func=cmd_query_cuts)
 
@@ -3617,7 +4040,7 @@ def main() -> None:
     p_cp.add_argument("--script", required=True)
     p_cp.add_argument("--patch", required=True)
     p_cp.add_argument("--exclude-ranges", default="")
-    p_cp.add_argument("--voice-rate", type=float, default=1.2)
+    p_cp.add_argument("--voice-rate", type=float, default=0.0)
     p_cp.add_argument("--expected-cps", type=float, default=0.0)
     p_cp.add_argument("--p10-safe-cps", type=float, default=0.0)
     p_cp.add_argument("--compact", action="store_true")
@@ -3701,7 +4124,7 @@ def main() -> None:
     p_sv.set_defaults(func=cmd_slice_verify)
 
     p_av = sub.add_parser("assemble-vf-report")
-    p_av.add_argument("--parts", nargs="*", default=[])
+    p_av.add_argument("--parts", "--inputs", dest="parts", nargs="*", default=[])
     p_av.add_argument("--prev-report", default="")
     p_av.add_argument("--id-map", default="")
     p_av.add_argument("--recheck", nargs="*", default=[])
@@ -3712,7 +4135,7 @@ def main() -> None:
     p_av.set_defaults(func=cmd_assemble_vf_report)
 
     p_avn = sub.add_parser("assemble-visual-notes")
-    p_avn.add_argument("--parts", nargs="+", required=True)
+    p_avn.add_argument("--parts", "--inputs", dest="parts", nargs="+", required=True)
     p_avn.add_argument("--output", required=True)
     p_avn.add_argument("--exclude-ranges", default="")
     p_avn.add_argument("--compact", action="store_true")

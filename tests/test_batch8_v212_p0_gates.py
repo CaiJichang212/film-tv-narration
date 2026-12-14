@@ -194,7 +194,7 @@ def test_u02_plan_recheck_empty_targets_guard(tmp_path: Path):
     script_items = [
         {"_id": 10, "video_id": 1, "video_name": "ep01.mp4", "timestamp": "00:01:00,000-00:01:05,000", "picture": "ep1a", "narration": "第一集镜头。", "OST": 0},
     ]
-    # Simulate _build_window_context receiving mismatched video_id=2 for clip 10
+    # 1. Direct runtime check: _build_window_context with mismatched video_id=2 returns 0 target_clips
     ctx = cli_mod._build_window_context(
         win_name="win_01",
         start_sec=50.0,
@@ -204,9 +204,43 @@ def test_u02_plan_recheck_empty_targets_guard(tmp_path: Path):
         video_id=2,
     )
     assert len(ctx["target_clips"]) == 0
-    # Verify cmd_plan_recheck contains the RECHECK_EMPTY_TARGETS guard
-    src = (SCRIPTS_DIR / "film_narration_cli.py").read_text(encoding="utf-8")
-    assert "RECHECK_EMPTY_TARGETS" in src
+
+    # 2. Runtime CLI check: plan-recheck with --vf-report & --clip-ids disjoint intersection returns error
+    script_p = tmp_path / "script.json"
+    script_p.write_text(json.dumps(script_items, ensure_ascii=False), encoding="utf-8")
+    vf_report = tmp_path / "vf.md"
+    vf_report.write_text("| 99 | MISMATCH | nonexistent |\n", encoding="utf-8")
+    rc, res = _run_cli(
+        "plan-recheck",
+        "--script", str(script_p),
+        "--vf-report", str(vf_report),
+        "--clip-ids", "10",
+        "--video", str(tmp_path / "ep01.mp4"),
+        "--output-dir", str(tmp_path / "recheck_empty"),
+        "--compact",
+        cwd=tmp_path,
+    )
+    assert rc == 0 and res.get("shards") == []
+
+    # 3. Runtime CLI check: clip targets video_id=2 when only 1 video is supplied -> RECHECK_MISSING_VIDEO
+    script_v2 = tmp_path / "script_v2.json"
+    script_v2.write_text(
+        json.dumps([
+            {"_id": 20, "video_id": 2, "video_name": "ep02.mp4", "timestamp": "00:01:00,000-00:01:05,000", "picture": "ep2a", "narration": "第二集镜头。", "OST": 0},
+        ], ensure_ascii=False),
+        encoding="utf-8",
+    )
+    rc_mv, res_mv = _run_cli(
+        "plan-recheck",
+        "--script", str(script_v2),
+        "--clip-ids", "20",
+        "--video", str(tmp_path / "ep01.mp4"),
+        "--output-dir", str(tmp_path / "recheck_missing_vid"),
+        "--compact",
+        cwd=tmp_path,
+    )
+    assert rc_mv != 0 and res_mv.get("status") == "error"
+    assert "RECHECK_MISSING_VIDEO" in json.dumps(res_mv, ensure_ascii=False)
 
 
 def test_u02_apply_patches_syncs_video_name_and_slices_over_6_sheets(tmp_path: Path, monkeypatch):
@@ -366,11 +400,44 @@ def test_u04_split_episode_drift_gate_and_check_shard_cross_episode(tmp_path: Pa
     assert rc == 0, res
     assert res["valid"] is True
 
-    # 2. SHARD_BOUNDARY_DRIFT gate exists in both CLI & worker_tools
-    cli_src = (SCRIPTS_DIR / "film_narration_cli.py").read_text(encoding="utf-8")
-    wt_src = WORKER_TOOLS.read_text(encoding="utf-8")
-    assert "SHARD_BOUNDARY_DRIFT" in cli_src
-    assert "SHARD_BOUNDARY_DRIFT" in wt_src
+    # 2. Runtime split-episode SHARD_BOUNDARY_DRIFT gate in both CLI & worker_tools:
+    # Construct subtitles with distinct early vs late proper-noun anchors, and a copy whose first paragraph
+    # references late anchors while its second paragraph references early anchors (non-monotonic drift).
+    subs_lines = ["# 视频 1: ep01.mp4\n"]
+    early_terms = ["阿尔法基地", "贝塔实验室", "伽马反应堆", "德尔塔密室", "爱普西隆档案"]
+    late_terms = ["泽塔空间站", "艾塔指挥官", "西塔拦截舰", "约塔能源核心", "卡帕终极协议"]
+    for idx, term in enumerate(early_terms, start=1):
+        t0 = idx * 15
+        subs_lines.append(
+            f"{idx}\n00:{t0 // 60:02d}:{t0 % 60:02d},000 --> 00:{(t0 + 10) // 60:02d}:{(t0 + 10) % 60:02d},000\n{term}启动紧急封锁程序。\n"
+        )
+    for idx, term in enumerate(late_terms, start=6):
+        t0 = 400 + (idx - 5) * 30
+        subs_lines.append(
+            f"{idx}\n00:{t0 // 60:02d}:{t0 % 60:02d},000 --> 00:{(t0 + 10) // 60:02d}:{(t0 + 10) % 60:02d},000\n{term}触发最终自毁倒计时。\n"
+        )
+    sub_p = tmp_path / "combined_drift.txt"
+    sub_p.write_text("\n".join(subs_lines), encoding="utf-8")
+    copy_p = tmp_path / "copy_drift.txt"
+    copy_p.write_text(
+        "开篇先看泽塔空间站、艾塔指挥官、西塔拦截舰、约塔能源核心和卡帕终极协议同时失控。\n\n"
+        "紧接着回到阿尔法基地、贝塔实验室、伽马反应堆、德尔塔密室与爱普西隆档案揭晓起因。\n",
+        encoding="utf-8",
+    )
+    for label, runner in (("cli", _run_cli), ("wt", _run_wt)):
+        out_dir = tmp_path / f"split_{label}"
+        rc_sp, res_sp = runner(
+            "split-episode",
+            "--subtitles", str(sub_p),
+            "--copy", str(copy_p),
+            "--shards", "2",
+            "--output-dir", str(out_dir),
+            "--compact",
+            cwd=tmp_path,
+        )
+        assert rc_sp != 0 or res_sp.get("status") == "error", f"{label} should reject severe shard drift: {res_sp}"
+        assert "SHARD_BOUNDARY_DRIFT" in json.dumps(res_sp, ensure_ascii=False), f"{label} missing SHARD_BOUNDARY_DRIFT: {res_sp}"
+        assert not (out_dir / "copy_part1.txt").exists(), f"{label} must not write copy_part1.txt when drift gate fails"
 
 
 # =============================================================================
