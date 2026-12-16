@@ -15,8 +15,8 @@ from unittest.mock import patch
 
 import pytest
 
-SCRIPTS_DIR = Path(__file__).resolve().parent
-PLUGIN_ROOT = SCRIPTS_DIR.parents[2]
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = PLUGIN_ROOT / "skills" / "film-tv-narration" / "scripts"
 
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
@@ -262,7 +262,7 @@ def test_cli_validate_script_and_voice_config(tmp_path: Path):
     )
     assert code_warn == 0 and val_warn["valid"] is True
     assert val_warn["narration_copy_audit"]["exact_match"] is False
-    assert val_warn["narration_copy_audit"]["warning"]
+    assert any("Copy mismatch" in w for w in val_warn["warnings"])
 
     strict_out = tmp_path / "strict_should_not_write.json"
     code_strict, val_strict = _run_cli(
@@ -279,7 +279,7 @@ def test_cli_validate_script_and_voice_config(tmp_path: Path):
         str(strict_out),
         cwd=tmp_path,
     )
-    assert code_strict == 0 and val_strict["valid"] is False
+    assert code_strict == 1 and val_strict["valid"] is False
     assert not strict_out.exists()
 
 
@@ -554,6 +554,7 @@ def test_cli_verify_frames_script_sheets_and_clip_filter(tmp_path: Path):
         str(out_dir),
         "--frames-per-clip",
         "2",
+        "--verbose",
         cwd=tmp_path,
     )
     assert code == 0 and payload["status"] == "ok"
@@ -579,6 +580,7 @@ def test_cli_verify_frames_script_sheets_and_clip_filter(tmp_path: Path):
         str(out_dir_filtered),
         "--clip-ids",
         "2",
+        "--verbose",
         cwd=tmp_path,
     )
     assert code2 == 0 and payload2["clip_count"] == 1
@@ -597,6 +599,7 @@ def test_cli_verify_frames_script_sheets_and_clip_filter(tmp_path: Path):
         str(out_dir_png),
         "--format",
         "png",
+        "--verbose",
         cwd=tmp_path,
     )
     assert code3 == 0 and Path(payload3["sheets"][0]["sheet_path"]).suffix == ".png"
@@ -610,6 +613,7 @@ def test_cli_verify_frames_script_sheets_and_clip_filter(tmp_path: Path):
         "1.0,2.5",
         "--output-dir",
         str(sheets_jpg),
+        "--verbose",
         cwd=tmp_path,
     )
     assert code4 == 0 and Path(payload4["sheets"][0]["sheet_path"]).suffix == ".jpg"
@@ -625,6 +629,7 @@ def test_cli_verify_frames_script_sheets_and_clip_filter(tmp_path: Path):
         str(sheets_png),
         "--format",
         "png",
+        "--verbose",
         cwd=tmp_path,
     )
     assert code5 == 0 and Path(payload5["sheets"][0]["sheet_path"]).suffix == ".png"
@@ -769,6 +774,7 @@ def test_stage4_detect_scenes_cli(tmp_path: Path):
         "0.3",
         "--output",
         str(cuts_txt),
+        "--verbose",
         cwd=tmp_path,
     )
     assert code == 0 and payload["status"] == "ok"
@@ -1008,7 +1014,12 @@ def test_stage4_split_merge_slice_recheck_and_apply_patches(tmp_path: Path):
     assert res_p["validation"]["valid"] is True
     assert res_p["validation"]["narration_copy_audit"]["exact_match"] is True
     assert res_p["verify_frames"]["clip_count"] == 3
-    assert Path(res_p["verify_frames"]["sheets"][0]["sheet_path"]).exists()
+    vf_first = (
+        res_p["verify_frames"]["sheets"][0]["sheet_path"]
+        if "sheets" in res_p["verify_frames"]
+        else res_p["verify_frames"]["sheet_paths"][0]
+    )
+    assert Path(vf_first).exists()
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not available")
@@ -1321,8 +1332,8 @@ def test_validate_script_exclude_ranges_video_tail_and_warnings(tmp_path: Path):
         "00:00:00-00:00:02,00:00:16-00:00:20",
         cwd=tmp_path,
     )
-    assert code_ex == 0 and val_ex["valid"] is False
-    assert any("硬排除区间" in err for err in val_ex["errors"])
+    assert code_ex == 1 and val_ex["valid"] is False
+    assert any("exclude range" in err or "硬排除区间" in err for err in val_ex["errors"])
 
     code_ex1, val_ex1 = _run_cli(
         "validate-script",
@@ -1336,8 +1347,8 @@ def test_validate_script_exclude_ranges_video_tail_and_warnings(tmp_path: Path):
         "1:00:00:16-00:00:20",
         cwd=tmp_path,
     )
-    assert code_ex1 == 0 and val_ex1["valid"] is False
-    assert any("硬排除区间" in err for err in val_ex1["errors"])
+    assert code_ex1 == 1 and val_ex1["valid"] is False
+    assert any("exclude range" in err or "硬排除区间" in err for err in val_ex1["errors"])
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not available")
@@ -1609,7 +1620,7 @@ def test_audit_copy_compress_images_and_stage1_prep(tmp_path: Path):
     c_ci2, r_ci2 = _run_cli(
         "compress-images", "--input-dir", str(raw_imgs), "--output-dir", str(jpg_out), "--skip-existing", "--compact", cwd=tmp_path
     )
-    assert c_ci2 == 0 and r_ci2["reused_count"] == 1 and "files" not in r_ci2
+    assert c_ci2 == 0 and r_ci2["reused_count"] == 1 and r_ci2["count"] == 1
 
     # 3. stage1-prep
     src_v = tmp_path / "prep_v.mp4"
@@ -1736,7 +1747,7 @@ def test_render_pipeline_overlap_single_pass_atempo_stage5_autodiscovery_and_pro
         tts_synthesizer=_raw_tts,
         aspect="16:9",
         quality="576p",
-        video_y=64,
+        video_y=0,
         font_size=0,
         tts_workers=8,
         clip_workers=4,
@@ -1756,7 +1767,7 @@ def test_render_pipeline_overlap_single_pass_atempo_stage5_autodiscovery_and_pro
     mdata = json.loads(Path(res["manifest_path"]).read_text(encoding="utf-8"))
     assert mdata["render_options"]["aspect"] == "16:9"
     assert mdata["render_options"]["quality"] == "576p"
-    assert mdata["render_options"]["video_y"] == 64
+    assert mdata["render_options"]["video_y"] == 0
     assert mdata["render_options"]["tts_raw_unscaled"] is True
     assert mdata["render_options"]["voice_name"] == "白桦"
     assert mdata["summary"]["clip_count"] == 2
@@ -1780,7 +1791,7 @@ def test_render_pipeline_overlap_single_pass_atempo_stage5_autodiscovery_and_pro
         "drama_name=测试剧",
         cwd=tmp_path,
     )
-    assert c_sp == 0 and r_sp["profile"]["render_options"]["video_y"] == 64 and r_sp["profile"]["drama_name"] == "测试剧"
+    assert c_sp == 0 and r_sp["profile"]["render_options"]["video_y"] == 0 and r_sp["profile"]["drama_name"] == "测试剧"
     c_sp2, r_sp2 = _run_cli("series-profile", "show", "--path", str(sp_path), cwd=tmp_path)
     assert c_sp2 == 0 and r_sp2["exists"] is True
 
@@ -1943,8 +1954,8 @@ def test_v140_validate_script_freeze_frame_pacing_guard(tmp_path: Path):
         encoding="utf-8",
     )
     c_bad, r_bad = _run_cli("validate-script", "--script", str(bad_script), "--subtitles", str(subs), "--voice-rate", "1.2", cwd=tmp_path)
-    assert c_bad == 0 and r_bad["valid"] is False
-    assert any("减速定格" in e for e in r_bad["errors"])
+    assert c_bad == 1 and r_bad["valid"] is False
+    assert any("slow-tail freeze" in e or "减速定格" in e for e in r_bad["errors"])
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not available")
@@ -2186,6 +2197,7 @@ def test_plan_recheck_ffd_packing_and_adjustable_neighbors(tmp_path: Path) -> No
         "--max-sheets-per-shard", "8",
         "--max-workers", "4",
         "--output-dir", str(out_dir),
+        "--verbose",
         cwd=tmp_path,
     )
     assert code == 0

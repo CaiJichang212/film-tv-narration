@@ -1702,42 +1702,68 @@ def _normalize_alignment_text(text: str, language: str = "en") -> str:
     return re.sub(r"[\s\W_]+", "", raw, flags=re.UNICODE)
 
 
-def _lexical_similarity(a: str, b: str, language: str = "en") -> float:
-    na = _normalize_alignment_text(a, language=language)
-    nb = _normalize_alignment_text(b, language=language)
+def _pretokenize_alignment_text(
+    text: str,
+    *,
+    is_en: bool,
+) -> Tuple[str, frozenset[str], frozenset[str]]:
+    """Pre-normalize and pre-compute token/bigram sets once per cue for O(1) DP cell scoring."""
+    lang = "en" if is_en else "zh"
+    norm = _normalize_alignment_text(text, language=lang)
+    if not norm:
+        return ("", frozenset(), frozenset())
+    if is_en:
+        primary = frozenset(norm.split())
+        compact = norm.replace(" ", "")
+        bigrams = (
+            frozenset(compact[i : i + 2] for i in range(len(compact) - 1))
+            if len(compact) >= 2
+            else frozenset()
+        )
+        return (norm, primary, bigrams)
+    primary = frozenset(norm)
+    bigrams = (
+        frozenset(norm[i : i + 2] for i in range(len(norm) - 1))
+        if len(norm) >= 2
+        else frozenset()
+    )
+    return (norm, primary, bigrams)
+
+
+def _pretokenized_similarity(
+    tok_a: Tuple[str, frozenset[str], frozenset[str]],
+    tok_b: Tuple[str, frozenset[str], frozenset[str]],
+    *,
+    is_en: bool,
+) -> float:
+    na, pa, ba = tok_a
+    nb, pb, bb = tok_b
     if not na or not nb:
         return 0.0
     if na == nb:
         return 1.0
-    if language.lower().startswith("en"):
-        wa = na.split()
-        wb = nb.split()
-        if not wa or not wb:
-            return 0.0
-        sa = set(wa)
-        sb = set(wb)
-        word_dice = (2.0 * len(sa & sb)) / float(len(sa) + len(sb))
-        # Character bigram Dice catches minor ASR spelling/name drift
-        ca = na.replace(" ", "")
-        cb = nb.replace(" ", "")
-        if len(ca) >= 2 and len(cb) >= 2:
-            ba = {ca[i : i + 2] for i in range(len(ca) - 1)}
-            bb = {cb[i : i + 2] for i in range(len(cb) - 1)}
+    if not pa or not pb:
+        return 0.0
+    prim_dice = (2.0 * len(pa & pb)) / float(len(pa) + len(pb))
+    if is_en:
+        if ba and bb:
             bg_dice = (2.0 * len(ba & bb)) / float(len(ba) + len(bb))
         else:
-            bg_dice = word_dice
-        return 0.70 * word_dice + 0.30 * bg_dice
-
-    # CJK character unigram + bigram Dice
-    ua = set(na)
-    ub = set(nb)
-    uni_dice = (2.0 * len(ua & ub)) / float(len(ua) + len(ub))
-    if len(na) >= 2 and len(nb) >= 2:
-        ba = {na[i : i + 2] for i in range(len(na) - 1)}
-        bb = {nb[i : i + 2] for i in range(len(nb) - 1)}
+            bg_dice = prim_dice
+        return 0.70 * prim_dice + 0.30 * bg_dice
+    if ba and bb:
         bg_dice = (2.0 * len(ba & bb)) / float(len(ba) + len(bb))
-        return 0.45 * uni_dice + 0.55 * bg_dice
-    return uni_dice
+        return 0.45 * prim_dice + 0.55 * bg_dice
+    return prim_dice
+
+
+def _lexical_similarity(a: str, b: str, language: str = "en") -> float:
+    is_en = language.lower().startswith("en")
+    return _pretokenized_similarity(
+        _pretokenize_alignment_text(a, is_en=is_en),
+        _pretokenize_alignment_text(b, is_en=is_en),
+        is_en=is_en,
+    )
 
 
 def _coerce_segment_ms(seg: Dict[str, Any], key_sec: str, key_ms: str) -> int:
@@ -1763,16 +1789,31 @@ def align_bilingual_subtitles_with_asr(
 ) -> Dict[str, Any]:
     """Align bilingual ASS cues to ASR segments via monotonic Needleman-Wunsch DP with ASR quality gates.
 
-    Quality gates (pre-DP):
-    - `asr_count <= max_asr_count_ratio * len(ass_cues)` (default `1.30`)
-    - `max_blank_gap_sec <= 120.0`
-    - `unique_line_ratio >= 0.70`
+    Designed for Stage B `film-narration transcribe --align-ass <file.ass>` workflows on censored
+    or FPS-converted masters: pass `parse_bilingual_ass_cues(ass_path)` as `ass_cues` and Whisper
+    ASR segments (`[{"start": ..., "end": ..., "text": ...}]`) as `asr_segments`.
 
-    Post-DP gate:
-    - `coverage_pct >= 80.0%` (drops deleted censored cues inside deletion gaps; interpolates isolated
-      1-2 cue misses between high-confidence anchors when local timing agrees).
+    Args:
+        ass_cues: Parsed bilingual ASS cue dicts (from `parse_bilingual_ass_cues`).
+        asr_segments: ASR segment dicts containing `start`/`start_ms`, `end`/`end_ms`, and `text`.
+        language: Alignment matching language (`"en"` uses `en_text`, otherwise `zh_text`).
+        min_match_score: Minimum lexical Dice similarity for a valid DP match transition.
+        anchor_score_threshold: Similarity threshold for high-confidence interpolation anchors.
+        max_asr_count_ratio: Pre-DP gate ceiling for `len(asr_segments) / len(ass_cues)`.
+        max_blank_gap_sec: Pre-DP gate ceiling for consecutive ASR silence gap in seconds.
+        min_unique_ratio: Pre-DP gate floor for unique normalized ASR lines ratio.
+        min_coverage_pct: Post-DP gate floor for aligned ASS cue coverage percentage.
+        enforce_gates: When True, short-circuits on pre-DP gate failures.
+
+    Returns:
+        Structured alignment summary dict with keys: `status`, `passed`, `ass_count`, `asr_count`,
+        `asr_count_ratio`, `max_blank_gap_sec`, `unique_line_ratio`, `matched_count`,
+        `direct_matched_count`, `interpolated_count`, `dropped_censored_count`, `coverage_pct`,
+        `max_anchor_gap_sec`, `estimated_effective_fps_ratio`, `asr_gate_failures`,
+        `post_dp_gate_failures`, `aligned_cues`, and `srt_text`.
     """
     lang = str(language or "en").strip().lower()
+    is_en = lang.startswith("en")
     norm_ass: List[Dict[str, Any]] = []
     for idx, cue in enumerate(ass_cues):
         s_ms = _coerce_segment_ms(cue, "start_sec", "start_ms")
@@ -1893,10 +1934,24 @@ def align_bilingual_subtitles_with_asr(
     ass_texts = [c["match_text"] for c in norm_ass]
     asr_texts = [s["text"] for s in norm_asr]
 
+    # Pre-tokenize all single cues and adjacent 2-cue merges once outside the DP loop
+    ass_toks = [_pretokenize_alignment_text(t, is_en=is_en) for t in ass_texts]
+    asr_toks = [_pretokenize_alignment_text(t, is_en=is_en) for t in asr_texts]
+    ass_pair_toks = [
+        _pretokenize_alignment_text(f"{ass_texts[k]} {ass_texts[k + 1]}", is_en=is_en)
+        for k in range(max(0, m - 1))
+    ]
+    asr_pair_toks = [
+        _pretokenize_alignment_text(f"{asr_texts[k]} {asr_texts[k + 1]}", is_en=is_en)
+        for k in range(max(0, n - 1))
+    ]
+
     for i in range(1, m + 1):
         center_j = int(round((i / float(max(1, m))) * n))
         j_lo = max(1, center_j - band)
         j_hi = min(n, center_j + band)
+        ass_tok_i = ass_toks[i - 1]
+        ass_pair_i = ass_pair_toks[i - 2] if i >= 2 else None
         for j in range(j_lo, j_hi + 1):
             best_val = neg_inf
             best_step: Optional[Tuple[int, int, str, float]] = None
@@ -1920,7 +1975,7 @@ def align_bilingual_subtitles_with_asr(
             # 1:1 match
             prev_11 = dp.get((i - 1, j - 1))
             if prev_11 is not None:
-                sim_11 = _lexical_similarity(ass_texts[i - 1], asr_texts[j - 1], language=lang)
+                sim_11 = _pretokenized_similarity(ass_tok_i, asr_toks[j - 1], is_en=is_en)
                 step_score = sim_11 if sim_11 >= min_match_score else mismatch_pen
                 cand = prev_11 + step_score
                 if cand > best_val:
@@ -1931,8 +1986,7 @@ def align_bilingual_subtitles_with_asr(
             if j >= 2:
                 prev_12 = dp.get((i - 1, j - 2))
                 if prev_12 is not None:
-                    merged_asr = f"{asr_texts[j - 2]} {asr_texts[j - 1]}"
-                    sim_12 = _lexical_similarity(ass_texts[i - 1], merged_asr, language=lang)
+                    sim_12 = _pretokenized_similarity(ass_tok_i, asr_pair_toks[j - 2], is_en=is_en)
                     if sim_12 >= min_match_score:
                         cand = prev_12 + sim_12 - 0.05
                         if cand > best_val:
@@ -1940,11 +1994,10 @@ def align_bilingual_subtitles_with_asr(
                             best_step = (i - 1, j - 2, "match_12", sim_12)
 
             # 2:1 merge (2 ASS cues merged into 1 ASR segment)
-            if i >= 2:
+            if ass_pair_i is not None:
                 prev_21 = dp.get((i - 2, j - 1))
                 if prev_21 is not None:
-                    merged_ass = f"{ass_texts[i - 2]} {ass_texts[i - 1]}"
-                    sim_21 = _lexical_similarity(merged_ass, asr_texts[j - 1], language=lang)
+                    sim_21 = _pretokenized_similarity(ass_pair_i, asr_toks[j - 1], is_en=is_en)
                     if sim_21 >= min_match_score:
                         cand = prev_21 + sim_21 - 0.05
                         if cand > best_val:
@@ -2001,14 +2054,24 @@ def align_bilingual_subtitles_with_asr(
         if abs(asr_span - ass_span) / float(max(1000, ass_span)) > 0.35:
             continue
         scale = asr_span / float(ass_span)
-        for k in missing_indices:
+        prev_end = a_e
+        n_missing = len(missing_indices)
+        for m_pos, k in enumerate(missing_indices):
             rel_s = max(0.0, float(norm_ass[k]["start_ms"] - norm_ass[idx_a]["end_ms"]))
-            rel_e = max(rel_s + 100.0, float(norm_ass[k]["end_ms"] - norm_ass[idx_a]["end_ms"]))
+            rel_e = max(rel_s, float(norm_ass[k]["end_ms"] - norm_ass[idx_a]["end_ms"]))
             interp_s = int(round(a_e + rel_s * scale))
             interp_e = int(round(a_e + rel_e * scale))
-            interp_s = max(a_e, min(b_s, interp_s))
-            interp_e = max(interp_s + 100, min(b_s, interp_e))
+            interp_s = max(prev_end, min(b_s, interp_s))
+            remaining_after = n_missing - m_pos - 1
+            slot_end_cap = b_s if remaining_after == 0 else max(interp_s, b_s - remaining_after)
+            desired_e = (
+                max(interp_s + 100, interp_e)
+                if (slot_end_cap - interp_s) >= 100
+                else max(interp_s, interp_e)
+            )
+            interp_e = max(interp_s, min(slot_end_cap, desired_e))
             interpolated_map[k] = (interp_s, interp_e, 0.0, "interpolated")
+            prev_end = interp_e
 
     aligned_cues: List[Dict[str, Any]] = []
     for idx, cue in enumerate(norm_ass):

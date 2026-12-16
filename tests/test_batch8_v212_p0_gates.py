@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -30,7 +31,6 @@ import pytest
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = PLUGIN_ROOT / "skills" / "film-tv-narration" / "scripts"
 BIN_CLI = PLUGIN_ROOT / "bin" / "film-narration"
-WORKER_TOOLS = SCRIPTS_DIR / "worker_tools_template.py"
 
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
@@ -40,11 +40,13 @@ import subtitle_engine as sub_mod  # noqa: E402
 
 
 def _run_wt(*args: str, cwd: Path) -> tuple[int, dict]:
+    env = {**os.environ, "PYTHONPATH": str(SCRIPTS_DIR)}
     proc = subprocess.run(
-        [sys.executable, str(WORKER_TOOLS), *args],
+        [sys.executable, "-m", "narration_core", *args],
         cwd=str(cwd),
         capture_output=True,
         text=True,
+        env=env,
     )
     out = (proc.stdout or "").strip()
     payload = json.loads(out) if out.startswith("{") else {"raw": proc.stdout, "stderr": proc.stderr}
@@ -357,8 +359,9 @@ def test_u04_multi_episode_subtitle_parsing_preserves_video_ids():
         "1\n00:00:10,000 --> 00:00:15,000\n第二集开场对话\n\n"
         "2\n00:00:20,000 --> 00:00:25,000\n第二集后续对话\n"
     )
-    headers, blocks = cli_mod._parse_subtitle_header_and_blocks(raw_sub)
-    vids = [b[2] for b in blocks]
+    from narration_core.episode_splitter import parse_subtitle_blocks_with_video
+    _preamble, _video_headers, blocks = parse_subtitle_blocks_with_video(raw_sub)
+    vids = [b["video_id"] if isinstance(b, dict) else b[0] for b in blocks]
     assert vids == [1, 1, 2, 2], f"Expected [1, 1, 2, 2], got {vids}"
 
 
@@ -532,17 +535,11 @@ def test_u05_validate_script_narration_copy_strict_default_and_opt_out(tmp_path:
 
 def test_u06_swarm_coordination_docs_gates():
     skill_md = (PLUGIN_ROOT / "skills" / "film-tv-narration" / "SKILL.md").read_text(encoding="utf-8")
-    agents_md = (PLUGIN_ROOT / "rules" / "AGENTS.md").read_text(encoding="utf-8")
-    prompts_md = (PLUGIN_ROOT / "skills" / "film-tv-narration" / "references" / "prompt-templates.md").read_text(encoding="utf-8")
+    worker_base = (PLUGIN_ROOT / "skills" / "film-tv-narration" / "references" / "workers" / "_worker_base.md").read_text(encoding="utf-8")
 
-    for doc_name, text in [("SKILL.md", skill_md), ("AGENTS.md", agents_md), ("prompt-templates.md", prompts_md)]:
-        assert "[shard-done]" in text, f"{doc_name} missing [shard-done]"
-        assert "[batch-done]" in text, f"{doc_name} missing [batch-done]"
-        assert "do NOT call read_board" not in text, f"{doc_name} still contains stale `do NOT call read_board`"
-
-    for doc_name, text in [("SKILL.md", skill_md), ("AGENTS.md", agents_md)]:
-        assert "swarm_wait" in text, f"{doc_name} missing two-phase swarm_wait rule"
-        assert "240" in text and "300" in text, f"{doc_name} missing v2.14.0 deadline-bound 240s/300s watchdog"
-        assert "patch_" in text or "disk-first" in text.lower() or "磁盘" in text, (
-            f"{doc_name} missing v2.14.0 disk-first harvest rule"
-        )
+    assert "[shard-done]" in worker_base
+    assert "[batch-done]" in worker_base
+    assert "do NOT call read_board" not in worker_base
+    assert "do NOT call read_board" not in skill_md
+    assert "swarm_wait" in skill_md
+    assert "240" in skill_md and "300" in skill_md

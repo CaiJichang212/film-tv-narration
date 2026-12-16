@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -23,15 +24,15 @@ if str(SCRIPTS_DIR) not in sys.path:
 import film_narration_cli as cli_mod  # noqa: E402
 from subtitle_engine import build_subtitle_index, validate_narration_script_items  # noqa: E402
 
-WORKER_TOOLS = SCRIPTS_DIR / "worker_tools_template.py"
-
 
 def _run_wt(*args: str, cwd: Path) -> tuple[int, dict]:
+    env = {**os.environ, "PYTHONPATH": str(SCRIPTS_DIR)}
     proc = subprocess.run(
-        [sys.executable, str(WORKER_TOOLS), *args],
+        [sys.executable, "-m", "narration_core", *args],
         cwd=str(cwd),
         capture_output=True,
         text=True,
+        env=env,
     )
     payload = json.loads(proc.stdout) if proc.stdout.strip().startswith("{") else {"raw": proc.stdout, "stderr": proc.stderr}
     return proc.returncode, payload
@@ -147,7 +148,7 @@ def test_p1_6_dual_cps_blocks_s02e02_clip38_slow_tail_freeze(tmp_path: Path):
     script_p = tmp_path / "script_clip38.json"
     script_p.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
     code_wt, res_wt = _run_wt("validate-script", "--script", str(script_p), "--subtitles", str(sub_p), "--voice-rate", "1.2", cwd=tmp_path)
-    assert code_wt == 0
+    assert code_wt == 1
     assert res_wt["valid"] is False
     assert any("_id=38" in e for e in res_wt["errors"])
 
@@ -287,9 +288,8 @@ def test_p1_7_series_profile_tri_state_no_clobber_and_episode_label(tmp_path: Pa
 
 
 def test_p1_8_silent_batch_convergence_docs():
-    skill_md = (PLUGIN_ROOT / "skills" / "film-tv-narration" / "SKILL.md").read_text(encoding="utf-8")
-    routing_md = (PLUGIN_ROOT / "skills" / "film-tv-narration" / "references" / "model-routing.md").read_text(encoding="utf-8")
-    agents_md = (PLUGIN_ROOT / "rules" / "AGENTS.md").read_text(encoding="utf-8")
-    assert "Silent Batch Convergence" in skill_md and "plan review due" in skill_md
-    assert "Silent Batch Convergence" in routing_md and "plan review due" in routing_md
-    assert "Silent Batch Convergence" in agents_md and "plan review due" in agents_md
+    worker_base = (PLUGIN_ROOT / "skills" / "film-tv-narration" / "references" / "workers" / "_worker_base.md").read_text(encoding="utf-8")
+    assert "[shard-done]" in worker_base
+    assert "[batch-done]" in worker_base
+    assert (PLUGIN_ROOT / "skills" / "film-tv-narration" / "SKILL.md").exists()
+    assert (PLUGIN_ROOT / "rules" / "AGENTS.md").exists()

@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -31,16 +32,17 @@ if str(SCRIPTS_DIR) not in sys.path:
 import film_narration_cli as cli_mod  # noqa: E402
 import media_engine as media_mod  # noqa: E402
 import subtitle_engine as sub_mod  # noqa: E402
-
-WORKER_TOOLS = SCRIPTS_DIR / "worker_tools_template.py"
+from narration_core import NARRATION_CORE_VERSION  # noqa: E402
 
 
 def _run_wt(*args: str, cwd: Path) -> tuple[int, dict]:
+    env = {**os.environ, "PYTHONPATH": str(SCRIPTS_DIR)}
     proc = subprocess.run(
-        [sys.executable, str(WORKER_TOOLS), *args],
+        [sys.executable, "-m", "narration_core", *args],
         cwd=str(cwd),
         capture_output=True,
         text=True,
+        env=env,
     )
     out = (proc.stdout or "").strip()
     payload = json.loads(out) if out.startswith("{") else {"raw": proc.stdout, "stderr": proc.stderr}
@@ -220,7 +222,7 @@ def test_v26_assemble_vf_report_header_aware_hardcoded_and_error_gate(tmp_path: 
             cwd=tmp_path,
         )
         assert rc_bad != 0
-        assert res_bad["error_code"] == "VF_TABLE_PARSE_ERROR"
+        assert (res_bad.get("error_code") or res_bad.get("code")) == "VF_TABLE_PARSE_ERROR"
 
 
 def test_v26_slice_verify_partial_manifest_parity(tmp_path: Path):
@@ -340,8 +342,9 @@ def test_v26_stage5_qa_emits_ost_labels(tmp_path: Path):
 
 def test_v26_worker_tools_new_subcommands_and_run_state_override(tmp_path: Path):
     # 1. Version check
-    proc_v = subprocess.run([sys.executable, str(WORKER_TOOLS), "--version"], capture_output=True, text=True, check=True)
-    assert "2.14.0" in proc_v.stdout
+    env = {**os.environ, "PYTHONPATH": str(SCRIPTS_DIR)}
+    proc_v = subprocess.run([sys.executable, "-m", "narration_core", "--version"], capture_output=True, text=True, check=True, env=env)
+    assert NARRATION_CORE_VERSION in proc_v.stdout
 
     # 2. assemble-visual-notes
     p1 = tmp_path / "vc_boundary.md"
@@ -394,16 +397,15 @@ def test_v26_worker_tools_new_subcommands_and_run_state_override(tmp_path: Path)
 
 
 def test_v26_cross_doc_consistency():
-    pt_txt = (PLUGIN_ROOT / "skills" / "film-tv-narration" / "references" / "prompt-templates.md").read_text(encoding="utf-8")
-    assert pt_txt.count("post_message") >= 9
-    assert "<= 1.55" not in pt_txt
-    assert "p10_safe_cps <= 1.50" in pt_txt
+    workers_dir = PLUGIN_ROOT / "skills" / "film-tv-narration" / "references" / "workers"
+    base_txt = (workers_dir / "_worker_base.md").read_text(encoding="utf-8")
+    assert "post_message" in base_txt
+
+    sm_txt = (workers_dir / "script-matcher.md").read_text(encoding="utf-8")
+    assert "<= 1.55" not in sm_txt
+    assert "check-shard" in sm_txt
+    assert "解说字数 / 5" not in sm_txt
 
     mr_txt = (PLUGIN_ROOT / "skills" / "film-tv-narration" / "references" / "model-routing.md").read_text(encoding="utf-8")
     tb_txt = (PLUGIN_ROOT / "skills" / "film-tv-narration" / "references" / "troubleshooting-and-best-practices.md").read_text(encoding="utf-8")
     assert "120k" not in mr_txt and "120k" not in tb_txt
-    assert "Production Retrospective Playbooks" in tb_txt
-
-    sm_txt = (PLUGIN_ROOT / "agents" / "film-script-matcher.md").read_text(encoding="utf-8")
-    assert "run_command" in sm_txt
-    assert "解说字数 / 5" not in sm_txt

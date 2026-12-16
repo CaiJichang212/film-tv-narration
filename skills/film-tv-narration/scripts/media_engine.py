@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
@@ -196,6 +197,91 @@ def _find_cjk_font_file() -> Optional[Path]:
     return None
 
 
+def _resolve_cjk_font_config(font_name: str) -> Tuple[str, str, Optional[Path]]:
+    """Resolve CJK font file, libass fontsdir, and platform-safe font family name before rendering."""
+    font_file = _find_cjk_font_file()
+    fonts_dir = str(font_file.parent) if font_file is not None else ""
+    effective_name = str(font_name or "Hiragino Sans GB").strip() or "Hiragino Sans GB"
+    if font_file is not None and sys.platform != "darwin" and effective_name == "Hiragino Sans GB":
+        fname_lower = font_file.name.lower()
+        if "notosanscjk" in fname_lower:
+            effective_name = "Noto Sans CJK SC"
+        elif "wqy-zenhei" in fname_lower:
+            effective_name = "WenQuanYi Zen Hei"
+        elif "wqy-microhei" in fname_lower:
+            effective_name = "WenQuanYi Micro Hei"
+        elif "msyh" in fname_lower:
+            effective_name = "Microsoft YaHei"
+        elif "simhei" in fname_lower:
+            effective_name = "SimHei"
+    return effective_name, fonts_dir, font_file
+
+
+def _resolve_and_validate_framing(
+    width: int,
+    height: int,
+    *,
+    src_width: int,
+    src_height: int,
+    video_y: Optional[int] = None,
+    auto_bottom_bar: bool = False,
+    no_upscale: bool = False,
+    framing_mode: str = "auto",
+) -> Tuple[Optional[int], Dict[str, Any]]:
+    """Resolve optional auto ultrawide video_y and enforce framing invariants before rendering."""
+    box_w = max(2, int(width))
+    box_h = max(2, int(round(height * 0.92 / 2)) * 2) if auto_bottom_bar else max(2, int(height))
+    effective_video_y: Optional[int] = int(video_y) if video_y is not None else None
+    active_w = box_w
+    active_h = box_h
+
+    if src_width > 0 and src_height > 0:
+        scale = min(box_w / float(src_width), box_h / float(src_height))
+        if no_upscale:
+            scale = min(1.0, scale)
+        active_w = max(2, min(width, int(round(src_width * scale / 2.0)) * 2))
+        active_h = max(2, min(box_h, int(round(src_height * scale / 2.0)) * 2))
+
+        if no_upscale and active_w < width and active_h < height:
+            raise ValueError(
+                f"4-sided black bars detected with no_upscale=True: source {src_width}x{src_height} "
+                f"fits as {active_w}x{active_h} inside {width}x{height} canvas. "
+                "Disable --no-upscale or choose a matching --quality (e.g. 576p/720p)."
+            )
+
+        norm_mode = str(framing_mode or "auto").strip().lower()
+        if (
+            norm_mode == "auto"
+            and effective_video_y is None
+            and not auto_bottom_bar
+            and (src_width / float(src_height)) >= 2.15
+        ):
+            slack_h = height - active_h
+            if slack_h >= 40:
+                bottom_strip = int(round(height * 0.14))
+                candidate_y = int(round((slack_h - bottom_strip) / 2.0)) * 2
+                max_even_y = (slack_h // 2) * 2
+                effective_video_y = max(0, min(max_even_y, candidate_y))
+
+        if effective_video_y is not None and not auto_bottom_bar:
+            max_y = max(0, height - active_h)
+            if effective_video_y < 0 or effective_video_y > max_y:
+                raise ValueError(
+                    f"video_y={effective_video_y} is out of bounds for active video height {active_h} "
+                    f"inside canvas height {height} (valid range: 0..{max_y})."
+                )
+    elif effective_video_y is not None and effective_video_y < 0:
+        raise ValueError(f"video_y={effective_video_y} must be >= 0.")
+
+    return effective_video_y, {
+        "framing_valid": True,
+        "framing_mode": str(framing_mode or "auto").strip().lower(),
+        "video_y": effective_video_y,
+        "active_width": active_w,
+        "active_height": active_h,
+    }
+
+
 def _resolve_subtitle_layout(
     width: int,
     height: int,
@@ -261,6 +347,8 @@ def _build_scale_pad_vf(
             f"scale={width}:{bar_video_h}:force_original_aspect_ratio=decrease:flags=fast_bilinear,"
             f"pad={width}:{height}:(ow-iw)/2:0:black,setsar=1"
         )
+    if video_y is not None and int(video_y) < 0:
+        raise ValueError(f"video_y={video_y} must be >= 0.")
     y_expr = str(int(video_y)) if video_y is not None else "(oh-ih)/2"
     if no_upscale:
         return (
@@ -357,25 +445,41 @@ def _resolve_extract_workers(task_count: int, max_workers: int = 0) -> int:
     return min(task_count, min(8, max(2, os.cpu_count() or 4)))
 
 
+_HWACCEL_LOCK = threading.Lock()
+_HWACCEL_FAILED_KEYS: set[Tuple[str, str]] = set()
+
+
 def _run_ffmpeg_with_hwaccel(
     cmd_builder: Callable[[bool], List[str]],
     *,
     try_hwaccel: bool,
     check: bool = True,
     timeout: int = 300,
+    hwaccel_key: Optional[Tuple[str, str]] = None,
 ) -> Tuple[subprocess.CompletedProcess[str], bool]:
-    """Run FFmpeg trying macOS videotoolbox hwaccel first when requested, with CPU fallback."""
-    if try_hwaccel and sys.platform == "darwin":
-        proc = subprocess.run(
-            cmd_builder(True),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=timeout,
-        )
-        if proc.returncode == 0:
-            return proc, True
+    """Run FFmpeg trying macOS videotoolbox hwaccel first when requested, with circuit-breaker & CPU fallback."""
+    hw_allowed = bool(try_hwaccel and sys.platform == "darwin")
+    if hw_allowed and hwaccel_key is not None:
+        with _HWACCEL_LOCK:
+            if hwaccel_key in _HWACCEL_FAILED_KEYS:
+                hw_allowed = False
+    if hw_allowed:
+        try:
+            proc = subprocess.run(
+                cmd_builder(True),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=timeout,
+            )
+            if proc.returncode == 0:
+                return proc, True
+        except subprocess.TimeoutExpired:
+            pass
+        if hwaccel_key is not None:
+            with _HWACCEL_LOCK:
+                _HWACCEL_FAILED_KEYS.add(hwaccel_key)
     proc = subprocess.run(
         cmd_builder(False),
         stdin=subprocess.DEVNULL,
@@ -435,6 +539,8 @@ def extract_contact_sheets(
     meta_info = meta if meta is not None else probe_video(str(src))
     duration = float(meta_info.get("duration_seconds") or 0.0)
     src_width = int(meta_info.get("width") or 0)
+    src_height = int(meta_info.get("height") or 0)
+    hwaccel_key = (str(src), str(meta_info.get("video_codec") or ""))
     cols = max(1, int(cols))
     rows = max(1, int(rows))
     tile_w = max(160, int(round(int(tile_width) / 2)) * 2)
@@ -529,7 +635,12 @@ def extract_contact_sheets(
                 ])
                 return cmd
 
-            _run_ffmpeg_with_hwaccel(_build_seek_cmd, try_hwaccel=(src_width >= 2560), check=True)
+            _run_ffmpeg_with_hwaccel(
+                _build_seek_cmd,
+                try_hwaccel=(src_width >= 2560),
+                check=True,
+                hwaccel_key=hwaccel_key,
+            )
             return (tile_path, ts, sub_snippet)
 
         def _annotate_raw_tile(task: Tuple[int, float, Path]) -> Tuple[Path, float, str]:
@@ -604,7 +715,12 @@ def extract_contact_sheets(
                 ])
                 return cmd
 
-            proc_raw, _ = _run_ffmpeg_with_hwaccel(_build_contiguous_cmd, try_hwaccel=(src_width >= 2560), check=False)
+            proc_raw, _ = _run_ffmpeg_with_hwaccel(
+                _build_contiguous_cmd,
+                try_hwaccel=(src_width >= 2560),
+                check=False,
+                hwaccel_key=hwaccel_key,
+            )
             if proc_raw.returncode == 0:
                 raw_tiles = sorted(raw_dir.glob(f"tile_*.{tile_ext}"))
 
@@ -712,6 +828,167 @@ def extract_contact_sheets(
             else:
                 with ThreadPoolExecutor(max_workers=sheet_workers) as pool:
                     sheets = list(pool.map(_assemble_raw_sheet_xstack, raw_sheet_jobs))
+            return sheets
+
+        if not raw_tiles and 1 <= per_sheet <= 18 and src_width > 0 and src_height > 0:
+            # Bounded multi-input (-ss ... -i ... + xstack) sparse contact sheets (<=18 inputs per FFmpeg call)
+            tile_h_video = max(2, int(round((src_height * tile_w / float(src_width)) / 2.0)) * 2)
+            full_tile_h = tile_h_video + 32
+            codec_args = ["-c:v", "mjpeg", "-q:v", str(q)] if fmt == "jpg" else ["-c:v", "png"]
+
+            sparse_sheet_jobs: List[Tuple[int, List[Tuple[int, float]], Path]] = []
+            for sheet_idx in range(0, len(ts_list), per_sheet):
+                batch_items = [
+                    (idx, ts_list[idx])
+                    for idx in range(sheet_idx, min(sheet_idx + per_sheet, len(ts_list)))
+                ]
+                sheet_num = sheet_idx // per_sheet + 1
+                sheet_path = out_dir / f"sheet_{sheet_num:03d}.{fmt}"
+                sparse_sheet_jobs.append((sheet_num, batch_items, sheet_path))
+
+            def _assemble_sparse_sheet_xstack(
+                job: Tuple[int, List[Tuple[int, float]], Path],
+            ) -> Dict[str, Any]:
+                _sheet_num, batch_items, sheet_path = job
+                label_paths: List[Path] = []
+                batch_ts: List[float] = []
+                batch_subs: List[str] = []
+                for tile_idx, ts_val in batch_items:
+                    header_text, sub_snippet = _build_header(ts_val)
+                    txt_file = tmp_dir / f"label_{tile_idx:04d}.txt"
+                    txt_file.write_text(header_text, encoding="utf-8")
+                    label_paths.append(txt_file)
+                    batch_ts.append(ts_val)
+                    batch_subs.append(sub_snippet)
+
+                n_real = len(batch_items)
+                missing = max(0, per_sheet - n_real)
+
+                def _build_sparse_xstack_cmd(use_hwaccel: bool) -> List[str]:
+                    cmd: List[str] = ["ffmpeg", "-y"]
+                    for _tile_idx, ts_val in batch_items:
+                        if use_hwaccel and sys.platform == "darwin":
+                            cmd.extend(["-hwaccel", "videotoolbox"])
+                        cmd.extend(["-ss", f"{ts_val:.3f}", "-i", str(src)])
+                    if missing > 0:
+                        cmd.extend(["-f", "lavfi", "-i", f"color=c=black:s={tile_w}x{full_tile_h}:d=0.1"])
+
+                    filter_parts: List[str] = []
+                    for local_i, txt_file in enumerate(label_paths):
+                        escaped_txt = _escape_ffmpeg_filter_path(str(txt_file))
+                        filter_parts.append(
+                            f"[{local_i}:v]trim=end_frame=1,setpts=PTS-STARTPTS,"
+                            f"scale={tile_w}:{tile_h_video}:force_original_aspect_ratio=decrease,"
+                            f"pad={tile_w}:{tile_h_video}:(ow-iw)/2:(oh-ih)/2:color=black,"
+                            f"pad={tile_w}:{full_tile_h}:0:32:color=black,"
+                            f"drawbox=x=0:y=0:w=iw:h=32:color=black@0.9:t=fill,"
+                            f"drawtext={font_opt}textfile='{escaped_txt}':expansion=none:fontcolor=white:fontsize=15:x=8:y=8"
+                            f"[t{local_i}]"
+                        )
+
+                    if per_sheet == 1:
+                        cmd.extend([
+                            "-filter_complex",
+                            ";".join(filter_parts),
+                            "-map",
+                            "[t0]",
+                            "-frames:v",
+                            "1",
+                            *codec_args,
+                            str(sheet_path),
+                        ])
+                        return cmd
+
+                    xstack_labels = [f"[t{k}]" for k in range(n_real)]
+                    if missing == 1:
+                        filter_parts.append(f"[{n_real}:v]trim=end_frame=1,setpts=PTS-STARTPTS[b0]")
+                        xstack_labels.append("[b0]")
+                    elif missing > 1:
+                        blank_outs = "".join(f"[b{j}]" for j in range(missing))
+                        filter_parts.append(
+                            f"[{n_real}:v]trim=end_frame=1,setpts=PTS-STARTPTS,split={missing}{blank_outs}"
+                        )
+                        xstack_labels.extend(f"[b{j}]" for j in range(missing))
+
+                    layout_parts = [
+                        f"{(cell_idx % cols) * tile_w}_{(cell_idx // cols) * full_tile_h}"
+                        for cell_idx in range(per_sheet)
+                    ]
+                    filter_parts.append(
+                        f"{''.join(xstack_labels)}xstack=inputs={per_sheet}:layout={'|'.join(layout_parts)}[vsheet]"
+                    )
+                    cmd.extend([
+                        "-filter_complex",
+                        ";".join(filter_parts),
+                        "-map",
+                        "[vsheet]",
+                        "-frames:v",
+                        "1",
+                        *codec_args,
+                        str(sheet_path),
+                    ])
+                    return cmd
+
+                proc_sheet, _ = _run_ffmpeg_with_hwaccel(
+                    _build_sparse_xstack_cmd,
+                    try_hwaccel=(src_width >= 2560),
+                    check=False,
+                    timeout=180,
+                    hwaccel_key=hwaccel_key,
+                )
+                if proc_sheet.returncode == 0 and sheet_path.exists() and sheet_path.stat().st_size > 0:
+                    return {
+                        "sheet_path": str(sheet_path),
+                        "timestamps": batch_ts,
+                        "subtitles": batch_subs,
+                    }
+
+                # Fallback to per-tile render for this sheet if multi-input xstack failed on an edge case
+                fb_records = [_render_tile(t) for t in batch_items]
+                fb_tile_h = probe_video(str(fb_records[0][0]))["height"] or full_tile_h
+                fb_blank = tmp_dir / f"blank_fb_{_sheet_num:03d}.{tile_ext}"
+                subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-y",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        f"color=c=black:s={tile_w}x{fb_tile_h}:d=0.1",
+                        "-frames:v",
+                        "1",
+                        *tile_codec,
+                        str(fb_blank),
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=60,
+                )
+                _write_contact_sheet_image(
+                    [b[0] for b in fb_records],
+                    fb_blank,
+                    per_sheet=per_sheet,
+                    cols=cols,
+                    tile_w=tile_w,
+                    tile_h=fb_tile_h,
+                    sheet_path=sheet_path,
+                    image_format=fmt,
+                    jpeg_quality=q,
+                )
+                return {
+                    "sheet_path": str(sheet_path),
+                    "timestamps": [b[1] for b in fb_records],
+                    "subtitles": [b[2] for b in fb_records],
+                }
+
+            sheet_workers = _resolve_extract_workers(len(sparse_sheet_jobs), max_workers)
+            if sheet_workers == 1:
+                sheets = [_assemble_sparse_sheet_xstack(j) for j in sparse_sheet_jobs]
+            else:
+                with ThreadPoolExecutor(max_workers=sheet_workers) as pool:
+                    sheets = list(pool.map(_assemble_sparse_sheet_xstack, sparse_sheet_jobs))
             return sheets
 
         if raw_tiles:
@@ -1555,8 +1832,17 @@ def detect_srt_audio_offset(
     """
     _ = (noise_db, min_silence_sec)
     norm_backend = str(backend or "auto").strip().lower()
-    if norm_backend not in {"auto", "energy", "whisper", "mlx"}:
-        raise ValueError(f"Unsupported calibration backend: {backend!r} (expected auto|energy|whisper|mlx)")
+    if norm_backend == "whisper":
+        raise ValueError(
+            "Unsupported backend 'whisper' (not implemented). "
+            "Use 'auto', 'energy', or 'mlx' for subtitle-sync calibration "
+            "(valid ASR backends: mlx, local, mimo, firered)."
+        )
+    if norm_backend not in {"auto", "energy", "mlx"}:
+        raise ValueError(
+            f"Unsupported calibration backend: {backend!r} "
+            "(expected auto|energy|mlx; valid ASR backends: mlx, local, mimo, firered)"
+        )
 
     src = Path(video_path).expanduser().resolve()
     sub = Path(subtitles_path).expanduser().resolve()
@@ -1653,10 +1939,6 @@ def detect_srt_audio_offset(
         else:
             backend_warning = f"{mlx_err}; fell back to speech-band energy envelope"
             used_backend = "energy"
-    elif norm_backend == "whisper":
-        if importlib.util.find_spec("faster_whisper") is None and importlib.util.find_spec("whisper") is None:
-            backend_warning = "whisper/faster_whisper is not installed; fell back to speech-band energy envelope"
-        used_backend = "energy"
 
     if vad is None:
         vad = _extract_speech_envelope_ffmpeg(
@@ -1966,8 +2248,17 @@ def calibrate_subtitles_piecewise(
     out_p = Path(output_path).expanduser().resolve() if output_path else sub
 
     norm_backend = str(backend or "auto").strip().lower()
-    if norm_backend not in {"auto", "energy", "whisper", "mlx"}:
-        raise ValueError(f"Unsupported calibration backend: {backend!r} (expected auto|energy|whisper|mlx)")
+    if norm_backend == "whisper":
+        raise ValueError(
+            "Unsupported backend 'whisper' (not implemented). "
+            "Use 'auto', 'energy', or 'mlx' for subtitle-sync calibration "
+            "(valid ASR backends: mlx, local, mimo, firered)."
+        )
+    if norm_backend not in {"auto", "energy", "mlx"}:
+        raise ValueError(
+            f"Unsupported calibration backend: {backend!r} "
+            "(expected auto|energy|mlx; valid ASR backends: mlx, local, mimo, firered)"
+        )
 
     audit_report: Optional[Dict[str, Any]] = None
     used_backend = "energy"
@@ -2901,39 +3192,40 @@ _STRONG_PUNCT_RE = re.compile(r"[。！？；.!?;]")
 _SOFT_PUNCT_RE = re.compile(r"[，、：,:]")
 
 
-def _analyze_tts_audio(
+def _analyze_tts_audio_details(
     audio_path: str | Path,
     *,
     atempo_rate: float = 1.0,
     noise_db: str = "-35dB",
     min_duration: float = 0.12,
-) -> Tuple[float, List[Tuple[int, int]]]:
-    """Compute effective post-atempo duration and silence intervals in a single FFmpeg pass."""
+) -> Tuple[float, float, List[Tuple[int, int]]]:
+    """Compute (effective_post_atempo_dur, raw_pre_atempo_dur, silence_intervals_ms) in a single FFmpeg pass."""
     atempo_chain = build_atempo_filter_chain(atempo_rate)
     af_parts = [p for p in (atempo_chain, f"silencedetect=noise={noise_db}:d={min_duration:.2f}") if p]
     af_expr = ",".join(af_parts)
-    stderr_text = ""
-    try:
-        proc = subprocess.run(
-            [
-                "ffmpeg",
-                "-i",
-                str(audio_path),
-                "-af",
-                af_expr,
-                "-f",
-                "null",
-                "-",
-            ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=120,
+    proc = subprocess.run(
+        [
+            "ffmpeg",
+            "-i",
+            str(audio_path),
+            "-af",
+            af_expr,
+            "-f",
+            "null",
+            "-",
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+    stderr_text = proc.stderr or ""
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"FFmpeg failed analyzing TTS audio ({audio_path}, exit={proc.returncode}): "
+            f"{stderr_text[-400:].strip()}"
         )
-        stderr_text = proc.stderr or ""
-    except Exception:
-        stderr_text = ""
 
     silences: List[Tuple[int, int]] = []
     cur_start: Optional[int] = None
@@ -2946,20 +3238,44 @@ def _analyze_tts_audio(
                 silences.append((cur_start, ms))
             cur_start = None
 
+    raw_dur = 0.0
+    dur_match = _FFMPEG_DUR_RE.search(stderr_text)
+    if dur_match:
+        hh, mm, ss = dur_match.groups()
+        raw_dur = int(hh) * 3600 + int(mm) * 60 + float(ss)
+
     eff_dur = 0.0
     time_matches = _FFMPEG_TIME_RE.findall(stderr_text)
     if time_matches:
         hh, mm, ss = time_matches[-1]
         eff_dur = int(hh) * 3600 + int(mm) * 60 + float(ss)
+    if eff_dur <= 0.0 and raw_dur > 0.0:
+        eff_dur = raw_dur / max(0.1, float(atempo_rate))
     if eff_dur <= 0.0:
-        dur_match = _FFMPEG_DUR_RE.search(stderr_text)
-        if dur_match:
-            hh, mm, ss = dur_match.groups()
-            raw_dur = int(hh) * 3600 + int(mm) * 60 + float(ss)
-            eff_dur = raw_dur / max(0.1, float(atempo_rate))
-    if eff_dur <= 0.0:
-        eff_dur = probe_media_duration(audio_path) / max(0.1, float(atempo_rate))
-    return max(0.2, eff_dur), silences
+        probed_raw = probe_media_duration(audio_path)
+        if raw_dur <= 0.0:
+            raw_dur = probed_raw
+        eff_dur = probed_raw / max(0.1, float(atempo_rate))
+    if raw_dur <= 0.0:
+        raw_dur = eff_dur * max(0.1, float(atempo_rate))
+    return max(0.2, eff_dur), max(0.2, raw_dur), silences
+
+
+def _analyze_tts_audio(
+    audio_path: str | Path,
+    *,
+    atempo_rate: float = 1.0,
+    noise_db: str = "-35dB",
+    min_duration: float = 0.12,
+) -> Tuple[float, List[Tuple[int, int]]]:
+    """Compute effective post-atempo duration and silence intervals in a single FFmpeg pass."""
+    eff_dur, _raw_dur, silences = _analyze_tts_audio_details(
+        audio_path,
+        atempo_rate=atempo_rate,
+        noise_db=noise_db,
+        min_duration=min_duration,
+    )
+    return eff_dur, silences
 
 
 def _chunk_speech_weight(chunk: str, *, is_last: bool = False) -> float:
@@ -3244,6 +3560,7 @@ def _run_encode_with_vt_fallback(
     video_enc_args: Sequence[str],
     try_hwaccel: bool,
     timeout: int = 300,
+    hwaccel_key: Optional[Tuple[str, str]] = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run an FFmpeg video encode command, retrying with libx264 if h264_videotoolbox fails."""
     uses_vt = "h264_videotoolbox" in video_enc_args
@@ -3252,6 +3569,7 @@ def _run_encode_with_vt_fallback(
         try_hwaccel=try_hwaccel,
         check=not uses_vt,
         timeout=timeout,
+        hwaccel_key=hwaccel_key,
     )
     if proc.returncode != 0 and uses_vt:
         proc = subprocess.run(
@@ -3394,11 +3712,20 @@ def _build_clip_video_filter_args(
 
     mask_enabled = bool(single_pass_cfg.get("subtitle_mask_enabled"))
     has_ass = clip_ass_path is not None and clip_ass_path.exists()
+    fonts_dir = str(single_pass_cfg.get("fonts_dir") or "").strip()
+
+    def _ass_filter_expr(path: Path) -> str:
+        esc_ass = _escape_ffmpeg_filter_path(str(path))
+        if fonts_dir:
+            esc_dir = _escape_ffmpeg_filter_path(fonts_dir)
+            return f"ass=filename='{esc_ass}':fontsdir='{esc_dir}'"
+        return f"ass='{esc_ass}'"
+
     skip_for_ost1 = bool(is_ost1) if is_ost1 is not None else (clip_ass_path is None)
     if not mask_enabled or (skip_for_ost1 and not bool(single_pass_cfg.get("subtitle_mask_ost1", False))):
         vf_parts = [base_vf]
-        if has_ass:
-            vf_parts.append(f"ass='{_escape_ffmpeg_filter_path(str(clip_ass_path))}'")
+        if has_ass and clip_ass_path is not None:
+            vf_parts.append(_ass_filter_expr(clip_ass_path))
         vf_parts.append("format=yuv420p")
         return ["-vf", ",".join(vf_parts)], "0:v:0"
 
@@ -3422,8 +3749,8 @@ def _build_clip_video_filter_args(
         f"[base][blurred]overlay={mx}:{my}[vmasked]",
     ]
     tail_filters = []
-    if has_ass:
-        tail_filters.append(f"ass='{_escape_ffmpeg_filter_path(str(clip_ass_path))}'")
+    if has_ass and clip_ass_path is not None:
+        tail_filters.append(_ass_filter_expr(clip_ass_path))
     tail_filters.append("format=yuv420p")
     graph.append(f"[vmasked]{','.join(tail_filters)}[vout]")
     return ["-filter_complex", ";".join(graph)], "[vout]"
@@ -3453,6 +3780,11 @@ def _render_single_clip(
     start_ms, end_ms, _ = parse_script_timestamp_range(item["timestamp"])
     start_sec = max(0.0, start_ms / 1000.0)
     clip_dur = max(0.2, (end_ms - start_ms) / 1000.0)
+    if src_duration > 0 and start_sec >= src_duration:
+        raise ValueError(
+            f"Clip _id={item.get('_id', idx)} start timestamp {start_sec:.3f}s ({item.get('timestamp')}) "
+            f"is out of bounds for source video duration {src_duration:.3f}s ({src_video})"
+        )
     ost = int(item.get("OST", 0))
     narration = str(item.get("narration") or "").strip()
     clip_out = clips_dir / f"clip_{idx:04d}.mp4"
@@ -3460,23 +3792,20 @@ def _render_single_clip(
     src_width = int(meta.get("width", 0) or 0)
     src_height = int(meta.get("height", 0) or 0)
     try_hwaccel = src_width >= 2560
+    hwaccel_key = (str(src_video), str(meta.get("video_codec") or ""))
 
     if ost == 0:
         tts_file = audio_dir / f"tts_{idx:04d}.mp3"
-        try:
-            raw_tts_dur_sec = probe_media_duration(tts_file)
-        except Exception:
-            raw_tts_dur_sec = 0.0
-        tts_dur, tts_silences_ms = _analyze_tts_audio(tts_file, atempo_rate=tts_atempo_rate)
+        tts_dur, raw_tts_dur_sec, tts_silences_ms = _analyze_tts_audio_details(
+            tts_file, atempo_rate=tts_atempo_rate
+        )
         tts_dur_ms = int(round(tts_dur * 1000))
-        if raw_tts_dur_sec <= 0.0:
-            raw_tts_dur_sec = tts_dur * max(0.1, float(tts_atempo_rate))
         raw_tts_dur_ms = int(round(raw_tts_dur_sec * 1000))
         clip_tts_raw_unscaled = bool(abs(float(tts_atempo_rate) - 1.0) > 0.01)
         # Never read source frames past the clip's end_ms.
         # - If TTS is longer than available_take: slow down (<=1.6x) and/or freeze-pad to match tts_dur.
         # - If available_take is longer than TTS: trim video to tts_dur so there is no dead silent tail.
-        available_take = min(clip_dur, max(0.2, src_duration - start_sec)) if src_duration > start_sec else clip_dur
+        available_take = min(clip_dur, max(0.2, src_duration - start_sec)) if src_duration > 0 else clip_dur
         slowdown_factor = 1.0
         freeze_pad_sec = 0.0
         if tts_dur > available_take + 0.05:
@@ -3511,6 +3840,7 @@ def _render_single_clip(
                 max_chars=int(single_pass_cfg["max_chars"]),
                 single_line=bool(single_pass_cfg.get("single_line", False)),
                 subtitle_mask_enabled=bool(single_pass_cfg.get("subtitle_mask_enabled", False)),
+                auto_bottom_bar=bool(single_pass_cfg.get("auto_bottom_bar", False)),
             )
 
         v_filter_args, v_map = _build_clip_video_filter_args(
@@ -3565,6 +3895,7 @@ def _render_single_clip(
                 video_enc_args=video_enc_args,
                 try_hwaccel=try_hwaccel,
                 timeout=300,
+                hwaccel_key=hwaccel_key,
             )
         finally:
             if clip_ass_path is not None and clip_ass_path.exists():
@@ -3593,7 +3924,7 @@ def _render_single_clip(
             "narration": narration,
         }
 
-    target_dur = min(clip_dur, max(0.2, src_duration - start_sec)) if src_duration > start_sec else clip_dur
+    target_dur = min(clip_dur, max(0.2, src_duration - start_sec)) if src_duration > 0 else clip_dur
     base_vf = f"{scale_pad_vf},fps={target_fps}"
     v_filter_args, v_map = _build_clip_video_filter_args(
         base_vf,
@@ -3676,20 +4007,25 @@ def _render_single_clip(
         video_enc_args=video_enc_args,
         try_hwaccel=try_hwaccel,
         timeout=300,
+        hwaccel_key=hwaccel_key,
     )
+    probed_ost1_dur = 0.0
     if has_audio:
         try:
             _ost1_fmt_d, _ost1_v_d, _ost1_a_d = _probe_stream_durations(clip_out)
         except Exception:
-            _ost1_a_d = 0.0
+            _ost1_fmt_d, _ost1_a_d = 0.0, 0.0
         if _ost1_a_d <= 0.05:
             _run_encode_with_vt_fallback(
                 lambda use_hw, enc: _build_ost1_cmd(use_hw, enc, force_anullsrc=True),
                 video_enc_args=video_enc_args,
                 try_hwaccel=try_hwaccel,
                 timeout=300,
+                hwaccel_key=hwaccel_key,
             )
-    actual_dur_ms = int(round(probe_media_duration(clip_out) * 1000))
+        else:
+            probed_ost1_dur = float(_ost1_fmt_d or 0.0)
+    actual_dur_ms = int(round((probed_ost1_dur if probed_ost1_dur > 0.0 else probe_media_duration(clip_out)) * 1000))
     return {
         "idx": idx,
         "_id": item.get("_id", idx),
@@ -3892,6 +4228,15 @@ def inspect_tts_cache_coverage(
             if caudio.exists() and caudio.stat().st_size > 0:
                 hits += 1
                 matched = True
+            elif extra_options:
+                legacy_key = _compute_legacy_tts_cache_key(
+                    provider, voice, speed, pitch, nar_text, extra_options=extra_options
+                )
+                if legacy_key != ckey:
+                    legacy_audio = cache_root / f"{legacy_key}.mp3"
+                    if legacy_audio.exists() and legacy_audio.stat().st_size > 0:
+                        hits += 1
+                        matched = True
         if not matched and reuse_tts_map:
             reused = reuse_tts_map.get(nar_text)
             if reused and Path(reused).exists() and Path(reused).stat().st_size > 0:
@@ -4006,10 +4351,17 @@ def render_narration_video(
     single_pass: bool = True,
     render_options: Optional[Dict[str, Any]] = None,
     preflight_network: Optional[bool] = None,
+    allow_overwrite: bool = True,
+    framing_mode: str = "auto",
 ) -> Dict[str, Any]:
     """Pure-FFmpeg end-to-end Film & TV Narration renderer with hardware encoding & overlapped TTS/clip stages."""
     t_render_start = time.monotonic()
     out_video = Path(output_video_path).expanduser().resolve()
+    if not allow_overwrite and out_video.exists() and out_video.stat().st_size > 0:
+        raise FileExistsError(
+            f"Output video already exists and allow_overwrite=False: {out_video}. "
+            "Use a new output filename (e.g. *_v2.mp4) or pass --overwrite / allow_overwrite=True."
+        )
     out_video.parent.mkdir(parents=True, exist_ok=True)
     work = Path(work_dir).expanduser().resolve()
     clips_dir = work / "clips"
@@ -4027,6 +4379,53 @@ def render_narration_video(
         else bool(has_hardcoded_subtitles and subtitle_enabled and not subtitle_mask_enabled)
     )
     single_line_subs = bool(effective_auto_bottom_bar or (has_hardcoded_subtitles and not subtitle_mask_enabled))
+
+    # Pre-render CJK font check & libass fontsdir resolution (fail-fast / fallback before launching pools)
+    effective_font_name, cjk_fonts_dir, cjk_font_file = _resolve_cjk_font_config(font_name)
+    if subtitle_enabled and cjk_font_file is None:
+        print(
+            "[WARN] No standard CJK font file found on host; libass will rely on system fontconfig.",
+            file=sys.stderr,
+        )
+
+    # Layer 1 P0 framing invariants: auto ultrawide video_y, bounds validation, and 4-sided black-bar guard
+    effective_video_y: Optional[int] = int(video_y) if video_y is not None else None
+    framing_valid = True
+    if video_meta_cache:
+        first_meta = next(iter(video_meta_cache.values()))
+        effective_video_y, _ = _resolve_and_validate_framing(
+            width,
+            height,
+            src_width=int(first_meta.get("width") or 0),
+            src_height=int(first_meta.get("height") or 0),
+            video_y=effective_video_y,
+            auto_bottom_bar=effective_auto_bottom_bar,
+            no_upscale=bool(no_upscale),
+            framing_mode=framing_mode,
+        )
+        for _vp, _vmeta in video_meta_cache.items():
+            _resolve_and_validate_framing(
+                width,
+                height,
+                src_width=int(_vmeta.get("width") or 0),
+                src_height=int(_vmeta.get("height") or 0),
+                video_y=effective_video_y,
+                auto_bottom_bar=effective_auto_bottom_bar,
+                no_upscale=bool(no_upscale),
+                framing_mode="manual",
+            )
+    else:
+        effective_video_y, _ = _resolve_and_validate_framing(
+            width,
+            height,
+            src_width=0,
+            src_height=0,
+            video_y=effective_video_y,
+            auto_bottom_bar=effective_auto_bottom_bar,
+            no_upscale=bool(no_upscale),
+            framing_mode=framing_mode,
+        )
+
     resolved_fs, auto_mv, auto_mlr, auto_max_chars = _resolve_subtitle_layout(
         width,
         height,
@@ -4048,13 +4447,14 @@ def render_narration_video(
             "subtitle_mask_height": subtitle_mask_height,
             "subtitle_mask_blur": int(subtitle_mask_blur or 0),
             "subtitle_mask_ost1": bool(subtitle_mask_all),
-            "font_name": font_name,
+            "font_name": effective_font_name,
+            "fonts_dir": cjk_fonts_dir,
             "font_size": resolved_fs,
             "margin_v": auto_mv,
             "margin_lr": auto_mlr,
             "max_chars": auto_max_chars,
             "single_line": single_line_subs,
-            "video_y": video_y,
+            "video_y": effective_video_y,
             "auto_bottom_bar": effective_auto_bottom_bar,
             "no_upscale": bool(no_upscale),
         }
@@ -4066,7 +4466,7 @@ def render_narration_video(
         width,
         height,
         no_upscale=no_upscale,
-        video_y=video_y,
+        video_y=effective_video_y,
         auto_bottom_bar=effective_auto_bottom_bar,
     )
 
@@ -4193,7 +4593,9 @@ def render_narration_video(
             tts_pool = ThreadPoolExecutor(max_workers=resolved_tts_workers)
             clip_pool = ThreadPoolExecutor(max_workers=resolved_clip_workers)
             try:
-                pending_tts: Dict[Any, Tuple[int, Dict[str, Any], str, str, str, Path]] = {}
+                # Map each in-flight TTS future to (primary_target_tts, [(idx, item, src_video, target_tts), ...])
+                pending_tts: Dict[Any, Tuple[Path, List[Tuple[int, Dict[str, Any], str, Path]]]] = {}
+                inflight_tts_by_text: Dict[str, Any] = {}
                 clip_futures: List[Any] = []
 
                 def _submit_clip(idx_val: int, it_val: Dict[str, Any], src_v: str, atempo_r: float) -> None:
@@ -4216,6 +4618,22 @@ def render_narration_video(
                             single_pass_cfg=single_pass_cfg,
                         )
                     )
+
+                def _synth_and_cache(nar_text_val: str, target_path: Path, ckey_val: str) -> Path:
+                    tts_synthesizer(nar_text_val, target_path)
+                    if cache_root is not None and ckey_val:
+                        _write_tts_cache_entry(
+                            cache_root,
+                            ckey_val,
+                            target_path,
+                            provider=cache_provider,
+                            voice=cache_voice,
+                            speed=cache_speed,
+                            pitch=cache_pitch,
+                            text=nar_text_val,
+                            tts_raw_unscaled=raw_unscaled_flag,
+                        )
+                    return target_path
 
                 for idx, item in enumerate(script_items, start=1):
                     src_video = _resolve_video_for_item(item, video_paths)
@@ -4257,29 +4675,27 @@ def render_narration_video(
                             tts_cache_hits += 1
                             tts_reuse_hits += 1
                             _submit_clip(idx, item, src_video, tts_atempo_rate if reuse_tts_unscaled else 1.0)
+                        elif nar_text and nar_text in inflight_tts_by_text:
+                            # Deduplicate identical in-flight narration text to avoid duplicate cloud TTS calls
+                            existing_fut = inflight_tts_by_text[nar_text]
+                            pending_tts[existing_fut][1].append((idx, item, src_video, target_tts))
+                            tts_cache_hits += 1
                         else:
                             tts_cache_misses += 1
-                            fut = tts_pool.submit(tts_synthesizer, nar_text, target_tts)
-                            pending_tts[fut] = (idx, item, src_video, cache_key, nar_text, target_tts)
+                            fut = tts_pool.submit(_synth_and_cache, nar_text, target_tts, cache_key)
+                            pending_tts[fut] = (target_tts, [(idx, item, src_video, target_tts)])
+                            if nar_text:
+                                inflight_tts_by_text[nar_text] = fut
                     else:
                         _submit_clip(idx, item, src_video, 1.0)
 
                 for tts_fut in as_completed(pending_tts):
                     tts_fut.result()
-                    idx_val, it_val, src_v, ckey, ntext, t_path = pending_tts[tts_fut]
-                    if cache_root is not None and ckey:
-                        _write_tts_cache_entry(
-                            cache_root,
-                            ckey,
-                            t_path,
-                            provider=cache_provider,
-                            voice=cache_voice,
-                            speed=cache_speed,
-                            pitch=cache_pitch,
-                            text=ntext,
-                            tts_raw_unscaled=raw_unscaled_flag,
-                        )
-                    _submit_clip(idx_val, it_val, src_v, tts_atempo_rate)
+                    primary_path, waiters = pending_tts[tts_fut]
+                    for idx_val, it_val, src_v, t_path in waiters:
+                        if t_path.resolve() != primary_path.resolve():
+                            shutil.copy2(primary_path, t_path)
+                        _submit_clip(idx_val, it_val, src_v, tts_atempo_rate)
 
                 clip_results = [fut.result() for fut in clip_futures]
                 clip_results.sort(key=lambda r: int(r["idx"]))
@@ -4352,7 +4768,7 @@ def render_narration_video(
         work / "narration.ass",
         width=width,
         height=height,
-        font_name=font_name,
+        font_name=effective_font_name,
         font_size=resolved_fs,
         margin_v=auto_mv,
         margin_lr=auto_mlr,
@@ -4360,7 +4776,7 @@ def render_narration_video(
         single_line=single_line_subs,
         has_hardcoded_subtitles=has_hardcoded_subtitles,
         subtitle_mask_enabled=subtitle_mask_enabled,
-        auto_bottom_bar=auto_bottom_bar,
+        auto_bottom_bar=effective_auto_bottom_bar,
     )
 
     # Concatenate normalized clip segments
@@ -4397,77 +4813,53 @@ def render_narration_video(
             )
             t_concat_sec = round(time.monotonic() - t_concat_start, 2)
         else:
-            merged_video = work / "merged_raw.mp4"
-            try:
-                subprocess.run(
-                    [
-                        "ffmpeg",
-                        "-y",
-                        "-f",
-                        "concat",
-                        "-safe",
-                        "0",
-                        "-i",
-                        str(concat_list),
-                        "-c",
-                        "copy",
-                        str(merged_video),
-                    ],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                    timeout=1800,
-                )
-                t_concat_sec = round(time.monotonic() - t_concat_start, 2)
-                t_burn_start = time.monotonic()
-                bgm_cmd = [
-                    "ffmpeg",
-                    "-y",
-                    "-i",
-                    str(merged_video),
-                    "-stream_loop",
-                    "-1",
-                    "-i",
-                    str(Path(bgm_file).expanduser().resolve()),
-                    "-filter_complex",
-                    (
-                        f"[1:a]volume={bgm_volume:.2f}[bgm];"
-                        f"[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2,"
-                        f"loudnorm=I=-16:TP=-1.5:LRA=11[aout]"
-                    ),
-                    "-map",
-                    "0:v:0",
-                    "-map",
-                    "[aout]",
-                    "-c:v",
-                    "copy",
-                    "-c:a",
-                    "aac",
-                    "-ar",
-                    "48000",
-                    "-ac",
-                    "2",
-                    "-shortest",
-                    "-threads",
-                    str(threads),
-                    str(out_video),
-                ]
-                subprocess.run(
-                    bgm_cmd,
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                    timeout=1800,
-                )
-                t_burn_sec = round(time.monotonic() - t_burn_start, 2)
-            finally:
-                if merged_video.exists():
-                    try:
-                        merged_video.unlink()
-                    except OSError:
-                        pass
+            # Fused single-pass concat + BGM amix in one FFmpeg command (no merged_raw.mp4 write+read)
+            bgm_cmd = [
+                "ffmpeg",
+                "-y",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                str(concat_list),
+                "-stream_loop",
+                "-1",
+                "-i",
+                str(Path(bgm_file).expanduser().resolve()),
+                "-filter_complex",
+                (
+                    f"[1:a]volume={bgm_volume:.2f}[bgm];"
+                    f"[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2,"
+                    f"loudnorm=I=-16:TP=-1.5:LRA=11[aout]"
+                ),
+                "-map",
+                "0:v:0",
+                "-map",
+                "[aout]",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-shortest",
+                "-threads",
+                str(threads),
+                str(out_video),
+            ]
+            subprocess.run(
+                bgm_cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=1800,
+            )
+            t_concat_sec = round(time.monotonic() - t_concat_start, 2)
+            t_burn_sec = 0.0
     else:
         merged_video = work / "merged_raw.mp4"
         subprocess.run(
@@ -4530,8 +4922,8 @@ def render_narration_video(
                         mask_blur=subtitle_mask_blur,
                         src_width=int(first_meta.get("width") or 0),
                         src_height=int(first_meta.get("height") or 0),
-                        video_y=video_y,
-                        auto_bottom_bar=auto_bottom_bar,
+                        video_y=effective_video_y,
+                        auto_bottom_bar=effective_auto_bottom_bar,
                         no_upscale=no_upscale,
                     )
                     boxblur_expr = _build_boxblur_filter(mw, mh, blur)
@@ -4548,7 +4940,12 @@ def render_narration_video(
                     v_curr = "[vmasked]"
                 if subtitle_enabled and subtitle_cues:
                     escaped_ass = _escape_ffmpeg_filter_path(str(ass_path))
-                    filter_parts.append(f"{v_curr}ass='{escaped_ass}',format=yuv420p[vout]")
+                    if cjk_fonts_dir:
+                        escaped_fdir = _escape_ffmpeg_filter_path(cjk_fonts_dir)
+                        ass_expr = f"ass=filename='{escaped_ass}':fontsdir='{escaped_fdir}'"
+                    else:
+                        ass_expr = f"ass='{escaped_ass}'"
+                    filter_parts.append(f"{v_curr}{ass_expr},format=yuv420p[vout]")
                     v_map = "[vout]"
                 else:
                     filter_parts.append(f"{v_curr}format=yuv420p[vout]")
@@ -4593,7 +4990,8 @@ def render_narration_video(
         t_burn_sec = round(time.monotonic() - t_burn_start, 2)
 
     fmt_dur, v_dur, a_dur = _probe_stream_durations(out_video)
-    av_delta = round(abs(v_dur - a_dur), 3) if (v_dur > 0 and a_dur > 0) else 0.0
+    streams_valid = bool(v_dur > 0 and a_dur > 0)
+    av_delta = round(abs(v_dur - a_dur), 3) if streams_valid else round(max(v_dur, a_dur), 3)
     expected_dur = timeline_ms / 1000.0
     timeline_delta = round(abs(v_dur - expected_dur), 3) if v_dur > 0 else round(expected_dur, 3)
     timeline_tol = max(0.35, 0.005 * len(clip_manifest))
@@ -4604,9 +5002,9 @@ def render_narration_video(
         if int(c.get("ost", 0)) == 0 and int(c.get("tts_dur_ms", 0)) > 0
     ]
     max_tail_gap_ms = max(ost0_gaps) if ost0_gaps else 0
-    over_500_count = sum(1 for g in ost0_gaps if g > 500)
+    over_500_count = sum(1 for g in ost0_gaps if abs(g) > 500)
     sync_audit = {
-        "passed": bool(av_delta <= 0.25 and over_500_count == 0 and timeline_ok),
+        "passed": bool(streams_valid and av_delta <= 0.25 and over_500_count == 0 and timeline_ok),
         "video_duration_seconds": round(v_dur, 3),
         "audio_duration_seconds": round(a_dur, 3),
         "expected_duration_seconds": round(expected_dur, 3),
@@ -4628,8 +5026,10 @@ def render_narration_video(
     persisted_options: Dict[str, Any] = {
         "aspect": aspect,
         "quality": quality,
-        "video_y": video_y,
-        "font_name": font_name,
+        "video_y": effective_video_y,
+        "framing_mode": framing_mode,
+        "font_name": effective_font_name,
+        "fonts_dir": cjk_fonts_dir,
         "font_size": font_size,
         "font_size_effective": resolved_fs,
         "subtitle_enabled": subtitle_enabled,
@@ -4698,6 +5098,12 @@ def render_narration_video(
         "max_tts_src_ratio": max(ost0_ratios) if ost0_ratios else 0.0,
         "worst_clips": worst_clips,
     }
+    render_gates = {
+        "sync_passed": bool(sync_audit["passed"]),
+        "zero_freeze_passed": bool(ost0_freeze_pad_count == 0),
+        "framing_valid": bool(framing_valid),
+        "all_passed": bool(sync_audit["passed"] and ost0_freeze_pad_count == 0 and framing_valid),
+    }
     timings_sec = {
         "tts_and_clip_pool": t_pool_sec,
         "concat": t_concat_sec,
@@ -4753,6 +5159,7 @@ def render_narration_video(
                 "summary": summary_stats,
                 "sync_audit": sync_audit,
                 "pacing_audit": pacing_audit,
+                "render_gates": render_gates,
                 "telemetry": telemetry,
                 "telemetry_summary": telemetry_summary,
                 "timings_sec": timings_sec,
@@ -4778,6 +5185,7 @@ def render_narration_video(
         "summary": summary_stats,
         "sync_audit": sync_audit,
         "pacing_audit": pacing_audit,
+        "render_gates": render_gates,
         "telemetry": telemetry,
         "telemetry_summary": telemetry_summary,
         "timings_sec": timings_sec,
@@ -4822,14 +5230,15 @@ def build_stage5_render_qa(
     meta = probe_video(str(src))
     fmt_dur, v_dur, a_dur = _probe_stream_durations(src)
     duration = float(fmt_dur or meta.get("duration_seconds") or 0.0)
-    av_delta = round(abs(v_dur - a_dur), 3) if (v_dur > 0 and a_dur > 0) else 0.0
+    streams_valid = bool(v_dur > 0 and a_dur > 0)
+    av_delta = round(abs(v_dur - a_dur), 3) if streams_valid else round(max(v_dur, a_dur), 3)
 
     effective_audit: Dict[str, Any]
     if sync_audit:
         effective_audit = dict(sync_audit)
     else:
         effective_audit = {
-            "passed": bool(av_delta <= 0.25),
+            "passed": bool(streams_valid and av_delta <= 0.25),
             "video_duration_seconds": round(v_dur, 3),
             "audio_duration_seconds": round(a_dur, 3),
             "av_delta_seconds": av_delta,
@@ -4839,27 +5248,33 @@ def build_stage5_render_qa(
     ost0_mids: List[float] = []
     ost1_mids: List[float] = []
     ost0_risk_candidates: List[Tuple[int, float]] = []
+    manifest_risk_candidates: List[Tuple[int, float]] = []
     ts_to_ost: Dict[float, int] = {}
     clip_ranges: List[Tuple[int, int, int]] = []
+    has_subtitles = bool(subtitles_path and Path(subtitles_path).expanduser().exists())
 
     if clip_manifest:
         cursor_ms = 0
         for clip in clip_manifest:
+            clip_start_ms = int(clip["start_ms"]) if clip.get("start_ms") is not None else cursor_ms
             dur_ms = max(100, int(clip.get("duration_ms", 0)))
+            clip_end_ms = clip_start_ms + dur_ms
             ost_val = 1 if int(clip.get("ost", 0)) == 1 else 0
-            clip_ranges.append((cursor_ms, cursor_ms + dur_ms, ost_val))
-            mid_sec = round(min(max(0.2, (cursor_ms + dur_ms * 0.5) / 1000.0), max(0.2, duration - 0.2)), 2)
+            clip_ranges.append((clip_start_ms, clip_end_ms, ost_val))
+            mid_sec = round(min(max(0.2, (clip_start_ms + dur_ms * 0.5) / 1000.0), max(0.2, duration - 0.2)), 2)
             if ost_val == 1:
                 ost1_mids.append(mid_sec)
             else:
                 ost0_mids.append(mid_sec)
                 nar_txt = str(clip.get("narration") or "")
                 risk_score = len(re.sub(r"\s+", "", nar_txt)) + 20 * nar_txt.count("\n")
-                ost0_risk_candidates.append((risk_score, mid_sec))
+                manifest_risk_candidates.append((risk_score, mid_sec))
+                if not has_subtitles:
+                    ost0_risk_candidates.append((risk_score, mid_sec))
             ts_to_ost[mid_sec] = ost_val
-            cursor_ms += dur_ms
+            cursor_ms = clip_end_ms
 
-    if subtitles_path and Path(subtitles_path).expanduser().exists():
+    if has_subtitles:
         cues = build_subtitle_index(read_subtitle_text(Path(subtitles_path).expanduser().resolve()), [str(src)])
         for cue in cues:
             mid_sec = round(min(max(0.2, (cue.start_ms + cue.end_ms) / 2000.0), max(0.2, duration - 0.2)), 2)
@@ -4872,6 +5287,8 @@ def build_stage5_render_qa(
                 ts_to_ost[mid_sec] = 0
             elif mid_sec not in ts_to_ost:
                 ts_to_ost[mid_sec] = 0
+        if not ost0_risk_candidates and manifest_risk_candidates:
+            ost0_risk_candidates.extend(manifest_risk_candidates)
         if not clip_manifest:
             # Detect gaps >= 3s between subtitle cues (typical OST=1 raw-dialogue windows)
             for idx in range(len(cues) - 1):

@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -21,17 +22,18 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import film_narration_cli as cli_mod  # noqa: E402
+from narration_core import NARRATION_CORE_VERSION  # noqa: E402
 from packaging_linter import lint_packaging, normalize_core_drama_name  # noqa: E402
-
-WORKER_TOOLS = SCRIPTS_DIR / "worker_tools_template.py"
 
 
 def _run_wt(*args: str, cwd: Path) -> tuple[int, dict]:
+    env = {**os.environ, "PYTHONPATH": str(SCRIPTS_DIR)}
     proc = subprocess.run(
-        [sys.executable, str(WORKER_TOOLS), *args],
+        [sys.executable, "-m", "narration_core", *args],
         cwd=str(cwd),
         capture_output=True,
         text=True,
+        env=env,
     )
     payload = json.loads(proc.stdout) if proc.stdout.strip().startswith("{") else {"raw": proc.stdout, "stderr": proc.stderr}
     return proc.returncode, payload
@@ -234,16 +236,14 @@ def test_p0_2_cameo_soft_exclude_in_split_and_validate(tmp_path: Path):
 
 
 def test_p0_1_worker_tools_version_sync_and_phase_b_handoff(tmp_path: Path):
-    work_dir = tmp_path / "work_v2"
+    work_dir = tmp_path / "work_v3"
     work_dir.mkdir()
-    # Seed stale v1 _worker_tools.py
-    stale = work_dir / "_worker_tools.py"
-    stale.write_text('# stale old worker tools\nWORKER_TOOLS_VERSION = "1.0.0"\n', encoding="utf-8")
 
-    # Calling _emit_worker_tools should auto-upgrade to the template's current version
+    # Calling _emit_worker_tools stages .narratoai/wt.pyz (and never emits legacy _worker_tools.py)
     synced = cli_mod._emit_worker_tools(work_dir)
-    assert Path(synced) == stale
-    assert cli_mod._read_worker_tools_version(stale) == cli_mod._read_worker_tools_version(WORKER_TOOLS)
+    assert Path(synced) == (work_dir / ".narratoai" / "wt.pyz").resolve()
+    assert Path(synced).exists()
+    assert not (work_dir / "_worker_tools.py").exists()
 
     # run-state save via workspace-local _worker_tools.py auto-generates phase_b_handoff.md
     state_p = work_dir / "run_state.json"
@@ -299,5 +299,4 @@ def test_p0_1_version_metadata_aligned():
     pyproject_txt = (PLUGIN_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     m = re.search(r'^version\s*=\s*"([^"]+)"', pyproject_txt, re.M)
     assert m is not None
-    wt_ver = cli_mod._read_worker_tools_version(WORKER_TOOLS)
-    assert plugin_json["version"] == m.group(1) == wt_ver
+    assert plugin_json["version"] == m.group(1) == NARRATION_CORE_VERSION

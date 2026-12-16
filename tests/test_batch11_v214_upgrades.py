@@ -112,14 +112,16 @@ def test_v214_plan_recheck_bisect_proportional_and_same_shard_grouping():
     for s in sheets:
         assert s in covered_sheets, f"Sheet {s} lost during proportional bisection"
 
-    # When packed with LPT, bisected halves of the same window should be kept in the same shard
+    # When packed with LPT (v3 H5), bisected halves pack independently while respecting shard sheet & clip caps
     shards = cli_mod._pack_windows_lpt([big_win], max_sheets=6, max_workers=6, max_clips=4)
-    win_shard_indices = set()
-    for idx, sh in enumerate(shards):
-        for w in sh:
-            if w.get("name", "").startswith("win_big") or w.get("parent_window") == "win_big":
-                win_shard_indices.add(idx)
-    assert len(win_shard_indices) == 1, f"Bisected halves split across shards {win_shard_indices}: {shards}"
+    assert len(shards) >= 2
+    packed_clips = set()
+    for sh in shards:
+        assert sum(w.get("estimated_sheets", w.get("sheet_count", 0)) for w in sh) <= 6
+        sh_clips = [c for w in sh for c in w.get("clip_ids", [])]
+        assert len(sh_clips) <= 4
+        packed_clips.update(sh_clips)
+    assert packed_clips == {10, 11, 12, 13, 14, 15}
 
 
 def test_v214_plan_recheck_difficulty_routing_recalibrated():
@@ -397,8 +399,9 @@ def test_v214_batch_extract_recheck_sheets_flexible_time_parsing(tmp_path: Path,
     res = media_mod.batch_extract_recheck_sheets(str(vid_p), windows, str(out_dir))
     assert res is not None
     assert len(captured) == 2
-    assert captured[0] == (pytest.approx(90.0), pytest.approx(120.0))
-    assert captured[1] == (pytest.approx(180.5), pytest.approx(210.5))
+    captured_sorted = sorted(captured)
+    assert captured_sorted[0] == (pytest.approx(90.0), pytest.approx(120.0))
+    assert captured_sorted[1] == (pytest.approx(180.5), pytest.approx(210.5))
 
 
 def test_v214_auto_bottom_bar_tristate_and_fast_bilinear():
@@ -489,13 +492,15 @@ def test_v214_emit_worker_tools_sha256_and_prompt_templates_staging(tmp_path: Pa
     work_dir.mkdir()
 
     res = cli_mod._emit_worker_tools(work_dir)
-    wt_dst = work_dir / "_worker_tools.py"
-    pt_dst = work_dir / "_prompt_templates.md"
+    wt_dst = work_dir / ".narratoai" / "wt.pyz"
+    workers_dst = work_dir / "_workers"
+    assert Path(res) == wt_dst.resolve()
     assert wt_dst.exists()
-    assert pt_dst.exists(), "_emit_worker_tools must stage _prompt_templates.md into work_dir"
-    assert pt_dst.read_text(encoding="utf-8") == PROMPTS_MD.read_text(encoding="utf-8")
+    assert not (work_dir / "_worker_tools.py").exists()
+    assert not (work_dir / "_prompt_templates.md").exists()
+    assert workers_dst.is_dir() and len(list(workers_dst.glob("*.md"))) == 10
 
-    # Tamper with same byte length -> SHA-256 sync must overwrite and restore exact content
+    # Tamper with wt.pyz -> SHA-256 sync must overwrite and restore exact content
     orig_bytes = wt_dst.read_bytes()
     tampered = b"#" + orig_bytes[1:]
     assert len(tampered) == len(orig_bytes)
@@ -531,7 +536,8 @@ def test_v214_apply_patches_auto_nudge_bare_and_ost1_protection_and_clip_id(tmp_
     p2.write_text(json.dumps([{"clip_id": 1, "timestamp": "00:00:10,000-00:00:15,500"}], ensure_ascii=False), encoding="utf-8")
 
     out_p = tmp_path / "patched.json"
-    rc, res = _run_cli(
+    # 1. Duplicate clip_id across patch files must hard-fail with DUPLICATE_PATCH_ID (v3 H5)
+    rc_dup, res_dup = _run_cli(
         "apply-patches",
         "--script", str(script_p),
         "--patches", str(p1), str(p2),
@@ -541,9 +547,21 @@ def test_v214_apply_patches_auto_nudge_bare_and_ost1_protection_and_clip_id(tmp_
         "--compact",
         cwd=tmp_path,
     )
+    assert rc_dup == 1, res_dup
+    assert res_dup.get("code") == "DUPLICATE_PATCH_ID"
+
+    # 2. Single valid patch using clip_id alias succeeds and preserves OST=1 clip 2 start timestamp
+    rc, res = _run_cli(
+        "apply-patches",
+        "--script", str(script_p),
+        "--patches", str(p1),
+        "--output", str(out_p),
+        "--auto-nudge-overlaps", "1.0",
+        "--no-strict-copy",
+        "--compact",
+        cwd=tmp_path,
+    )
     assert rc == 0, res
-    # Duplicate clip_id warning emitted
-    assert "duplicate" in json.dumps(res, ensure_ascii=False).lower()
     # OST=1 clip 2 must keep its original start timestamp 00:00:15,000 (clip 1 trimmed instead)
     patched = json.loads(out_p.read_text(encoding="utf-8"))
     c2 = [c for c in patched if c["_id"] == 2][0]
@@ -679,14 +697,19 @@ def test_v214_resolve_validation_voice_rate_series_profile_inheritance(tmp_path:
 # =============================================================================
 
 def test_v214_plugin_json_version_is_2_14_0():
+    from narration_core import NARRATION_CORE_VERSION
     manifest = json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == "2.14.0"
+    pyproj_txt = (PLUGIN_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    m = re.search(r'^version\s*=\s*"([^"]+)"', pyproj_txt, re.M)
+    assert m is not None
+    assert manifest["version"] == m.group(1) == NARRATION_CORE_VERSION
 
 
 def test_v214_no_plugin_symlink_paths_in_worker_brief_docs():
-    # Neither SKILL.md nor model-routing.md nor prompt-templates.md may direct workers to ~/.gemini/config/plugins/
-    # (forbidding/warning lines that explicitly say "禁止"/"forbid"/"NEVER" are allowed; bare references as paths to read are not)
-    for doc in (SKILL_MD, ROUTING_MD, PROMPTS_MD):
+    # Neither SKILL.md nor model-routing.md nor references/workers/*.md may direct workers to ~/.gemini/config/plugins/
+    workers_dir = PLUGIN_ROOT / "skills" / "film-tv-narration" / "references" / "workers"
+    docs = [SKILL_MD, ROUTING_MD, *sorted(workers_dir.glob("*.md"))]
+    for doc in docs:
         for lineno, line in enumerate(doc.read_text(encoding="utf-8").splitlines(), start=1):
             if "~/.gemini/config/plugins/" in line:
                 lower = line.lower()
@@ -697,16 +720,12 @@ def test_v214_no_plugin_symlink_paths_in_worker_brief_docs():
 
 
 def test_v214_agents_frontmatter_tools_complete():
-    agent_files = sorted(AGENTS_DIR.glob("film-*.md"))
-    assert len(agent_files) == 4, f"Expected 4 film-*.md agents, found {[f.name for f in agent_files]}"
-    for af in agent_files:
-        text = af.read_text(encoding="utf-8")
-        m = re.match(r"^---\n(.*?)\n---", text, re.S)
-        assert m is not None, f"{af.name} missing YAML frontmatter"
-        fm = m.group(1)
-        assert "post_message" in fm, f"{af.name} frontmatter tools: missing post_message"
-        if af.name == "film-script-matcher.md":
-            assert "edit_file" in fm, f"{af.name} frontmatter tools: missing edit_file"
+    # v3.0 retired agents/ in favor of modular references/workers/*.md (base + 9 roles)
+    workers_dir = PLUGIN_ROOT / "skills" / "film-tv-narration" / "references" / "workers"
+    worker_files = sorted(workers_dir.glob("*.md"))
+    assert len(worker_files) == 10, f"Expected 10 worker contract files, found {[f.name for f in worker_files]}"
+    base_txt = (workers_dir / "_worker_base.md").read_text(encoding="utf-8")
+    assert "post_message" in base_txt
 
 
 def test_v214_doc_cli_examples_match_argparse():
@@ -718,15 +737,15 @@ def test_v214_doc_cli_examples_match_argparse():
 
     # Verify key fixed CLI examples exist in docs and parse cleanly against argparse
     skill_text = SKILL_MD.read_text(encoding="utf-8")
-    trouble_text = TROUBLE_MD.read_text(encoding="utf-8")
 
     # 1. SKILL.md uses --videos (not singular --video) on run-state save
     for line in skill_text.splitlines():
         if "run-state save" in line:
             assert " --video " not in line, f"SKILL.md still has singular --video on run-state save: {line!r}"
 
-    # 2. troubleshooting-and-best-practices.md includes --id-map on assemble-vf-report
-    assert "--id-map" in trouble_text, "troubleshooting-and-best-practices.md missing --id-map on assemble-vf-report"
+    # 2. assemble-vf-report parser supports --id-map
+    vf_flags = {opt for act in top_choices["assemble-vf-report"]._actions for opt in (act.option_strings or [])}
+    assert "--id-map" in vf_flags
 
     # 3. Check all `--flag` tokens used in `film-narration <subcmd> ...` examples in SKILL.md exist on that subcmd's parser
     cmd_re = re.compile(r"film-narration\s+([a-z0-9-]+)(?:\s+(save|load|show|update))?([^\n`]+)")

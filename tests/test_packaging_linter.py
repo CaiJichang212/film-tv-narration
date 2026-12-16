@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import os
 from pathlib import Path
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
@@ -174,7 +175,7 @@ def test_cli_and_worker_tools_end_to_end(tmp_path: Path):
     )
 
     cli = SCRIPTS_DIR / "film_narration_cli.py"
-    wt = SCRIPTS_DIR / "worker_tools_template.py"
+    env = {**os.environ, "PYTHONPATH": str(SCRIPTS_DIR)}
 
     # 1. CLI lint-packaging
     p1 = subprocess.run(
@@ -222,22 +223,24 @@ def test_cli_and_worker_tools_end_to_end(tmp_path: Path):
     d3 = json.loads(p3.stdout)
     assert d3["state"]["packaging"] == str(pkg_file.resolve())
 
-    # 4. Zero-dep worker_tools_template.py lint-packaging & audit-copy --packaging
+    # 4. Zero-dep narration_core (wt.pyz backend) lint-packaging & audit-copy --packaging
     p4 = subprocess.run(
-        [sys.executable, str(wt), "lint-packaging", "--packaging-file", str(pkg_file), "--copy", str(copy_file)],
+        [sys.executable, "-m", "narration_core", "lint-packaging", "--packaging-file", str(pkg_file), "--copy", str(copy_file)],
         capture_output=True,
         text=True,
         check=True,
+        env=env,
     )
     d4 = json.loads(p4.stdout)
     assert d4["status"] == "ok"
     assert d4["passed"] is True
 
     p5 = subprocess.run(
-        [sys.executable, str(wt), "audit-copy", "--copy", str(copy_file), "--packaging", str(pkg_file)],
+        [sys.executable, "-m", "narration_core", "audit-copy", "--copy", str(copy_file), "--packaging", str(pkg_file)],
         capture_output=True,
         text=True,
         check=True,
+        env=env,
     )
     d5 = json.loads(p5.stdout)
     assert d5["status"] == "ok"

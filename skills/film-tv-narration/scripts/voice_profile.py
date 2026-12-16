@@ -36,6 +36,8 @@ SECRET_FIELD_NAMES = frozenset(
     {
         "api_key",
         "apikey",
+        "access_key",
+        "private_key",
         "secret",
         "secret_key",
         "speech_key",
@@ -43,6 +45,9 @@ SECRET_FIELD_NAMES = frozenset(
         "access_token",
         "auth_token",
         "authorization",
+        "auth",
+        "credential",
+        "credentials",
         "password",
         "passwd",
         "client_secret",
@@ -51,12 +56,19 @@ SECRET_FIELD_NAMES = frozenset(
     }
 )
 
-_SECRET_KEY_SUBSTR_RE = re.compile(r"(?:key|secret|token|password|passwd|auth|apikey)", re.IGNORECASE)
-_SECRET_KEY_WORD_RE = re.compile(r"(?:^|[_\-.])(?:sk|ak)(?:$|[_\-.])", re.IGNORECASE)
+_SECRET_KEY_SUBSTR_RE = re.compile(
+    r"(?:key|secret|token|password|passwd|auth|apikey|credential)", re.IGNORECASE
+)
+_SECRET_KEY_WORD_RE = re.compile(r"(?:^|[_\-.\s])(?:sk|ak)(?:$|[_\-.\s])", re.IGNORECASE)
 _LEADING_ZERO_INT_RE = re.compile(r"^[+-]?0\d+$")
 
 MIN_VOICE_RATE = 0.25
 MAX_VOICE_RATE = 4.0
+MIN_VOICE_PITCH = 0.25
+MAX_VOICE_PITCH = 4.0
+MIN_TTS_VOLUME = 0.01
+MAX_TTS_VOLUME = 5.0
+_TRANSIENT_PROFILE_KEYS = frozenset({"load_error", "warnings", "deployment", "needs_network"})
 
 _EXPORT_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$")
 _VAR_REF_RE = re.compile(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?")
@@ -425,6 +437,26 @@ def _validate_finite_float(name: str, value: Any) -> float:
     return val
 
 
+def validate_voice_pitch(pitch: Any) -> float:
+    """Validate that voice_pitch is a finite float within [0.25, 4.0]."""
+    val = _validate_finite_float("voice_pitch", pitch)
+    if val < MIN_VOICE_PITCH or val > MAX_VOICE_PITCH:
+        raise ValueError(
+            f"Invalid voice_pitch {pitch!r}: must be finite and within [{MIN_VOICE_PITCH}, {MAX_VOICE_PITCH}]"
+        )
+    return val
+
+
+def validate_tts_volume(volume: Any) -> float:
+    """Validate that tts_volume is a finite float within [0.01, 5.0]."""
+    val = _validate_finite_float("tts_volume", volume)
+    if val < MIN_TTS_VOLUME or val > MAX_TTS_VOLUME:
+        raise ValueError(
+            f"Invalid tts_volume {volume!r}: must be finite and within [{MIN_TTS_VOLUME}, {MAX_TTS_VOLUME}]"
+        )
+    return val
+
+
 def parse_typed_value(
     raw: str,
     *,
@@ -540,9 +572,36 @@ def _redact_recursive(value: Any, *, key: Optional[str] = None) -> Any:
     return value
 
 
+def _infer_engine_deployment(profile: Dict[str, Any]) -> Tuple[str, bool]:
+    active = profile.get("active") if isinstance(profile.get("active"), dict) else {}
+    raw_engine = str(active.get("tts_engine") or "").strip().lower()
+    if raw_engine == "mimo-tts":
+        raw_engine = "mimo_tts"
+    spec = SUPPORTED_TTS_ENGINES.get(raw_engine)
+    deployment = str(spec.get("deployment") or "cloud") if spec else "cloud"
+    if deployment not in {"cloud", "local"}:
+        deployment = "cloud"
+    return deployment, (deployment == "cloud")
+
+
 def redact_profile(profile: Dict[str, Any]) -> Dict[str, Any]:
     clean = copy.deepcopy(profile)
-    return _redact_recursive(clean)
+    redacted = _redact_recursive(clean)
+    if isinstance(redacted, dict) and isinstance(redacted.get("active"), dict):
+        deployment, needs_network = _infer_engine_deployment(redacted)
+        redacted["deployment"] = deployment
+        redacted["needs_network"] = needs_network
+    return redacted
+
+
+def format_redacted_profile(profile: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a redacted profile summary enriched with deployment ('cloud'|'local') and needs_network."""
+    redacted = redact_profile(profile)
+    if isinstance(redacted, dict):
+        deployment, needs_network = _infer_engine_deployment(redacted)
+        redacted.setdefault("deployment", deployment)
+        redacted.setdefault("needs_network", needs_network)
+    return redacted
 
 
 def load_voice_profile(
@@ -554,7 +613,11 @@ def load_voice_profile(
     try:
         if not path.exists():
             return profile
-    except OSError:
+    except OSError as exc:
+        warn_msg = f"Failed to access voice profile {path}: {exc}; falling back to defaults."
+        print(f"[WARN] {warn_msg}", file=sys.stderr)
+        profile["load_error"] = warn_msg
+        profile["warnings"] = [warn_msg]
         return profile
 
     if tomllib is None:
@@ -565,10 +628,17 @@ def load_voice_profile(
     try:
         with path.open("rb") as fh:
             loaded = tomllib.load(fh)
-    except OSError:
+    except OSError as exc:
+        warn_msg = f"Failed to read voice profile {path}: {exc}; falling back to defaults."
+        print(f"[WARN] {warn_msg}", file=sys.stderr)
+        profile["load_error"] = warn_msg
+        profile["warnings"] = [warn_msg]
         return profile
     except tomllib.TOMLDecodeError as exc:
-        print(f"[WARN] Failed to parse voice profile {path}: {exc}; falling back to defaults.", file=sys.stderr)
+        warn_msg = f"Failed to parse voice profile {path}: {exc}; falling back to defaults."
+        print(f"[WARN] {warn_msg}", file=sys.stderr)
+        profile["load_error"] = warn_msg
+        profile["warnings"] = [warn_msg]
         return profile
 
     if isinstance(loaded.get("active"), dict):
@@ -680,8 +750,13 @@ def _dump_toml_stdlib(data: Dict[str, Any]) -> str:
 
 def save_voice_profile(profile: Dict[str, Any], profile_path: Optional[Path] = None) -> Path:
     path = Path(profile_path) if profile_path else DEFAULT_PROFILE_PATH
-    path.parent.mkdir(parents=True, exist_ok=True)
-    clean_profile = _sanitize_for_toml(profile)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    persistable = {
+        k: v
+        for k, v in profile.items()
+        if k not in _TRANSIENT_PROFILE_KEYS
+    }
+    clean_profile = _sanitize_for_toml(persistable)
     try:
         import tomli_w  # Lazy import so voice_profile works in pure stdlib environments
 
@@ -738,9 +813,9 @@ def update_voice_profile(
     if voice_rate is not None:
         active["voice_rate"] = validate_voice_rate(voice_rate)
     if voice_pitch is not None:
-        active["voice_pitch"] = _validate_finite_float("voice_pitch", voice_pitch)
+        active["voice_pitch"] = validate_voice_pitch(voice_pitch)
     if tts_volume is not None:
-        active["tts_volume"] = _validate_finite_float("tts_volume", tts_volume)
+        active["tts_volume"] = validate_tts_volume(tts_volume)
 
     if options:
         engine_cfg = engines.setdefault(engine_id, {})
@@ -763,6 +838,14 @@ def import_from_mimo_env(env_path: Optional[Path] = None) -> Dict[str, Any]:
             "or pass --source-env <path>."
         )
     mimo = load_mimo_speech_from_env(discovered)
+    # Strip all secret keys before returning/persisting; api_key is resolved dynamically at runtime
+    # via env_file inside resolve_effective_voice().
+    non_secret_opts = {
+        k: v
+        for k, v in (mimo.get("tts_options") or {}).items()
+        if not is_secret_key(k)
+    }
+    non_secret_opts["env_file"] = str(discovered)
     return {
         "active": {
             "tts_engine": "mimo_tts",
@@ -772,7 +855,7 @@ def import_from_mimo_env(env_path: Optional[Path] = None) -> Dict[str, Any]:
             "tts_volume": 1.0,
         },
         "engines": {
-            "mimo_tts": mimo["tts_options"],
+            "mimo_tts": non_secret_opts,
         },
     }
 
@@ -830,6 +913,6 @@ def resolve_effective_voice(
 
     voice_name = str(raw_voice or spec["default_voice"]).strip()
     rate = validate_voice_rate(override_rate if override_rate is not None else active.get("voice_rate", 1.0))
-    pitch = _validate_finite_float("voice_pitch", override_pitch if override_pitch is not None else active.get("voice_pitch", 1.0))
-    volume = _validate_finite_float("tts_volume", override_volume if override_volume is not None else active.get("tts_volume", 1.0))
+    pitch = validate_voice_pitch(override_pitch if override_pitch is not None else active.get("voice_pitch", 1.0))
+    volume = validate_tts_volume(override_volume if override_volume is not None else active.get("tts_volume", 1.0))
     return engine_id, voice_name, rate, pitch, volume, merged_options

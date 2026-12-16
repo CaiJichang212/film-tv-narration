@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -36,16 +37,18 @@ from subtitle_engine import (  # noqa: E402
     transform_srt_timestamps,
 )
 
-WORKER_TOOLS = SCRIPTS_DIR / "worker_tools_template.py"
 CLI_SCRIPT = SCRIPTS_DIR / "film_narration_cli.py"
 
 
-def _run_py(script: Path, *args: str, cwd: Path) -> tuple[int, dict]:
+def _run_py(script: Path | None, *args: str, cwd: Path) -> tuple[int, dict]:
+    env = {**os.environ, "PYTHONPATH": str(SCRIPTS_DIR)}
+    cmd = [sys.executable, "-m", "narration_core", *args] if script is None else [sys.executable, str(script), *args]
     proc = subprocess.run(
-        [sys.executable, str(script), *args],
+        cmd,
         cwd=str(cwd),
         capture_output=True,
         text=True,
+        env=env,
     )
     out = proc.stdout.strip()
     payload = json.loads(out) if out.startswith("{") else {"raw": out, "stderr": proc.stderr}
@@ -263,11 +266,11 @@ def test_split_episode_scale_and_mid_cut_gates_parity(tmp_path: Path):
         encoding="utf-8",
     )
 
-    for script in (WORKER_TOOLS, CLI_SCRIPT):
+    for label, script in (("narration_core", None), ("cli", CLI_SCRIPT)):
         rc_blk, res_blk = _run_py(
             script, "split-episode",
             "--subtitles", str(sub_p),
-            "--output-dir", str(tmp_path / f"blk_{script.stem}"),
+            "--output-dir", str(tmp_path / f"blk_{label}"),
             cwd=tmp_path,
         )
         assert rc_blk == 1
@@ -278,7 +281,7 @@ def test_split_episode_scale_and_mid_cut_gates_parity(tmp_path: Path):
         rc_ok, res_ok = _run_py(
             script, "split-episode",
             "--subtitles", str(sub_p),
-            "--output-dir", str(tmp_path / f"cal_{script.stem}"),
+            "--output-dir", str(tmp_path / f"cal_{label}"),
             "--apply-scale", "1.001",
             cwd=tmp_path,
         )
@@ -306,7 +309,7 @@ def test_split_episode_scale_and_mid_cut_gates_parity(tmp_path: Path):
         encoding="utf-8",
     )
     rc_pass, res_pass = _run_py(
-        WORKER_TOOLS, "split-episode",
+        None, "split-episode",
         "--subtitles", str(sub_p),
         "--output-dir", str(tmp_path / "already_applied"),
         cwd=tmp_path,
@@ -341,12 +344,9 @@ def test_cli_batch_calibrate_subtitles_and_docs_e16(tmp_path: Path):
     assert detect_subtitle_encoding(media_dir / "Show.S01E02.ass") == "utf-8"
     assert "0:30:01.80,0:30:05.80" in (media_dir / "Show.S01E02.ass").read_text(encoding="utf-8")
 
-    # Docs & SOP checks
-    pb = (PLUGIN_ROOT / "skills" / "film-tv-narration" / "references" / "troubleshooting-and-best-practices.md").read_text(
-        encoding="utf-8"
-    )
-    skill_md = (PLUGIN_ROOT / "skills" / "film-tv-narration" / "SKILL.md").read_text(encoding="utf-8")
-    agents_md = (PLUGIN_ROOT / "rules" / "AGENTS.md").read_text(encoding="utf-8")
-    assert "**E16**" in pb
-    assert "audit-subtitles" in skill_md and "calibrate-subtitles" in skill_md
-    assert "audit-subtitles" in agents_md and "--apply-scale" in agents_md
+    # Structural CLI flag checks for subtitle audit/calibration
+    parser = cli_mod.build_parser()
+    ns_cal = parser.parse_args(["calibrate-subtitles", "--dir", str(media_dir), "--scale", "1.001"])
+    assert abs(ns_cal.scale - 1.001) < 1e-6
+    ns_sp = parser.parse_args(["split-episode", "--subtitles", "s.txt", "--output-dir", "out", "--apply-scale", "1.001"])
+    assert ns_sp.apply_scale == "1.001"

@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -22,15 +23,15 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import film_narration_cli as cli_mod  # noqa: E402
 
-WORKER_TOOLS = SCRIPTS_DIR / "worker_tools_template.py"
-
 
 def _run_wt(*args: str, cwd: Path) -> tuple[int, dict]:
+    env = {**os.environ, "PYTHONPATH": str(SCRIPTS_DIR)}
     proc = subprocess.run(
-        [sys.executable, str(WORKER_TOOLS), *args],
+        [sys.executable, "-m", "narration_core", *args],
         cwd=str(cwd),
         capture_output=True,
         text=True,
+        env=env,
     )
     payload = json.loads(proc.stdout) if proc.stdout.strip().startswith("{") else {"raw": proc.stdout, "stderr": proc.stderr}
     return proc.returncode, payload
@@ -202,36 +203,19 @@ def test_b5_plan_recheck_shard_difficulty_routing(tmp_path: Path):
 
 
 def test_b5_eval_model_routing_docs_consistency():
-    skill_md = (PLUGIN_ROOT / "skills" / "film-tv-narration" / "SKILL.md").read_text(encoding="utf-8")
     routing_md = (PLUGIN_ROOT / "skills" / "film-tv-narration" / "references" / "model-routing.md").read_text(encoding="utf-8")
-    prompts_md = (PLUGIN_ROOT / "skills" / "film-tv-narration" / "references" / "prompt-templates.md").read_text(encoding="utf-8")
-    playbook_md = (PLUGIN_ROOT / "skills" / "film-tv-narration" / "references" / "troubleshooting-and-best-practices.md").read_text(encoding="utf-8")
-    agents_md = (PLUGIN_ROOT / "rules" / "AGENTS.md").read_text(encoding="utf-8")
-    readme_md = (PLUGIN_ROOT / "README.md").read_text(encoding="utf-8")
-    readme_en = (PLUGIN_ROOT / "README_EN.md").read_text(encoding="utf-8")
-    plugin_json = json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))
+    workers_dir = PLUGIN_ROOT / "skills" / "film-tv-narration" / "references" / "workers"
+    worker_texts = [p.read_text(encoding="utf-8") for p in sorted(workers_dir.glob("*.md"))]
+    assert len(worker_texts) == 10
 
-    # 1. Gemini 4-only routing present across all docs; no active Claude Sonnet 5.5 (Low/Medium) assignments
-    for text in (skill_md, routing_md, prompts_md, playbook_md, agents_md, readme_md, readme_en, plugin_json["description"]):
-        assert "Gemini 4" in text
-    for text in (skill_md, routing_md, prompts_md, playbook_md, agents_md, plugin_json["description"]):
-        assert "Claude Sonnet 5.5 (Low)" not in text
-        assert "Claude Sonnet 5.5 (Medium)" not in text
-
-    # 2. Gemini 4 Carbon and Claude models remain explicitly excluded by default
-    for text in (skill_md, routing_md, agents_md, readme_md, readme_en):
-        assert "Gemini 4 Carbon" in text and "Claude Opus 5.5" in text and "Claude Sonnet 5.5" in text
-
-    # 3. Default QA uses Gemini 4 Neon (Medium); no stale Gemini 4 Neon (Low) primary QA
-    for text in (skill_md, prompts_md, agents_md):
-        assert "Gemini 4 Neon (Medium)" in text
+    # 1. Gemini 4-only routing present; no active Claude Sonnet 5.5 (Low/Medium) or stale Gemini 4 Neon (Low)
+    assert "Gemini 4" in routing_md
+    for text in worker_texts:
+        assert "Claude" not in text
         assert "Gemini 4 Neon (Low)" not in text
+    assert "Claude Sonnet 5.5 (Low)" not in routing_md
+    assert "Claude Sonnet 5.5 (Medium)" not in routing_md
 
-    # 4. Stage 4B/4C prompt templates & SKILL assign Gemini 4 Neon (Medium / High) with zero Claude references in prompts
-    assert "Claude" not in prompts_md
-    assert "Gemini 4 Neon (Medium / High)" in prompts_md
-    assert "Gemini 4 Neon (Medium)` (auto-escalate shard to `Gemini 4 Neon (High)`" in skill_md
-
-    # 5. Fallback chain in model-routing.md uses Gemini 4 tiers only
-    assert "`Gemini 4 Neon (High)` -> `Gemini 4 Neon (Medium)` -> `Gemini 4 Hydrogen (High)`" in routing_md
-    assert "`Gemini 4 Neon (Medium)` -> `Gemini 4 Hydrogen (High)` -> `Gemini 4 Hydrogen (Medium)`" in routing_md
+    # 3. Default QA uses Gemini 4 Neon (Medium) and supports High escalation
+    assert "Gemini 4 Neon (Medium)" in routing_md
+    assert "Gemini 4 Neon (High)" in routing_md

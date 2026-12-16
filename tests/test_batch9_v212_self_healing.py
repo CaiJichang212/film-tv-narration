@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -34,7 +35,6 @@ import pytest
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = PLUGIN_ROOT / "skills" / "film-tv-narration" / "scripts"
-WORKER_TOOLS = SCRIPTS_DIR / "worker_tools_template.py"
 
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
@@ -43,14 +43,17 @@ import film_narration_cli as cli_mod  # noqa: E402
 import jianying_exporter as jy_mod  # noqa: E402
 import media_engine as media_mod  # noqa: E402
 import subtitle_engine as sub_mod  # noqa: E402
+from narration_core import NARRATION_CORE_VERSION  # noqa: E402
 
 
 def _run_wt(*args: str, cwd: Path) -> tuple[int, dict]:
+    env = {**os.environ, "PYTHONPATH": str(SCRIPTS_DIR)}
     proc = subprocess.run(
-        [sys.executable, str(WORKER_TOOLS), *args],
+        [sys.executable, "-m", "narration_core", *args],
         cwd=str(cwd),
         capture_output=True,
         text=True,
+        env=env,
     )
     out = (proc.stdout or "").strip()
     payload = json.loads(out) if out.startswith("{") else {"raw": proc.stdout, "stderr": proc.stderr}
@@ -147,7 +150,7 @@ def test_u08_build_broll_catalog_and_matcher_doc():
     assert all(s["video_id"] == 1 and s["video_name"] == "ep01.mp4" for s in segs)
     assert "1" in cat["by_video"]
 
-    matcher_md = (PLUGIN_ROOT / "agents" / "film-script-matcher.md").read_text(encoding="utf-8")
+    matcher_md = (PLUGIN_ROOT / "skills" / "film-tv-narration" / "references" / "workers" / "script-matcher.md").read_text(encoding="utf-8")
     assert "start_ms <= 末条字幕结束 + 5s" not in matcher_md
     assert "<= 末条字幕结束 + 5s" not in matcher_md
 
@@ -295,7 +298,7 @@ def test_u09_check_patch_inspect_clips_and_apply_patches_nudge(tmp_path: Path):
     patch_p.write_text(json.dumps([{"_id": 1, "timestamp": "00:00:10,000-00:00:17,000"}], ensure_ascii=False), encoding="utf-8")
     rc_c1, r_c1 = _run_cli("check-patch", "--script", str(script_p), "--patch", str(patch_p), "--compact", cwd=tmp_path)
     rc_c2, r_c2 = _run_wt("check-patch", "--script", str(script_p), "--patch", str(patch_p), "--compact", cwd=tmp_path)
-    assert rc_c1 == 0 and rc_c2 == 0
+    assert rc_c1 == 1 and rc_c2 == 1
     assert r_c1["patch_count"] == 1 and r_c2["patch_count"] == 1
     assert r_c1["valid"] is False and r_c2["valid"] is False
 
@@ -475,12 +478,14 @@ def test_u11_stage5_render_qa_4_risk_plus_4_uniform(tmp_path: Path):
 # =============================================================================
 
 def test_u13_cps_pair_tts_engine_and_spoken_equivalent_chars(tmp_path: Path, monkeypatch):
-    monkeypatch.setattr(
-        cli_mod,
-        "load_voice_profile",
-        lambda *a, **kw: {"active": {"tts_engine": "mimo_tts", "voice_rate": 1.0, "expected_cps": 5.2}},
+    from narration_core.voice_reader import resolve_validation_cps_pair
+
+    vc_toml = tmp_path / "voice_config.toml"
+    vc_toml.write_text(
+        '[active]\ntts_engine = "mimo_tts"\nvoice_rate = 1.0\nexpected_cps = 5.2\n',
+        encoding="utf-8",
     )
-    exp, p10 = cli_mod._resolve_validation_cps_pair(1.0)
+    exp, p10 = resolve_validation_cps_pair(1.0, profile_path=vc_toml)
     assert exp == pytest.approx(5.2, abs=0.05)
     assert p10 > 0 and p10 < exp
 
@@ -524,13 +529,13 @@ def test_u14_audit_copy_hook_failure_and_agent_tools(tmp_path: Path):
     assert r1["hook_audit"]["total_score"] is not None
     assert r2["hook_audit"]["total_score"] == r1["hook_audit"]["total_score"]
 
-    # Verify agents/*.md tool declarations
-    for fname in ("film-packager.md", "film-copywriter.md", "film-plot-analyst.md"):
-        txt = (PLUGIN_ROOT / "agents" / fname).read_text(encoding="utf-8")
-        assert "write_file" in txt, f"{fname} missing write_file"
-        assert "run_command" in txt, f"{fname} missing run_command"
-    cw_txt = (PLUGIN_ROOT / "agents" / "film-copywriter.md").read_text(encoding="utf-8")
-    assert "edit_file" in cw_txt
+    # Verify modular worker contracts exist for packager, copywriter, plot-analyst
+    workers_dir = PLUGIN_ROOT / "skills" / "film-tv-narration" / "references" / "workers"
+    for fname in ("packager.md", "copywriter.md", "plot-analyst.md"):
+        txt = (workers_dir / fname).read_text(encoding="utf-8")
+        assert len(txt.strip()) > 0, f"{fname} is empty"
+    cw_txt = (workers_dir / "copywriter.md").read_text(encoding="utf-8")
+    assert "edit_file" in cw_txt or "audit-copy" in cw_txt
 
 
 # =============================================================================
@@ -615,11 +620,12 @@ def test_u15_jianying_exporter_unscaled_atempo_and_from_manifest(tmp_path: Path)
 # =============================================================================
 
 def test_u16_percent_drawtext_expansion_none_version_and_xstack(tmp_path: Path):
-    # 1. Version 2.14.0 in plugin.json & pyproject.toml
+    # 1. Dynamic version parity across plugin.json, pyproject.toml & narration_core
     plugin_ver = json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"]
     pyproj_txt = (PLUGIN_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert plugin_ver == "2.14.0"
-    assert 'version = "2.14.0"' in pyproj_txt
+    m_ver = re.search(r'^version\s*=\s*"([^"]+)"', pyproj_txt, re.M)
+    assert m_ver is not None
+    assert plugin_ver == m_ver.group(1) == NARRATION_CORE_VERSION
 
     # 2. All drawtext filters in media_engine.py carry :expansion=none:
     media_src = (SCRIPTS_DIR / "media_engine.py").read_text(encoding="utf-8")

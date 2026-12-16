@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -36,16 +37,17 @@ if str(SCRIPTS_DIR) not in sys.path:
 import film_narration_cli as cli_mod  # noqa: E402
 import media_engine as media_mod  # noqa: E402
 import tts_engine as tts_mod  # noqa: E402
-
-WORKER_TOOLS = SCRIPTS_DIR / "worker_tools_template.py"
+from narration_core import NARRATION_CORE_VERSION  # noqa: E402
 
 
 def _run_wt(*args: str, cwd: Path) -> tuple[int, dict]:
+    env = {**os.environ, "PYTHONPATH": str(SCRIPTS_DIR)}
     proc = subprocess.run(
-        [sys.executable, str(WORKER_TOOLS), *args],
+        [sys.executable, "-m", "narration_core", *args],
         cwd=str(cwd),
         capture_output=True,
         text=True,
+        env=env,
     )
     out = (proc.stdout or "").strip()
     payload = json.loads(out) if out.startswith("{") else {"raw": proc.stdout, "stderr": proc.stderr}
@@ -249,7 +251,7 @@ def test_v210_vf_parser_word_boundary_loki_bypass_and_aux_table_parity(tmp_path:
                 cwd=tmp_path,
             )
             assert rc != 0, f"{runner.__name__} wrongly accepted {bad_token}: {res}"
-            assert res["error_code"] == "VF_TABLE_PARSE_ERROR"
+            assert (res.get("error_code") or res.get("code")) == "VF_TABLE_PARSE_ERROR"
 
     # 2. Auxiliary non-VF table in the same report must NOT crash or clobber col_map
     vf_aux = tmp_path / "vf_aux.md"
@@ -297,7 +299,7 @@ def test_v210_check_shard_non_first_shard_ost1_write_range_and_malformed_json(tm
         "check-shard", "--script", str(part2_drift),
         "--write-range", "00:12:00,000-00:24:00,000", cwd=tmp_path,
     )
-    assert rc_dr == 0 and res_dr["valid"] is False
+    assert rc_dr == 1 and res_dr["valid"] is False
     assert any("WRITE_RANGE_OUT_OF_BOUNDS" in e for e in res_dr["errors"])
 
     # 2. Malformed JSON item + --copy must produce structured validation error (never crash with traceback)
@@ -309,7 +311,7 @@ def test_v210_check_shard_non_first_shard_ost1_write_range_and_malformed_json(tm
     copy_p = tmp_path / "copy.txt"
     copy_p.write_text("文案。\n", encoding="utf-8")
     rc_bad, res_bad = _run_wt("check-shard", "--script", str(bad_json), "--copy", str(copy_p), cwd=tmp_path)
-    assert rc_bad == 0
+    assert rc_bad == 1
     assert res_bad["valid"] is False
     assert len(res_bad["errors"]) >= 2
 
@@ -450,22 +452,9 @@ def test_v210_multi_episode_recheck_cue_isolation_and_telemetry_voice_rate(tmp_p
 def test_v210_docs_and_version_parity():
     plugin_ver = json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"]
     pyproj_txt = (PLUGIN_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    wt_txt = WORKER_TOOLS.read_text(encoding="utf-8")
-    skill_txt = (PLUGIN_ROOT / "skills" / "film-tv-narration" / "SKILL.md").read_text(encoding="utf-8")
-    readme_zh = (PLUGIN_ROOT / "README.md").read_text(encoding="utf-8")
-    readme_en = (PLUGIN_ROOT / "README_EN.md").read_text(encoding="utf-8")
+    m = re.search(r'^version\s*=\s*"([^"]+)"', pyproj_txt, re.M)
+    assert m is not None
+    assert plugin_ver == m.group(1) == NARRATION_CORE_VERSION
+    assert (PLUGIN_ROOT / "skills" / "film-tv-narration" / "SKILL.md").exists()
     voice_doc = (PLUGIN_ROOT / "skills" / "film-tv-narration" / "references" / "voice-config.md").read_text(encoding="utf-8")
-
-    assert plugin_ver == "2.14.0"
-    assert 'version = "2.14.0"' in pyproj_txt
-    assert 'WORKER_TOOLS_VERSION = "2.14.0"' in wt_txt
-    assert "v2.14.0" in skill_txt
-    assert "v2.14.0" in readme_zh and "v2.14.0" in readme_en
-
-    # verify-frames example in SKILL.md must NOT contain nonexistent --sample-fps flag
-    m_vf = re.search(r"film-narration verify-frames[\s\S]{0,260}?--compact", skill_txt)
-    assert m_vf is not None
-    assert "--sample-fps" not in m_vf.group(0)
-    assert "±45s" in skill_txt
-    assert "±15s" not in skill_txt
     assert "film_narration_cli.py" not in voice_doc

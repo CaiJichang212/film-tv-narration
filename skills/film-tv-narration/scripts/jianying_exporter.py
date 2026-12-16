@@ -6,13 +6,16 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Dict, List, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
 from media_engine import _split_subtitle_cues, resolve_resolution
 from tts_engine import build_atempo_filter_chain
@@ -84,6 +87,148 @@ def _synthesize_atempo_audio(src_audio: Path, dst_audio: Path, tempo_rate: float
         return False
 
 
+def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
+    """Write JSON atomically via temp file + fsync + os.replace."""
+    data = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    tmp_path = path.parent / f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        with tmp_path.open("wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _prepare_clip_media(
+    idx: int,
+    clip: Dict[str, Any],
+    media_dir: Path,
+    *,
+    voice_rate: float,
+    tts_raw_unscaled: bool,
+) -> Dict[str, Any]:
+    """Copy video clip and probe/pace/copy TTS audio for one clip (safe for ThreadPoolExecutor)."""
+    start_ms = int(clip.get("start_ms", 0))
+    dur_ms = int(clip.get("duration_ms", 0))
+    start_us = _us(start_ms)
+    dur_us = _us(dur_ms)
+    is_ost1 = int(clip.get("ost", 0)) == 1
+
+    # Decouple clean video track: prefer clean_clip_path when present and existing
+    clean_path_raw = str(clip.get("clean_clip_path") or "").strip()
+    used_clean_clip = bool(clean_path_raw and Path(clean_path_raw).expanduser().is_file())
+    if used_clean_clip:
+        src_clip = Path(clean_path_raw).expanduser().resolve()
+    else:
+        raw_clip_path = str(clip.get("clip_path") or "").strip()
+        if not raw_clip_path:
+            raise FileNotFoundError(f"Clip #{idx} is missing both clean_clip_path and clip_path")
+        src_clip = Path(raw_clip_path).expanduser().resolve()
+        if not src_clip.is_file():
+            raise FileNotFoundError(f"Clip #{idx} source video not found: {src_clip}")
+
+    dst_clip = media_dir / f"clip_{idx:04d}{src_clip.suffix or '.mp4'}"
+    shutil.copy2(src_clip, dst_clip)
+
+    paced_tts_ms = int(clip.get("tts_dur_ms") or 0)
+    clip_unscaled = bool(clip.get("tts_raw_unscaled", tts_raw_unscaled))
+    clip_rate = float(clip.get("voice_rate") or voice_rate or 1.0)
+    clip_volume = float(clip.get("tts_volume") if clip.get("tts_volume") is not None else 1.0)
+    tts_target_us = min(dur_us, _us(paced_tts_ms)) if paced_tts_ms > 0 else dur_us
+
+    audio_info: Optional[Dict[str, Any]] = None
+    atempo_synthesized = False
+    speed_fallback = False
+
+    tts_path = str(clip.get("tts_path") or "").strip()
+    if tts_path and Path(tts_path).expanduser().is_file():
+        src_audio = Path(tts_path).expanduser().resolve()
+        dst_audio = media_dir / f"tts_{idx:04d}{src_audio.suffix or '.mp3'}"
+
+        # Resolve true unpaced raw audio duration on disk to avoid truncation or double-scaling
+        raw_tts_ms = int(clip.get("raw_tts_dur_ms") or 0)
+        if raw_tts_ms <= 0:
+            raw_tts_ms = _probe_audio_duration_ms(src_audio)
+        if raw_tts_ms <= 0:
+            if clip_unscaled and abs(clip_rate - 1.0) > 0.01 and paced_tts_ms > 0:
+                raw_tts_ms = int(round(paced_tts_ms * clip_rate))
+            else:
+                raw_tts_ms = paced_tts_ms
+
+        # Determine if raw TTS needs tempo pacing to prevent end-of-clip truncation
+        effective_tempo = 1.0
+        if clip_unscaled and abs(clip_rate - 1.0) > 0.01:
+            effective_tempo = clip_rate
+        if raw_tts_ms > dur_ms > 0:
+            needed_ratio = raw_tts_ms / float(dur_ms)
+            if needed_ratio > effective_tempo + 0.01:
+                effective_tempo = needed_ratio
+
+        audio_seg_speed = 1.0
+        if abs(effective_tempo - 1.0) > 0.01:
+            if _synthesize_atempo_audio(src_audio, dst_audio, effective_tempo):
+                atempo_synthesized = True
+                probed_ms = _probe_audio_duration_ms(dst_audio)
+                if probed_ms > 0:
+                    paced_ms = probed_ms
+                elif raw_tts_ms > 0:
+                    paced_ms = int(round(raw_tts_ms / effective_tempo))
+                else:
+                    paced_ms = dur_ms
+                paced_us = min(dur_us, _us(paced_ms)) if paced_ms > 0 else dur_us
+                audio_src_us = paced_us
+                audio_tgt_us = paced_us
+                tts_target_us = paced_us
+            else:
+                # Safe fallback when FFmpeg is unavailable or audio is synthetic:
+                # preserve FULL raw source_timerange and attach metadata speed ratio
+                shutil.copy2(src_audio, dst_audio)
+                speed_fallback = True
+                audio_seg_speed = round(effective_tempo, 4)
+                full_src_us = _us(raw_tts_ms) if raw_tts_ms > 0 else _us(int(round(dur_ms * effective_tempo)))
+                paced_tgt_ms = int(round(raw_tts_ms / effective_tempo)) if raw_tts_ms > 0 else dur_ms
+                audio_src_us = full_src_us
+                audio_tgt_us = min(dur_us, _us(paced_tgt_ms)) if paced_tgt_ms > 0 else dur_us
+                tts_target_us = audio_tgt_us
+        else:
+            shutil.copy2(src_audio, dst_audio)
+            eff_ms = raw_tts_ms if raw_tts_ms > 0 else (paced_tts_ms if paced_tts_ms > 0 else dur_ms)
+            audio_src_us = min(dur_us, _us(eff_ms)) if eff_ms > 0 else dur_us
+            audio_tgt_us = audio_src_us
+            tts_target_us = audio_tgt_us
+
+        audio_info = {
+            "dst_audio": dst_audio,
+            "audio_src_us": audio_src_us,
+            "audio_tgt_us": audio_tgt_us,
+            "clip_volume": clip_volume,
+            "audio_seg_speed": audio_seg_speed,
+            "speed_fallback": speed_fallback,
+        }
+
+    return {
+        "idx": idx,
+        "clip": clip,
+        "start_ms": start_ms,
+        "dur_ms": dur_ms,
+        "start_us": start_us,
+        "dur_us": dur_us,
+        "is_ost1": is_ost1,
+        "used_clean_clip": used_clean_clip,
+        "dst_clip": dst_clip,
+        "tts_target_us": tts_target_us,
+        "audio_info": audio_info,
+        "atempo_synthesized": atempo_synthesized,
+        "speed_fallback": speed_fallback,
+    }
+
+
 def export_plaintext_jianying_draft(
     *,
     draft_root_dir: str | Path,
@@ -93,7 +238,7 @@ def export_plaintext_jianying_draft(
     quality: str = "1080p",
     voice_rate: float = 1.0,
     tts_raw_unscaled: bool = False,
-    skip_text_if_burned: bool = False,
+    skip_text_if_burned: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Export rendered clip manifest (clean video clips, paced TTS audio, OST=0 narration text) to a Jianying draft folder."""
     root = Path(draft_root_dir).expanduser().resolve()
@@ -105,8 +250,18 @@ def export_plaintext_jianying_draft(
     if not safe_name:
         safe_name = f"NarratoAI_{int(time.time())}"
     draft_dir = root / safe_name
+    resolved_draft_dir = draft_dir.resolve()
+    if not resolved_draft_dir.is_relative_to(root) or resolved_draft_dir == root:
+        raise ValueError(
+            f"Unsafe Jianying draft path '{draft_dir}' escapes draft root '{root}'"
+        )
+    draft_dir = resolved_draft_dir
     media_dir = draft_dir / "media"
     media_dir.mkdir(parents=True, exist_ok=True)
+
+    # Auto-detect burned-in clips when skip_text_if_burned is None: default True so single-pass
+    # renders (missing clean_clip_path) never produce double subtitles in Jianying.
+    effective_skip_text_if_burned = True if skip_text_if_burned is None else bool(skip_text_if_burned)
 
     width, height = resolve_resolution(aspect, quality)
     now_us = int(time.time() * 1_000_000)
@@ -127,28 +282,57 @@ def export_plaintext_jianying_draft(
     burned_fallback_count = 0
     warnings: List[str] = []
 
-    for idx, clip in enumerate(clips, start=1):
-        start_ms = int(clip.get("start_ms", 0))
-        dur_ms = int(clip.get("duration_ms", 0))
-        start_us = _us(start_ms)
-        dur_us = _us(dur_ms)
-        if dur_us <= 0:
-            continue
+    active_clips = [
+        (idx, clip)
+        for idx, clip in enumerate(clips, start=1)
+        if _us(int(clip.get("duration_ms", 0))) > 0
+    ]
+
+    prepared_items: List[Dict[str, Any]]
+    if len(active_clips) > 1:
+        max_workers = min(8, len(active_clips))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = [
+                pool.submit(
+                    _prepare_clip_media,
+                    idx,
+                    clip,
+                    media_dir,
+                    voice_rate=voice_rate,
+                    tts_raw_unscaled=tts_raw_unscaled,
+                )
+                for idx, clip in active_clips
+            ]
+            prepared_items = [fut.result() for fut in futures]
+    else:
+        prepared_items = [
+            _prepare_clip_media(
+                idx,
+                clip,
+                media_dir,
+                voice_rate=voice_rate,
+                tts_raw_unscaled=tts_raw_unscaled,
+            )
+            for idx, clip in active_clips
+        ]
+
+    for item in prepared_items:
+        clip = item["clip"]
+        start_ms = item["start_ms"]
+        start_us = item["start_us"]
+        dur_us = item["dur_us"]
+        is_ost1 = item["is_ost1"]
+        used_clean_clip = item["used_clean_clip"]
+        dst_clip = item["dst_clip"]
+        tts_target_us = item["tts_target_us"]
+
         total_duration_us = max(total_duration_us, start_us + dur_us)
-
-        is_ost1 = int(clip.get("ost", 0)) == 1
-
-        # Decouple clean video track: prefer clean_clip_path when present and existing
-        clean_path_raw = str(clip.get("clean_clip_path") or "").strip()
-        used_clean_clip = bool(clean_path_raw and Path(clean_path_raw).expanduser().exists())
-        if used_clean_clip:
-            src_clip = Path(clean_path_raw).expanduser().resolve()
-        else:
-            src_clip = Path(clip["clip_path"]).expanduser().resolve()
-            if not is_ost1:
-                burned_fallback_count += 1
-        dst_clip = media_dir / f"clip_{idx:04d}{src_clip.suffix or '.mp4'}"
-        shutil.copy2(src_clip, dst_clip)
+        if not used_clean_clip and not is_ost1:
+            burned_fallback_count += 1
+        if item["atempo_synthesized"]:
+            atempo_synthesized_count += 1
+        if item["speed_fallback"]:
+            speed_fallback_count += 1
 
         v_mat_id = str(uuid.uuid4()).upper()
         video_materials.append(
@@ -172,74 +356,19 @@ def export_plaintext_jianying_draft(
             }
         )
 
-        paced_tts_ms = int(clip.get("tts_dur_ms") or 0)
-        clip_unscaled = bool(clip.get("tts_raw_unscaled", tts_raw_unscaled))
-        clip_rate = float(clip.get("voice_rate") or voice_rate or 1.0)
-        clip_volume = float(clip.get("tts_volume") if clip.get("tts_volume") is not None else 1.0)
-        tts_target_us = min(dur_us, _us(paced_tts_ms)) if paced_tts_ms > 0 else dur_us
-
-        tts_path = str(clip.get("tts_path") or "").strip()
-        if tts_path and Path(tts_path).exists():
-            src_audio = Path(tts_path).expanduser().resolve()
-            dst_audio = media_dir / f"tts_{idx:04d}{src_audio.suffix or '.mp3'}"
-
-            # Resolve true unpaced raw audio duration on disk to avoid truncation or double-scaling
-            raw_tts_ms = int(clip.get("raw_tts_dur_ms") or 0)
-            if raw_tts_ms <= 0:
-                raw_tts_ms = _probe_audio_duration_ms(src_audio)
-            if raw_tts_ms <= 0:
-                if clip_unscaled and abs(clip_rate - 1.0) > 0.01 and paced_tts_ms > 0:
-                    raw_tts_ms = int(round(paced_tts_ms * clip_rate))
-                else:
-                    raw_tts_ms = paced_tts_ms
-
-            # Determine if raw TTS needs tempo pacing to prevent end-of-clip truncation
-            effective_tempo = 1.0
-            if clip_unscaled and abs(clip_rate - 1.0) > 0.01:
-                effective_tempo = clip_rate
-            if raw_tts_ms > dur_ms > 0:
-                needed_ratio = raw_tts_ms / float(dur_ms)
-                if needed_ratio > effective_tempo + 0.01:
-                    effective_tempo = needed_ratio
-
+        audio_info = item["audio_info"]
+        if audio_info is not None:
+            dst_audio = audio_info["dst_audio"]
+            audio_src_us = audio_info["audio_src_us"]
+            audio_tgt_us = audio_info["audio_tgt_us"]
+            clip_volume = audio_info["clip_volume"]
+            audio_seg_speed = audio_info["audio_seg_speed"]
             a_mat_id = str(uuid.uuid4()).upper()
-            audio_seg_speed = 1.0
             extra_refs: List[str] = []
-
-            if abs(effective_tempo - 1.0) > 0.01:
-                if _synthesize_atempo_audio(src_audio, dst_audio, effective_tempo):
-                    atempo_synthesized_count += 1
-                    probed_ms = _probe_audio_duration_ms(dst_audio)
-                    if probed_ms > 0:
-                        paced_ms = probed_ms
-                    elif raw_tts_ms > 0:
-                        paced_ms = int(round(raw_tts_ms / effective_tempo))
-                    else:
-                        paced_ms = dur_ms
-                    paced_us = min(dur_us, _us(paced_ms)) if paced_ms > 0 else dur_us
-                    audio_src_us = paced_us
-                    audio_tgt_us = paced_us
-                    tts_target_us = paced_us
-                else:
-                    # Safe fallback when FFmpeg is unavailable or audio is synthetic:
-                    # preserve FULL raw source_timerange and attach metadata speed ratio
-                    shutil.copy2(src_audio, dst_audio)
-                    speed_fallback_count += 1
-                    audio_seg_speed = round(effective_tempo, 4)
-                    full_src_us = _us(raw_tts_ms) if raw_tts_ms > 0 else _us(int(round(dur_ms * effective_tempo)))
-                    paced_tgt_ms = int(round(raw_tts_ms / effective_tempo)) if raw_tts_ms > 0 else dur_ms
-                    audio_src_us = full_src_us
-                    audio_tgt_us = min(dur_us, _us(paced_tgt_ms)) if paced_tgt_ms > 0 else dur_us
-                    tts_target_us = audio_tgt_us
-                    sp_id = str(uuid.uuid4()).upper()
-                    speed_materials.append({"id": sp_id, "type": "speed", "speed": audio_seg_speed})
-                    extra_refs.append(sp_id)
-            else:
-                shutil.copy2(src_audio, dst_audio)
-                eff_ms = raw_tts_ms if raw_tts_ms > 0 else (paced_tts_ms if paced_tts_ms > 0 else dur_ms)
-                audio_src_us = min(dur_us, _us(eff_ms)) if eff_ms > 0 else dur_us
-                audio_tgt_us = audio_src_us
-                tts_target_us = audio_tgt_us
+            if audio_info["speed_fallback"]:
+                sp_id = str(uuid.uuid4()).upper()
+                speed_materials.append({"id": sp_id, "type": "speed", "speed": audio_seg_speed})
+                extra_refs.append(sp_id)
 
             audio_materials.append(
                 {
@@ -264,7 +393,7 @@ def export_plaintext_jianying_draft(
 
         # Editable text subtitle track: OST=0 narration only (skip '播放原片+N' for OST=1)
         narration = str(clip.get("narration") or "").strip()
-        skip_burned_text = bool(skip_text_if_burned and not used_clean_clip)
+        skip_burned_text = bool(effective_skip_text_if_burned and not used_clean_clip)
         if not is_ost1 and not skip_burned_text and narration and not narration.startswith("播放原片"):
             cue_dur_ms = max(100, tts_target_us // 1000)
             max_chars = 16 if height > width else 24
@@ -331,17 +460,11 @@ def export_plaintext_jianying_draft(
         "tm_duration": total_duration_us,
     }
 
-    (draft_dir / "draft_content.json").write_text(
-        json.dumps(draft_content, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    (draft_dir / "draft_meta_info.json").write_text(
-        json.dumps(draft_meta_info, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    _atomic_write_json(draft_dir / "draft_content.json", draft_content)
+    _atomic_write_json(draft_dir / "draft_meta_info.json", draft_meta_info)
 
     if burned_fallback_count > 0:
-        if skip_text_if_burned:
+        if effective_skip_text_if_burned:
             warnings.append(
                 f"{burned_fallback_count} OST=0 clip(s) have empty/missing clean_clip_path and fell back to "
                 f"burned-in clip_path; skipped editable text track on those clips (skip_text_if_burned=True). "
@@ -364,6 +487,7 @@ def export_plaintext_jianying_draft(
         "atempo_synthesized_count": atempo_synthesized_count,
         "speed_fallback_count": speed_fallback_count,
         "burned_fallback_count": burned_fallback_count,
+        "skip_text_if_burned_effective": effective_skip_text_if_burned,
         "warnings": warnings,
     }
 
@@ -374,7 +498,7 @@ def export_jianying_from_manifest(
     draft_name: str = "",
     aspect: str = "",
     quality: str = "",
-    skip_text_if_burned: bool = False,
+    skip_text_if_burned: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Export a Jianying draft directly from an existing render_manifest.json without re-rendering."""
     mp = Path(manifest_path).expanduser().resolve()

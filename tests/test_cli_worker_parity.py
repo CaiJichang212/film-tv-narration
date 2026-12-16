@@ -14,8 +14,8 @@ from __future__ import annotations
 
 import argparse
 import ast
-import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
@@ -25,7 +25,7 @@ import pytest
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = PLUGIN_ROOT / "skills" / "film-tv-narration" / "scripts"
-WORKER_TOOLS = SCRIPTS_DIR / "worker_tools_template.py"
+NARRATION_CORE_DIR = SCRIPTS_DIR / "narration_core"
 
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
@@ -33,6 +33,13 @@ if str(SCRIPTS_DIR) not in sys.path:
 import film_narration_cli as cli_mod  # noqa: E402
 import packaging_linter as pkg_mod  # noqa: E402
 import subtitle_engine as sub_mod  # noqa: E402
+from narration_core import (  # noqa: E402
+    cli_stdlib as nc_cli,
+    packaging as nc_pkg,
+    script_validator as nc_sv,
+    vf_parser as nc_vf,
+    voice_reader as nc_vr,
+)
 
 
 def _run_cli(*args: str, cwd: Path) -> tuple[int, dict]:
@@ -48,23 +55,17 @@ def _run_cli(*args: str, cwd: Path) -> tuple[int, dict]:
 
 
 def _run_wt(*args: str, cwd: Path) -> tuple[int, dict]:
+    env = {**os.environ, "PYTHONPATH": str(SCRIPTS_DIR)}
     proc = subprocess.run(
-        [sys.executable, str(WORKER_TOOLS), *args],
+        [sys.executable, "-m", "narration_core", *args],
         cwd=str(cwd),
         capture_output=True,
         text=True,
+        env=env,
     )
     out = (proc.stdout or "").strip()
     payload = json.loads(out) if out.startswith("{") else {"raw": proc.stdout, "stderr": proc.stderr}
     return proc.returncode, payload
-
-
-def _load_worker_tools_module():
-    spec = importlib.util.spec_from_file_location("worker_tools_template_mod", str(WORKER_TOOLS))
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
 
 def _iter_leaf_subparsers(parser: argparse.ArgumentParser, prefix: str = ""):
@@ -98,28 +99,13 @@ def test_u12_every_cli_subcommand_supports_compact():
     assert missing == [], f"CLI subcommands missing --compact: {missing}"
 
 
-def test_u12_every_worker_tools_subcommand_supports_compact(monkeypatch):
-    wt_mod = _load_worker_tools_module()
-    captured: list[argparse.ArgumentParser] = []
-
-    class _StopParse(Exception):
-        pass
-
-    def _capture_parse(self, *args, **kwargs):
-        captured.append(self)
-        raise _StopParse()
-
-    monkeypatch.setattr(argparse.ArgumentParser, "parse_args", _capture_parse)
-    with pytest.raises(_StopParse):
-        wt_mod.main()
-
-    assert len(captured) == 1
-    parser = captured[0]
+def test_u12_every_worker_tools_subcommand_supports_compact():
+    parser = nc_cli.build_parser()
     leaves = list(_iter_leaf_subparsers(parser))
-    assert len(leaves) >= 15, f"Expected >=15 worker_tools subcommands, found {len(leaves)}"
+    assert len(leaves) >= 15, f"Expected >=15 narration_core subcommands, found {len(leaves)}"
 
     missing = [name for name, sp in leaves if not _parser_has_flag(sp, "--compact")]
-    assert missing == [], f"_worker_tools.py subcommands missing --compact: {missing}"
+    assert missing == [], f"narration_core subcommands missing --compact: {missing}"
 
 
 def test_u12_cli_registers_all_worker_parity_subcommands():
@@ -158,9 +144,7 @@ def test_u12_cli_registers_all_worker_parity_subcommands():
     ],
 )
 def test_u12_parse_exclude_ranges_valid_parity(raw_input: str):
-    wt_mod = _load_worker_tools_module()
-    wt_fn = getattr(wt_mod, "parse_exclude_ranges", None) or getattr(wt_mod, "_parse_exclude_ranges")
-    assert sub_mod.parse_exclude_ranges(raw_input) == wt_fn(raw_input)
+    assert sub_mod.parse_exclude_ranges(raw_input) == nc_sv.parse_exclude_ranges(raw_input)
 
 
 @pytest.mark.parametrize(
@@ -175,29 +159,28 @@ def test_u12_parse_exclude_ranges_valid_parity(raw_input: str):
     ],
 )
 def test_u12_parse_exclude_ranges_invalid_parity_raises_value_error(bad_input: str):
-    wt_mod = _load_worker_tools_module()
-    wt_fn = getattr(wt_mod, "parse_exclude_ranges", None) or getattr(wt_mod, "_parse_exclude_ranges")
     with pytest.raises(ValueError):
         sub_mod.parse_exclude_ranges(bad_input)
     with pytest.raises(ValueError):
-        wt_fn(bad_input)
+        nc_sv.parse_exclude_ranges(bad_input)
 
 
 def test_u12_worker_tools_is_pure_stdlib():
-    tree = ast.parse(WORKER_TOOLS.read_text(encoding="utf-8"))
-    stdlib_names = set(sys.stdlib_module_names)
+    stdlib_names = set(sys.stdlib_module_names) | {"narration_core"}
     non_stdlib = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                root_pkg = alias.name.split(".")[0]
+    for py_file in sorted(NARRATION_CORE_DIR.glob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root_pkg = alias.name.split(".")[0]
+                    if root_pkg not in stdlib_names:
+                        non_stdlib.append((py_file.name, root_pkg))
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                root_pkg = node.module.split(".")[0]
                 if root_pkg not in stdlib_names:
-                    non_stdlib.append(root_pkg)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            root_pkg = node.module.split(".")[0]
-            if root_pkg not in stdlib_names:
-                non_stdlib.append(root_pkg)
-    assert non_stdlib == [], f"worker_tools_template.py has non-stdlib imports: {non_stdlib}"
+                    non_stdlib.append((py_file.name, root_pkg))
+    assert non_stdlib == [], f"narration_core has non-stdlib imports: {non_stdlib}"
 
 
 # =============================================================================
@@ -221,36 +204,30 @@ def test_u12_worker_tools_is_pure_stdlib():
     ],
 )
 def test_v213_spoken_equivalent_chars_exact_parity(sample: str):
-    wt_mod = _load_worker_tools_module()
     sub_val = sub_mod.spoken_equivalent_chars(sample)
-    wt_val = wt_mod.spoken_equivalent_chars(sample)
+    wt_val = nc_sv.spoken_equivalent_chars(sample)
     assert sub_val == pytest.approx(wt_val, abs=1e-6), f"Mismatch on {sample!r}: sub={sub_val}, wt={wt_val}"
 
 
 def test_v213_resolve_validation_cps_pair_485_and_default_1x(tmp_path: Path, monkeypatch):
-    wt_mod = _load_worker_tools_module()
     missing_cfg = tmp_path / "does_not_exist_voice_config.toml"
-    monkeypatch.setattr(cli_mod, "DEFAULT_VOICE_CONFIG_PATH", missing_cfg, raising=False)
-    monkeypatch.setattr(cli_mod, "DEFAULT_PROFILE_PATH", missing_cfg, raising=False)
-    monkeypatch.setattr(wt_mod, "DEFAULT_VOICE_CONFIG_PATH", missing_cfg, raising=False)
-    monkeypatch.setattr(wt_mod, "DEFAULT_PROFILE_PATH", missing_cfg, raising=False)
-    monkeypatch.setattr(wt_mod, "DEFAULT_VOICE_PROFILE_PATH", missing_cfg, raising=False)
+    monkeypatch.setattr(nc_vr, "DEFAULT_VOICE_PROFILE_PATH", missing_cfg, raising=False)
     monkeypatch.chdir(tmp_path)
 
     # 1. At 1.2x explicit voice_rate, p10_safe_cps must be exact 4.85 (not 4.802)
     exp_cli_12, p10_cli_12 = cli_mod._resolve_validation_cps_pair(1.2)
-    exp_wt_12, p10_wt_12 = wt_mod._resolve_validation_cps_pair(1.2)
+    exp_wt_12, p10_wt_12 = nc_vr.resolve_validation_cps_pair(1.2, profile_path=missing_cfg)
     assert p10_cli_12 == pytest.approx(4.85, abs=1e-3)
     assert p10_wt_12 == pytest.approx(4.85, abs=1e-3)
     assert exp_cli_12 == pytest.approx(exp_wt_12, abs=1e-3)
 
     # 2. When voice_config.toml is absent and explicit rate <= 0, default voice_rate must be 1.0x
     rate_cli = cli_mod._resolve_validation_voice_rate(0.0)
-    rate_wt = wt_mod._resolve_validation_voice_rate(0.0)
+    rate_wt = nc_vr.resolve_validation_voice_rate(0.0, profile_path=missing_cfg)
     assert rate_cli == pytest.approx(1.0, abs=1e-6)
     assert rate_wt == pytest.approx(1.0, abs=1e-6)
     exp_cli_10, p10_cli_10 = cli_mod._resolve_validation_cps_pair(rate_cli)
-    exp_wt_10, p10_wt_10 = wt_mod._resolve_validation_cps_pair(rate_wt)
+    exp_wt_10, p10_wt_10 = nc_vr.resolve_validation_cps_pair(rate_wt, profile_path=missing_cfg)
     assert p10_cli_10 == pytest.approx(4.85 / 1.2, abs=1e-2)
     assert p10_wt_10 == pytest.approx(p10_cli_10, abs=1e-3)
     assert exp_cli_10 == pytest.approx(exp_wt_10, abs=1e-3)
@@ -300,7 +277,7 @@ def test_v213_check_patch_canonical_replace_with_and_delete_parity(tmp_path: Pat
     )
     rc_o1, r_o1 = _run_cli("check-patch", "--script", str(script_p), "--patch", str(p_overlap), "--compact", cwd=tmp_path)
     rc_o2, r_o2 = _run_wt("check-patch", "--script", str(script_p), "--patch", str(p_overlap), "--compact", cwd=tmp_path)
-    assert rc_o1 == 0 and rc_o2 == 0
+    assert rc_o1 == 1 and rc_o2 == 1
     assert r_o1["valid"] is False and r_o2["valid"] is False
 
     # 3. Invalid replace_with: narration concatenation mismatch
@@ -319,14 +296,12 @@ def test_v213_check_patch_canonical_replace_with_and_delete_parity(tmp_path: Pat
     )
     rc_m1, r_m1 = _run_cli("check-patch", "--script", str(script_p), "--patch", str(p_mismatch), "--compact", cwd=tmp_path)
     rc_m2, r_m2 = _run_wt("check-patch", "--script", str(script_p), "--patch", str(p_mismatch), "--compact", cwd=tmp_path)
-    assert rc_m1 == 0 and rc_m2 == 0
+    assert rc_m1 == 1 and rc_m2 == 1
     assert r_m1["valid"] is False and r_m2["valid"] is False
 
 
 def test_v213_audit_copy_hook_parity_and_keep_secret_opening_only(tmp_path: Path):
-    wt_mod = _load_worker_tools_module()
-
-    # 1. Exact _score_hook_light vs packaging_linter.score_opening_hook parity
+    # 1. Exact single-source score_opening_hook parity
     strong_hook = (
         "14年前一场离奇火灾夺走三条人命！所有人都以为凶手早已伏法，殊不知真凶至今仍在暗中操控全局。"
         "他到底隐藏了什么秘密？"
@@ -334,7 +309,7 @@ def test_v213_audit_copy_hook_parity_and_keep_secret_opening_only(tmp_path: Path
     weak_hook = "大家好，今天给大家讲一部普通的悬疑剧，剧情慢慢展开，主角开始调查线索。"
     for text in (strong_hook, weak_hook):
         r_pkg = pkg_mod.score_opening_hook(text, title="14年前火灾真凶竟在暗中操控全局", drama_name="测试悬疑剧")
-        r_wt = wt_mod._score_hook_light(text, title="14年前火灾真凶竟在暗中操控全局", drama_name="测试悬疑剧")
+        r_wt = nc_pkg.score_opening_hook(text, title="14年前火灾真凶竟在暗中操控全局", drama_name="测试悬疑剧")
         assert r_pkg["total_score"] == r_wt["total_score"]
         assert r_pkg["passed"] == r_wt["passed"]
         assert r_pkg["dimensions"] == r_wt["dimensions"]
@@ -425,59 +400,17 @@ def test_v213_subcommand_cli_worker_parity_flags(tmp_path: Path):
 
 
 def test_v213_prompt_templates_line_range_index_matches_actual_headers():
-    pt_path = PLUGIN_ROOT / "skills" / "film-tv-narration" / "references" / "prompt-templates.md"
-    skill_path = PLUGIN_ROOT / "skills" / "film-tv-narration" / "SKILL.md"
-    routing_path = PLUGIN_ROOT / "skills" / "film-tv-narration" / "references" / "model-routing.md"
-
-    pt_lines = pt_path.read_text(encoding="utf-8").splitlines()
-    row_re = re.compile(r"\|\s*`§([0-9.]+)`\s*\|[^|]+\|\s*`L(\d+)[–-]L(\d+)`\s*\|")
-
-    def _parse_index(doc_path: Path) -> dict[str, tuple[int, int]]:
-        found = {}
-        for m in row_re.finditer(doc_path.read_text(encoding="utf-8")):
-            found[m.group(1)] = (int(m.group(2)), int(m.group(3)))
-        return found
-
-    skill_idx = _parse_index(skill_path)
-    routing_idx = _parse_index(routing_path)
-    expected_sections = {"0", "1", "1.5", "2", "3", "4", "5", "6", "7", "8"}
-    assert set(skill_idx.keys()) == expected_sections, f"SKILL.md index keys mismatch: {skill_idx}"
-    assert skill_idx == routing_idx, f"SKILL.md vs model-routing.md index mismatch: {skill_idx} != {routing_idx}"
-
-    for sec, (start_ln, end_ln) in skill_idx.items():
-        assert 1 <= start_ln <= end_ln <= len(pt_lines), f"§{sec} range L{start_ln}-L{end_ln} out of bounds (total {len(pt_lines)})"
-        line_text = pt_lines[start_ln - 1]
-        if sec == "0":
-            assert "Board Reporting Protocol" in line_text or "§0" in line_text or "Reporting" in line_text, (
-                f"§0 L{start_ln} unexpected header: {line_text!r}"
-            )
-        else:
-            assert line_text.startswith(f"## {sec}") or line_text.startswith(f"## {sec}."), (
-                f"§{sec} L{start_ln} does not match section header: {line_text!r}"
-            )
+    # v3.0 replaced monolithic prompt-templates.md with modular references/workers/*.md
+    workers_dir = PLUGIN_ROOT / "skills" / "film-tv-narration" / "references" / "workers"
+    assert not (PLUGIN_ROOT / "skills" / "film-tv-narration" / "references" / "prompt-templates.md").exists()
+    files = {p.name for p in workers_dir.glob("*.md")}
+    assert "_worker_base.md" in files
+    assert len(files - {"_worker_base.md"}) == 9
 
 
 # =============================================================================
 # v2.14.0 Full Argparse & Behavioral Parity Tests
 # =============================================================================
-
-def _capture_wt_parser(monkeypatch) -> argparse.ArgumentParser:
-    wt_mod = _load_worker_tools_module()
-    captured: list[argparse.ArgumentParser] = []
-
-    class _StopParse(Exception):
-        pass
-
-    def _capture_parse(self, *args, **kwargs):
-        captured.append(self)
-        raise _StopParse()
-
-    monkeypatch.setattr(argparse.ArgumentParser, "parse_args", _capture_parse)
-    with pytest.raises(_StopParse):
-        wt_mod.main()
-    assert len(captured) == 1
-    return captured[0]
-
 
 def _parser_option_flags(parser: argparse.ArgumentParser) -> set[str]:
     flags: set[str] = set()
@@ -495,20 +428,20 @@ def _get_action_by_flag(parser: argparse.ArgumentParser, flag: str):
     return None
 
 
-def test_v214_shared_subcommands_argparse_parity(monkeypatch):
+def test_v214_shared_subcommands_argparse_parity():
     cli_parser = cli_mod.build_parser()
-    wt_parser = _capture_wt_parser(monkeypatch)
+    wt_parser = nc_cli.build_parser()
 
     cli_leaves = dict(_iter_leaf_subparsers(cli_parser))
     wt_leaves = dict(_iter_leaf_subparsers(wt_parser))
     shared = sorted(set(cli_leaves.keys()) & set(wt_leaves.keys()))
     assert len(shared) >= 16, f"Expected >=16 shared subcommands, found {len(shared)}: {shared}"
 
-    # Every worker_tools subcommand must exist in CLI
+    # Every narration_core subcommand must exist in CLI
     wt_only = sorted(set(wt_leaves.keys()) - set(cli_leaves.keys()))
-    assert wt_only == [], f"Subcommands in worker_tools but missing in CLI: {wt_only}"
+    assert wt_only == [], f"Subcommands in narration_core but missing in CLI: {wt_only}"
 
-    # Every option flag accepted by worker_tools on a shared subcommand must exist in CLI
+    # Every option flag accepted by narration_core on a shared subcommand must exist in CLI
     wt_extra_diffs: dict[str, list[str]] = {}
     cli_extra_diffs: dict[str, list[str]] = {}
     # Explicit narrow allowlist for CLI-only flags that rely on heavy non-stdlib engines (e.g. ffprobe/cv2/ffmpeg)
@@ -528,50 +461,59 @@ def test_v214_shared_subcommands_argparse_parity(monkeypatch):
         "check-shard": {"--exclude-ranges", "--voice-config", "--expected-cps", "--p10-safe-cps"},
         "split-episode": {"--exclude-ranges"},
         "run-state save": {"--videos-dir"},
+        "assemble-vf-report": {
+            "--auto-plan-recheck-dir",
+            "--extract",
+            "--pad",
+            "--interval",
+            "--video",
+            "--videos",
+            "--max-sheets-per-shard",
+            "--max-workers",
+            "--merge-gap",
+            "--round",
+            "--scene-cuts",
+            "--subtitles",
+        },
+        "series-profile": {"--upscale", "--no-upscale"},
     }
     for cmd in shared:
         cli_flags = _parser_option_flags(cli_leaves[cmd])
         wt_flags = _parser_option_flags(wt_leaves[cmd])
         only_in_wt = sorted(wt_flags - cli_flags)
-        only_in_cli = sorted((cli_flags - wt_flags) - allowed_cli_only.get(cmd, set()))
+        only_in_cli = sorted((cli_flags - wt_flags) - allowed_cli_only.get(cmd, set()) - {"--verbose"})
         if only_in_wt:
             wt_extra_diffs[cmd] = only_in_wt
         if only_in_cli:
             cli_extra_diffs[cmd] = only_in_cli
 
-    assert wt_extra_diffs == {}, f"Flags in worker_tools missing from CLI: {wt_extra_diffs}"
-    assert cli_extra_diffs == {}, f"Unintended CLI flags missing from worker_tools: {cli_extra_diffs}"
+    assert wt_extra_diffs == {}, f"Flags in narration_core missing from CLI: {wt_extra_diffs}"
+    assert cli_extra_diffs == {}, f"Unintended CLI flags missing from narration_core: {cli_extra_diffs}"
 
-    # Specific v2.14.0 flag semantics parity checks
+    # Specific flag semantics parity checks
     for label, leaves in (("cli", cli_leaves), ("wt", wt_leaves)):
-        # inspect-clips & slice-ids: --ids nargs="+"
         for sub in ("inspect-clips", "slice-ids"):
             act = _get_action_by_flag(leaves[sub], "--ids")
             assert act is not None and act.nargs == "+", f"{label} {sub} --ids must have nargs='+'"
 
-        # assemble-vf-report: --id-map / --id-remap action="append"
         act_map = _get_action_by_flag(leaves["assemble-vf-report"], "--id-map")
         assert act_map is not None and isinstance(act_map, argparse._AppendAction), (
             f"{label} assemble-vf-report --id-map must use action='append'"
         )
 
-        # query-cuts: --video-id defaults to None
         act_vid = _get_action_by_flag(leaves["query-cuts"], "--video-id")
         assert act_vid is not None and act_vid.default is None, (
             f"{label} query-cuts --video-id default must be None, got {act_vid.default if act_vid else 'missing'}"
         )
 
-        # split-episode: --min-coverage defaults to 0.50
         act_cov = _get_action_by_flag(leaves["split-episode"], "--min-coverage")
         assert act_cov is not None and act_cov.default == pytest.approx(0.50), (
             f"{label} split-episode --min-coverage default must be 0.50"
         )
 
-        # check-shard aliases: --narration-copy, --ost-ratio, --input, --shard
         for alias in ("--narration-copy", "--ost-ratio", "--input", "--shard"):
             assert _parser_has_flag(leaves["check-shard"], alias), f"{label} check-shard missing {alias}"
 
-        # run-state: --script-validated, --visual-verification, --allow-partial-videos
         for flag in ("--script-validated", "--visual-verification", "--allow-partial-videos"):
             assert _parser_has_flag(leaves["run-state"], flag), f"{label} run-state missing {flag}"
 
@@ -590,9 +532,8 @@ def test_v214_shared_subcommands_argparse_parity(monkeypatch):
     ],
 )
 def test_v214_spoken_equivalent_chars_tiered_parity(sample: str):
-    wt_mod = _load_worker_tools_module()
     sub_val = sub_mod.spoken_equivalent_chars(sample)
-    wt_val = wt_mod.spoken_equivalent_chars(sample)
+    wt_val = nc_sv.spoken_equivalent_chars(sample)
     assert sub_val == pytest.approx(wt_val, abs=1e-6), f"Mismatch on {sample!r}: sub={sub_val}, wt={wt_val}"
 
     # Verify #309 and #204 both exceed 1.50x p10 ratio under the tiered formula
@@ -667,7 +608,6 @@ def test_v214_split_episode_floor_and_lore_broll_parity(tmp_path: Path):
 
 
 def test_v214_parse_vf_markdown_rows_parity():
-    wt_mod = _load_worker_tools_module()
     md = (
         "### Round 1\n"
         "| Clip ID | Status (PASS/MISMATCH) | Observed Scene |\n"
@@ -683,7 +623,7 @@ def test_v214_parse_vf_markdown_rows_parity():
         "| still wrong | MISMATCH | 3 |\n"
     )
     cli_rows, _ = cli_mod._parse_vf_markdown_rows(md)
-    wt_rows, _ = wt_mod._parse_vf_markdown_rows(md)
+    wt_rows, _ = nc_vf.parse_vf_markdown_rows(md)
     assert cli_rows == wt_rows, f"cli={cli_rows}, wt={wt_rows}"
     assert set(cli_rows.keys()) == {1, 2, 3}
     assert cli_rows[1]["status"] == "PASS"

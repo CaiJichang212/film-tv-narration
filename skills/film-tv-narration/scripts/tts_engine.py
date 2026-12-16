@@ -24,6 +24,49 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, TypeVar
 from xml.sax.saxutils import escape as xml_escape, quoteattr as xml_quoteattr
 
+try:
+    from voice_profile import _redact_url_secrets, is_secret_key
+except ImportError:
+    _FALLBACK_SECRET_SUBSTR_RE = re.compile(
+        r"(?:key|secret|token|password|passwd|auth|apikey|credential)", re.IGNORECASE
+    )
+    _FALLBACK_SECRET_WORD_RE = re.compile(r"(?:^|[_\-.\s])(?:sk|ak)(?:$|[_\-.\s])", re.IGNORECASE)
+
+    def is_secret_key(key: str) -> bool:  # type: ignore[misc]
+        k = str(key or "").strip().lower()
+        if not k:
+            return False
+        return bool(_FALLBACK_SECRET_SUBSTR_RE.search(k) or _FALLBACK_SECRET_WORD_RE.search(k))
+
+    def _redact_url_secrets(text: str) -> str:  # type: ignore[misc]
+        if "://" not in text:
+            return text
+        try:
+            parsed = urllib.parse.urlsplit(text)
+        except ValueError:
+            return text
+        netloc = parsed.netloc
+        changed = False
+        if "@" in netloc:
+            userinfo, hostport = netloc.rsplit("@", 1)
+            netloc = f"***:***@{hostport}" if ":" in userinfo else f"***@{hostport}"
+            changed = True
+        query = parsed.query
+        if query:
+            pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
+            new_pairs = []
+            for qk, qv in pairs:
+                if is_secret_key(qk) and qv:
+                    new_pairs.append((qk, "***"))
+                    changed = True
+                else:
+                    new_pairs.append((qk, qv))
+            if changed:
+                query = urllib.parse.urlencode(new_pairs, safe="*")
+        if not changed:
+            return text
+        return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, query, parsed.fragment))
+
 _T = TypeVar("_T")
 _THREAD_LOCAL = threading.local()
 _ORIG_REQUESTS_POST: Any = None
@@ -33,8 +76,7 @@ _INTERNAL_OPTION_KEYS = frozenset({"api_key", "retries", "timeout", "env_file"})
 _NON_SYNTHESIS_CACHE_KEYS = frozenset(
     {"api_url", "timeout", "retries", "env_file", "speech_region", "appid"}
 )
-_CACHE_SECRET_SUBSTR_RE = re.compile(r"(?:key|secret|token|password|passwd|auth|apikey)", re.IGNORECASE)
-_CACHE_SECRET_WORD_RE = re.compile(r"(?:^|[_\-.])(?:sk|ak)(?:$|[_\-.])", re.IGNORECASE)
+_URL_IN_TEXT_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
 
 _ENGINE_VOICE_PREFIXES: Dict[str, str] = {
     "qwen3_tts": "qwen3:",
@@ -85,10 +127,60 @@ def _resolve_effective_speed(options: Dict[str, Any], rate: float) -> float:
 
 
 def _is_cache_secret_key(key: str) -> bool:
-    k = str(key or "").strip().lower()
-    if not k:
-        return False
-    return bool(_CACHE_SECRET_SUBSTR_RE.search(k) or _CACHE_SECRET_WORD_RE.search(k))
+    return is_secret_key(key)
+
+
+def _redact_urls_in_text(text: str) -> str:
+    if "://" not in text:
+        return text
+    return _URL_IN_TEXT_RE.sub(lambda m: _redact_url_secrets(m.group(0)), text)
+
+
+def _raise_for_status_redacted(resp: Any) -> None:
+    """Call resp.raise_for_status() and redact any URL credentials/query tokens from HTTPError."""
+    try:
+        resp.raise_for_status()
+    except Exception as exc:
+        raw_msg = str(exc)
+        redacted_msg = _redact_urls_in_text(raw_msg)
+        if redacted_msg != raw_msg:
+            req_mod = sys.modules.get("requests")
+            http_err_cls = getattr(req_mod, "HTTPError", None) if req_mod is not None else None
+            if http_err_cls is not None and isinstance(exc, http_err_cls):
+                raise http_err_cls(
+                    redacted_msg,
+                    response=getattr(exc, "response", None),
+                    request=getattr(exc, "request", None),
+                ) from None
+            raise type(exc)(redacted_msg) from None
+        raise
+
+
+def _validate_audio_response(resp: Any, engine_label: str) -> bytes:
+    """Reject JSON/HTML/text error bodies returned with HTTP 200 instead of writing bogus audio files."""
+    headers = getattr(resp, "headers", None) or {}
+    content_type = ""
+    if hasattr(headers, "get"):
+        content_type = str(headers.get("Content-Type") or headers.get("content-type") or "").strip().lower()
+    if content_type:
+        mime = content_type.split(";", 1)[0].strip()
+        if (
+            mime in {"application/json", "text/json", "text/html", "application/xhtml+xml", "text/plain", "application/xml", "text/xml"}
+            or mime.startswith("text/")
+        ):
+            snippet = ""
+            try:
+                raw_bytes = getattr(resp, "content", b"") or b""
+                snippet = _redact_urls_in_text(raw_bytes[:200].decode("utf-8", errors="replace").strip())
+            except Exception:
+                snippet = ""
+            raise _PermanentTTSError(
+                f"{engine_label} returned non-audio Content-Type '{mime}': {snippet}"
+            )
+    audio_bytes = getattr(resp, "content", b"") or b""
+    if not audio_bytes:
+        raise RuntimeError(f"{engine_label} returned empty audio response.")
+    return audio_bytes
 
 
 def compute_tts_cache_key(
@@ -335,7 +427,7 @@ def _synthesize_mimo_tts(text: str, voice_name: str, output_file: Path, options:
     base_url = str(options.get("api_url", "https://api.xiaomimimo.com/v1") or "https://api.xiaomimimo.com/v1").rstrip("/")
     endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
     model = str(options.get("model", "mimo-v2.5-tts") or "mimo-v2.5-tts")
-    timeout = int(options.get("timeout", 90) or 90)
+    timeout = _safe_timeout(options.get("timeout"), 90.0)
     style_instruction = str(options.get("style_instruction", "") or "").strip()
 
     ext = output_file.suffix.lstrip(".").lower()
@@ -360,7 +452,7 @@ def _synthesize_mimo_tts(text: str, voice_name: str, output_file: Path, options:
     }
 
     resp = _http_post(endpoint, headers=headers, json=payload, timeout=timeout)
-    resp.raise_for_status()
+    _raise_for_status_redacted(resp)
     data = resp.json()
     audio_b64 = (
         (data.get("choices") or [{}])[0]
@@ -425,7 +517,7 @@ def _synthesize_doubao_tts(
     if not api_key and not (appid and token):
         raise RuntimeError("Doubao TTS requires 'api_key' (or legacy 'appid' + 'token').")
 
-    url = "https://openspeech.bytedance.com/api/v1/tts"
+    url = str(options.get("api_url") or "https://openspeech.bytedance.com/api/v1/tts").strip()
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["x-api-key"] = api_key
@@ -454,7 +546,7 @@ def _synthesize_doubao_tts(
         },
     }
     resp = _http_post(url, headers=headers, json=payload, timeout=timeout)
-    resp.raise_for_status()
+    _raise_for_status_redacted(resp)
     data = resp.json()
     audio_b64 = data.get("data", "")
     if not audio_b64:
@@ -478,21 +570,26 @@ def _synthesize_qwen3_tts(text: str, voice_name: str, output_file: Path, options
     voice = _strip_voice_prefix("qwen3_tts", voice_name) or "Cherry"
     model = str(options.get("model_name", "qwen3-tts-flash") or "qwen3-tts-flash")
     timeout = _safe_timeout(options.get("timeout"), 60.0)
+    api_url = str(
+        options.get("api_url")
+        or "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
+    ).strip()
     resp = _http_post(
-        "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+        api_url,
         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
         json={"model": model, "input": {"text": text.strip(), "voice": voice}},
         timeout=timeout,
     )
-    resp.raise_for_status()
+    _raise_for_status_redacted(resp)
     data = resp.json()
     audio_url = data.get("output", {}).get("audio", {}).get("url", "")
     if not audio_url:
         raise RuntimeError(f"Qwen3 TTS did not return audio URL: {str(data)[:200]}")
     audio_resp = _http_get(audio_url, timeout=timeout)
-    audio_resp.raise_for_status()
+    _raise_for_status_redacted(audio_resp)
+    audio_bytes = _validate_audio_response(audio_resp, "Qwen3 TTS")
     output_file.parent.mkdir(parents=True, exist_ok=True)
-    output_file.write_bytes(audio_resp.content)
+    output_file.write_bytes(audio_bytes)
 
 
 def _synthesize_azure_speech(
@@ -526,9 +623,10 @@ def _synthesize_azure_speech(
         data=ssml.encode("utf-8"),
         timeout=timeout,
     )
-    resp.raise_for_status()
+    _raise_for_status_redacted(resp)
+    audio_bytes = _validate_audio_response(resp, "Azure Speech")
     output_file.parent.mkdir(parents=True, exist_ok=True)
-    output_file.write_bytes(resp.content)
+    output_file.write_bytes(audio_bytes)
 
 
 def _synthesize_soulvoice_tts(
@@ -558,14 +656,15 @@ def _synthesize_soulvoice_tts(
     if voice:
         payload["voice"] = voice
     for k, v in options.items():
-        if k in _INTERNAL_OPTION_KEYS or k in {"api_url", "speed"} or v == "" or v is None:
+        if k in _INTERNAL_OPTION_KEYS or k in {"api_url", "speed"} or is_secret_key(k) or v == "" or v is None:
             continue
         payload[k] = v
 
     resp = _http_post(api_url, headers=headers, json=payload, timeout=timeout)
-    resp.raise_for_status()
+    _raise_for_status_redacted(resp)
+    audio_bytes = _validate_audio_response(resp, "SoulVoice TTS")
     output_file.parent.mkdir(parents=True, exist_ok=True)
-    output_file.write_bytes(resp.content)
+    output_file.write_bytes(audio_bytes)
 
 
 def _synthesize_local_http_tts(
@@ -609,9 +708,10 @@ def _synthesize_local_http_tts(
             form_data["emotion"] = str(options["emotion"])
         with ref_path.open("rb") as fh:
             resp = _http_post(endpoint, data=form_data, files={"reference_audio": fh}, timeout=timeout)
-        resp.raise_for_status()
+        _raise_for_status_redacted(resp)
+        audio_bytes = _validate_audio_response(resp, engine_id)
         output_file.parent.mkdir(parents=True, exist_ok=True)
-        output_file.write_bytes(resp.content)
+        output_file.write_bytes(audio_bytes)
         return
 
     endpoint_url = api_url
@@ -626,15 +726,22 @@ def _synthesize_local_http_tts(
         "speed": effective_speed,
     }
     for k, v in options.items():
-        if k in _INTERNAL_OPTION_KEYS or k in {"api_url", "speed", "reference_audio"} or v == "" or v is None:
+        if (
+            k in _INTERNAL_OPTION_KEYS
+            or k in {"api_url", "speed", "reference_audio"}
+            or is_secret_key(k)
+            or v == ""
+            or v is None
+        ):
             continue
         payload[k] = v
     if ref_audio:
         payload["reference_audio"] = ref_audio
     resp = _http_post(endpoint_url, json=payload, timeout=timeout)
-    resp.raise_for_status()
+    _raise_for_status_redacted(resp)
+    audio_bytes = _validate_audio_response(resp, engine_id)
     output_file.parent.mkdir(parents=True, exist_ok=True)
-    output_file.write_bytes(resp.content)
+    output_file.write_bytes(audio_bytes)
 
 
 def build_atempo_filter_chain(rate: float) -> str:
