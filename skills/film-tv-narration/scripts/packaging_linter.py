@@ -536,6 +536,14 @@ def parse_packaging_markdown(md_text: str) -> Dict[str, Any]:
             if w.strip() and w.strip() not in {"无", "None", "N/A"}
         ]
 
+    def _split_md_table_row(raw_row: str) -> List[str]:
+        stripped = raw_row.strip()
+        if stripped.startswith("|"):
+            stripped = stripped[1:]
+        if stripped.endswith("|") and not stripped.endswith(r"\|"):
+            stripped = stripped[:-1]
+        return [cell.replace(r"\|", "|") for cell in re.split(r"(?<!\\)\|", stripped)]
+
     # Parse candidate rows from Markdown tables with title & cover columns
     candidates: List[Dict[str, str]] = []
     lines = text.splitlines()
@@ -545,7 +553,7 @@ def parse_packaging_markdown(md_text: str) -> Dict[str, Any]:
         if line.startswith("|") and line.endswith("|") and i + 1 < len(lines):
             sep = lines[i + 1].strip()
             if sep.startswith("|") and "---" in sep:
-                headers = [c.strip().lower() for c in line.strip("|").split("|")]
+                headers = [c.strip().lower() for c in _split_md_table_row(line)]
                 title_col = next((idx for idx, h in enumerate(headers) if "标题" in h or "title" in h), -1)
                 thumb_col = next(
                     (idx for idx, h in enumerate(headers) if "封面" in h or "thumb" in h or "cover" in h), -1
@@ -557,7 +565,7 @@ def parse_packaging_markdown(md_text: str) -> Dict[str, Any]:
                 if title_col >= 0:
                     j = i + 2
                     while j < len(lines) and lines[j].strip().startswith("|"):
-                        cells = [c.strip().strip("`*") for c in lines[j].strip().strip("|").split("|")]
+                        cells = [c.strip().strip("`*") for c in _split_md_table_row(lines[j])]
                         if len(cells) > title_col and cells[title_col]:
                             cand_title = cells[title_col]
                             cand_thumb = cells[thumb_col] if (0 <= thumb_col < len(cells)) else ""

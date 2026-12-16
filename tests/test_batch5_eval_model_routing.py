@@ -126,12 +126,12 @@ def test_b5_vf_shard_difficulty_classification_parity(tmp_path: Path):
 
 
 def test_b5_plan_recheck_shard_difficulty_routing(tmp_path: Path):
-    # Direct unit test of _classify_recheck_shard_difficulty across all triggers
+    # Direct unit test of _classify_recheck_shard_difficulty across v2.14.0 calibrated triggers
     res_std = cli_mod._classify_recheck_shard_difficulty(
         [{"name": "win_01", "clip_ids": [20], "interval": 1.5, "custom_window": False}],
         [{"adjustable_neighbors": []}],
     )
-    assert res_std["difficulty"] == "medium"
+    assert res_std["difficulty"] == "standard"
     assert res_std["recommended_thinking"] == "Medium"
     assert res_std["recommended_model"] == "Gemini 4 Neon (Medium)"
 
@@ -139,32 +139,31 @@ def test_b5_plan_recheck_shard_difficulty_routing(tmp_path: Path):
         [{"name": "win_02", "clip_ids": [25], "interval": 0.5, "custom_window": False}],
         [{"adjustable_neighbors": []}],
     )
-    assert res_dense["difficulty"] == "medium"
+    assert res_dense["difficulty"] == "standard"
     assert res_dense["recommended_thinking"] == "Medium"
     assert res_dense["recommended_model"] == "Gemini 4 Neon (Medium)"
     assert "dense_0.5s_window" not in res_dense["difficulty_reasons"]
 
+    # v2.14.0: Round 1 single custom window or 3-clip cluster without deficit stays Medium
     res_hook = cli_mod._classify_recheck_shard_difficulty(
         [{"name": "win_03", "clip_ids": [3], "interval": 1.0, "custom_window": True}],
         [{"adjustable_neighbors": []}],
     )
-    assert res_hook["difficulty"] == "high"
-    assert res_hook["recommended_model"] == "Gemini 4 Neon (High)"
-    assert "hook_or_custom_window" in res_hook["difficulty_reasons"]
+    assert res_hook["recommended_model"] == "Gemini 4 Neon (Medium)"
 
+    # v2.14.0: >=5 clips with footage_deficit_sec > 0 escalates to High
     res_cluster = cli_mod._classify_recheck_shard_difficulty(
-        [{"name": "win_04", "clip_ids": [40, 41, 42], "interval": 1.5, "custom_window": False}],
-        [{"adjustable_neighbors": []}],
+        [{"name": "win_04", "clip_ids": [40, 41, 42, 43, 44], "interval": 1.5, "custom_window": False}],
+        [{"adjustable_neighbors": [], "footage_deficit_sec": 2.0}],
     )
-    assert res_cluster["difficulty"] == "high"
+    assert res_cluster["difficulty"] == "hard"
     assert res_cluster["recommended_model"] == "Gemini 4 Neon (High)"
-    assert "multi_clip_cluster>=3" in res_cluster["difficulty_reasons"]
 
     res_neighbors = cli_mod._classify_recheck_shard_difficulty(
         [{"name": "win_05", "clip_ids": [55], "interval": 1.5, "custom_window": False}],
         [{"adjustable_neighbors": [{"_id": 54}, {"_id": 56}]}],
     )
-    assert res_neighbors["difficulty"] == "medium"
+    assert res_neighbors["difficulty"] == "standard"
     assert res_neighbors["recommended_thinking"] == "Medium"
     assert res_neighbors["recommended_model"] == "Gemini 4 Neon (Medium)"
     assert "coordinated_neighbor_shift" not in res_neighbors["difficulty_reasons"]
@@ -198,12 +197,8 @@ def test_b5_plan_recheck_shard_difficulty_routing(tmp_path: Path):
     res = json.loads(proc.stdout)
     assert res["shard_count"] == 2
     by_cid = {sh["clip_ids"][0]: sh for sh in res["shards"]}
-    assert by_cid[2]["recommended_model"] == "Gemini 4 Neon (High)"
+    assert by_cid[2]["recommended_model"] == "Gemini 4 Neon (Medium)"
     assert by_cid[30]["recommended_model"] == "Gemini 4 Neon (Medium)"
-
-    shard_hook = json.loads(Path(by_cid[2]["shard_json"]).read_text(encoding="utf-8"))
-    assert shard_hook["recommended_model"] == "Gemini 4 Neon (High)"
-    assert "hook_or_custom_window" in shard_hook["difficulty_reasons"]
 
 
 def test_b5_eval_model_routing_docs_consistency():

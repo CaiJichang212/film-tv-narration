@@ -13,6 +13,7 @@ import math
 import os
 import random
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -181,16 +182,110 @@ def _get_http_session() -> Any:
 
 def _http_post(url: str, **kwargs: Any) -> Any:
     req = _get_requests()
-    if req.post is not _ORIG_REQUESTS_POST:
+    if req.post is not _ORIG_REQUESTS_POST or getattr(req.post, "__module__", "") != "requests.api":
         return req.post(url, **kwargs)
     return _get_http_session().post(url, **kwargs)
 
 
 def _http_get(url: str, **kwargs: Any) -> Any:
     req = _get_requests()
-    if req.get is not _ORIG_REQUESTS_GET:
+    if req.get is not _ORIG_REQUESTS_GET or getattr(req.get, "__module__", "") != "requests.api":
         return req.get(url, **kwargs)
     return _get_http_session().get(url, **kwargs)
+
+
+def _is_dns_resolution_error(exc: BaseException) -> bool:
+    """Return True if exc (or any chained/wrapped cause) is a DNS resolution failure."""
+    markers = (
+        "nameresolutionerror",
+        "nodename nor servname",
+        "temporary failure in name resolution",
+        "failed to resolve",
+        "getaddrinfo failed",
+    )
+    seen: set[int] = set()
+    stack: List[BaseException] = [exc]
+    while stack:
+        cur = stack.pop()
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if isinstance(cur, socket.gaierror) or type(cur).__name__ == "NameResolutionError":
+            return True
+        msg_low = str(cur).lower()
+        if any(m in msg_low for m in markers):
+            return True
+        for nxt in (getattr(cur, "__cause__", None), getattr(cur, "__context__", None)):
+            if isinstance(nxt, BaseException):
+                stack.append(nxt)
+        for arg in getattr(cur, "args", ()):
+            if isinstance(arg, BaseException):
+                stack.append(arg)
+    return False
+
+
+def _resolve_tts_endpoint_host_port(
+    engine: str,
+    extra_options: Optional[Dict[str, Any]] = None,
+) -> tuple[str, int]:
+    """Resolve (host, port) for a TTS engine so preflight_tts_network can probe DNS fast."""
+    eng = str(engine or "").strip().lower()
+    opts = dict(extra_options or {})
+    url = ""
+    if eng in {"mimo_tts", "mimo-tts"}:
+        url = str(opts.get("api_url") or "https://api.xiaomimimo.com/v1").strip()
+    elif eng == "edge_tts":
+        return ("speech.platform.bing.com", 443)
+    elif eng == "doubaotts":
+        url = str(opts.get("api_url") or "https://openspeech.bytedance.com/api/v1/tts").strip()
+    elif eng == "qwen3_tts":
+        url = str(
+            opts.get("api_url")
+            or "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
+        ).strip()
+    elif eng == "azure_speech":
+        region = str(opts.get("speech_region") or "").strip()
+        if region:
+            return (f"{region}.tts.speech.microsoft.com", 443)
+        return ("", 0)
+    elif eng == "soulvoice":
+        url = str(opts.get("api_url") or "https://tts.scsmtech.cn/tts").strip()
+    elif eng in {"indextts", "indextts_macos", "indextts2", "omnivoice", "voxcpm_05b", "voxcpm_2b"}:
+        url = str(opts.get("api_url") or "").strip()
+    else:
+        url = str(opts.get("api_url") or "").strip()
+
+    if not url:
+        return ("", 0)
+    parsed = urllib.parse.urlsplit(url if "://" in url else f"https://{url}")
+    host = (parsed.hostname or "").strip()
+    if not host:
+        return ("", 0)
+    port = parsed.port or (80 if parsed.scheme == "http" else 443)
+    return (host, int(port))
+
+
+def preflight_tts_network(
+    engine: str,
+    extra_options: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Fast DNS preflight for cloud TTS endpoints before launching worker pools.
+
+    Raises `_PermanentTTSError` immediately on `socket.gaierror` so sandboxed runs fail in <0.2s
+    instead of retrying across multiple worker threads.
+    """
+    eng = str(engine or "").strip().lower()
+    host, port = _resolve_tts_endpoint_host_port(eng, extra_options)
+    if not host or host.lower() in {"localhost", "127.0.0.1", "::1"}:
+        return {"ok": True, "skipped": True, "engine": eng, "host": host, "port": port}
+    try:
+        socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise _PermanentTTSError(
+            f"SANDBOX_DNS_BLOCKED: TTS network preflight failed resolving {host}:{port} "
+            f"for engine '{eng}': {exc}"
+        ) from exc
+    return {"ok": True, "skipped": False, "engine": eng, "host": host, "port": port}
 
 
 def _retry_tts(
@@ -207,6 +302,8 @@ def _retry_tts(
         except (ValueError, FileNotFoundError, _PermanentTTSError):
             raise
         except Exception as exc:
+            if _is_dns_resolution_error(exc):
+                raise
             req_mod = sys.modules.get("requests")
             http_err_cls = getattr(req_mod, "HTTPError", None) if req_mod is not None else None
             if http_err_cls is not None and isinstance(exc, http_err_cls):

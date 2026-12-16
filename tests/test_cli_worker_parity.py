@@ -231,7 +231,10 @@ def test_v213_resolve_validation_cps_pair_485_and_default_1x(tmp_path: Path, mon
     wt_mod = _load_worker_tools_module()
     missing_cfg = tmp_path / "does_not_exist_voice_config.toml"
     monkeypatch.setattr(cli_mod, "DEFAULT_VOICE_CONFIG_PATH", missing_cfg, raising=False)
+    monkeypatch.setattr(cli_mod, "DEFAULT_PROFILE_PATH", missing_cfg, raising=False)
     monkeypatch.setattr(wt_mod, "DEFAULT_VOICE_CONFIG_PATH", missing_cfg, raising=False)
+    monkeypatch.setattr(wt_mod, "DEFAULT_PROFILE_PATH", missing_cfg, raising=False)
+    monkeypatch.setattr(wt_mod, "DEFAULT_VOICE_PROFILE_PATH", missing_cfg, raising=False)
     monkeypatch.chdir(tmp_path)
 
     # 1. At 1.2x explicit voice_rate, p10_safe_cps must be exact 4.85 (not 4.802)
@@ -452,3 +455,237 @@ def test_v213_prompt_templates_line_range_index_matches_actual_headers():
             assert line_text.startswith(f"## {sec}") or line_text.startswith(f"## {sec}."), (
                 f"§{sec} L{start_ln} does not match section header: {line_text!r}"
             )
+
+
+# =============================================================================
+# v2.14.0 Full Argparse & Behavioral Parity Tests
+# =============================================================================
+
+def _capture_wt_parser(monkeypatch) -> argparse.ArgumentParser:
+    wt_mod = _load_worker_tools_module()
+    captured: list[argparse.ArgumentParser] = []
+
+    class _StopParse(Exception):
+        pass
+
+    def _capture_parse(self, *args, **kwargs):
+        captured.append(self)
+        raise _StopParse()
+
+    monkeypatch.setattr(argparse.ArgumentParser, "parse_args", _capture_parse)
+    with pytest.raises(_StopParse):
+        wt_mod.main()
+    assert len(captured) == 1
+    return captured[0]
+
+
+def _parser_option_flags(parser: argparse.ArgumentParser) -> set[str]:
+    flags: set[str] = set()
+    for action in parser._actions:
+        for opt in (action.option_strings or []):
+            if opt not in ("-h", "--help"):
+                flags.add(opt)
+    return flags
+
+
+def _get_action_by_flag(parser: argparse.ArgumentParser, flag: str):
+    for action in parser._actions:
+        if flag in (action.option_strings or []):
+            return action
+    return None
+
+
+def test_v214_shared_subcommands_argparse_parity(monkeypatch):
+    cli_parser = cli_mod.build_parser()
+    wt_parser = _capture_wt_parser(monkeypatch)
+
+    cli_leaves = dict(_iter_leaf_subparsers(cli_parser))
+    wt_leaves = dict(_iter_leaf_subparsers(wt_parser))
+    shared = sorted(set(cli_leaves.keys()) & set(wt_leaves.keys()))
+    assert len(shared) >= 16, f"Expected >=16 shared subcommands, found {len(shared)}: {shared}"
+
+    # Every worker_tools subcommand must exist in CLI
+    wt_only = sorted(set(wt_leaves.keys()) - set(cli_leaves.keys()))
+    assert wt_only == [], f"Subcommands in worker_tools but missing in CLI: {wt_only}"
+
+    # Every option flag accepted by worker_tools on a shared subcommand must exist in CLI
+    wt_extra_diffs: dict[str, list[str]] = {}
+    cli_extra_diffs: dict[str, list[str]] = {}
+    # Explicit narrow allowlist for CLI-only flags that rely on heavy non-stdlib engines (e.g. ffprobe/cv2/ffmpeg)
+    allowed_cli_only: dict[str, set[str]] = {
+        "validate-script": {"--exclude-ranges", "--voice-config", "--expected-cps", "--p10-safe-cps"},
+        "merge-scripts": {
+            "--exclude-ranges",
+            "--voice-config",
+            "--expected-cps",
+            "--p10-safe-cps",
+            "--max-sheets-per-shard",
+            "--max-workers",
+            "--slice-output-dir",
+            "--soft-max-sheets",
+            "--verify-output-dir",
+        },
+        "check-shard": {"--exclude-ranges", "--voice-config", "--expected-cps", "--p10-safe-cps"},
+        "split-episode": {"--exclude-ranges"},
+        "run-state save": {"--videos-dir"},
+    }
+    for cmd in shared:
+        cli_flags = _parser_option_flags(cli_leaves[cmd])
+        wt_flags = _parser_option_flags(wt_leaves[cmd])
+        only_in_wt = sorted(wt_flags - cli_flags)
+        only_in_cli = sorted((cli_flags - wt_flags) - allowed_cli_only.get(cmd, set()))
+        if only_in_wt:
+            wt_extra_diffs[cmd] = only_in_wt
+        if only_in_cli:
+            cli_extra_diffs[cmd] = only_in_cli
+
+    assert wt_extra_diffs == {}, f"Flags in worker_tools missing from CLI: {wt_extra_diffs}"
+    assert cli_extra_diffs == {}, f"Unintended CLI flags missing from worker_tools: {cli_extra_diffs}"
+
+    # Specific v2.14.0 flag semantics parity checks
+    for label, leaves in (("cli", cli_leaves), ("wt", wt_leaves)):
+        # inspect-clips & slice-ids: --ids nargs="+"
+        for sub in ("inspect-clips", "slice-ids"):
+            act = _get_action_by_flag(leaves[sub], "--ids")
+            assert act is not None and act.nargs == "+", f"{label} {sub} --ids must have nargs='+'"
+
+        # assemble-vf-report: --id-map / --id-remap action="append"
+        act_map = _get_action_by_flag(leaves["assemble-vf-report"], "--id-map")
+        assert act_map is not None and isinstance(act_map, argparse._AppendAction), (
+            f"{label} assemble-vf-report --id-map must use action='append'"
+        )
+
+        # query-cuts: --video-id defaults to None
+        act_vid = _get_action_by_flag(leaves["query-cuts"], "--video-id")
+        assert act_vid is not None and act_vid.default is None, (
+            f"{label} query-cuts --video-id default must be None, got {act_vid.default if act_vid else 'missing'}"
+        )
+
+        # split-episode: --min-coverage defaults to 0.50
+        act_cov = _get_action_by_flag(leaves["split-episode"], "--min-coverage")
+        assert act_cov is not None and act_cov.default == pytest.approx(0.50), (
+            f"{label} split-episode --min-coverage default must be 0.50"
+        )
+
+        # check-shard aliases: --narration-copy, --ost-ratio, --input, --shard
+        for alias in ("--narration-copy", "--ost-ratio", "--input", "--shard"):
+            assert _parser_has_flag(leaves["check-shard"], alias), f"{label} check-shard missing {alias}"
+
+        # run-state: --script-validated, --visual-verification, --allow-partial-videos
+        for flag in ("--script-validated", "--visual-verification", "--allow-partial-videos"):
+            assert _parser_has_flag(leaves["run-state"], flag), f"{label} run-state missing {flag}"
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        # Exact freeze clips from v2.14.0 RCA (#309 and #204)
+        "从黑暗深处缓缓走出，伸出冰冷的枯手，抱走了婴儿。异鬼，真的存在。",
+        "夜里，她缩在囚坑里，一遍一遍低声念着名字：乔佛里、瑟曦、伊林·派恩、猎狗。",
+        "她猛地回头——身后空无一人……难道是幻觉？不！脚步声越来越近！",
+        "第一条规则：不准说话；第二条：不准回头；第三条：不准停下。",
+        "提利昂·兰尼斯特、艾莉亚·史塔克、琼恩·雪诺。",
+        "只有一次顿号：剑、盾。",
+        "单独顿号无冒号：苹果、香蕉。",
+    ],
+)
+def test_v214_spoken_equivalent_chars_tiered_parity(sample: str):
+    wt_mod = _load_worker_tools_module()
+    sub_val = sub_mod.spoken_equivalent_chars(sample)
+    wt_val = wt_mod.spoken_equivalent_chars(sample)
+    assert sub_val == pytest.approx(wt_val, abs=1e-6), f"Mismatch on {sample!r}: sub={sub_val}, wt={wt_val}"
+
+    # Verify #309 and #204 both exceed 1.50x p10 ratio under the tiered formula
+    if "异鬼，真的存在" in sample:
+        assert (sub_val / 4.85) / 4.84 > 1.50, f"#309 must exceed 1.50x p10 ratio, got {(sub_val / 4.85) / 4.84:.3f}"
+    if "伊林·派恩" in sample:
+        assert (sub_val / 4.85) / 6.00 > 1.50, f"#204 must exceed 1.50x p10 ratio, got {(sub_val / 4.85) / 6.00:.3f}"
+
+
+def test_v214_split_episode_floor_and_lore_broll_parity(tmp_path: Path):
+    # Build subtitles with distinct early/late proper nouns
+    subs_lines = ["# 视频 1: ep01.mp4\n"]
+    early = ["临冬城主厅", "北境守夜人", "长城绝境", "冰原狼幼崽"]
+    late = ["君临红堡", "铁王座大厅", "黑水河战船", "野火炼金室"]
+    for i, term in enumerate(early, 1):
+        t0 = i * 20
+        subs_lines.append(f"{i}\n00:{t0 // 60:02d}:{t0 % 60:02d},000 --> 00:{(t0 + 10) // 60:02d}:{(t0 + 10) % 60:02d},000\n{term}出现重要线索。\n")
+    for i, term in enumerate(late, 5):
+        t0 = 400 + (i - 4) * 20
+        subs_lines.append(f"{i}\n00:{t0 // 60:02d}:{t0 % 60:02d},000 --> 00:{(t0 + 10) // 60:02d}:{(t0 + 10) % 60:02d},000\n{term}爆发激烈冲突。\n")
+    sub_p = tmp_path / "subs.txt"
+    sub_p.write_text("\n".join(subs_lines), encoding="utf-8")
+
+    # Copy with a [LORE_BROLL] paragraph referencing unrelated/late lore + valid early/late paragraphs
+    copy_p = tmp_path / "copy_lore.txt"
+    copy_p.write_text(
+        "[LORE_BROLL] 三百年前坦格利安家族驾驭巨龙征服维斯特洛，铸造了铁王座与君临红堡的传奇。\n\n"
+        "画面来到临冬城主厅，北境守夜人汇报长城绝境发现冰原狼幼崽。\n\n"
+        "与此同时，君临红堡铁王座大厅下令黑水河战船与野火炼金室全面戒备。\n",
+        encoding="utf-8",
+    )
+
+    results = {}
+    for label, runner in (("cli", _run_cli), ("wt", _run_wt)):
+        out_dir = tmp_path / f"split_lore_{label}"
+        rc, res = runner(
+            "split-episode",
+            "--subtitles", str(sub_p),
+            "--copy", str(copy_p),
+            "--shards", "2",
+            "--output-dir", str(out_dir),
+            "--compact",
+            cwd=tmp_path,
+        )
+        assert rc == 0, f"{label} failed on [LORE_BROLL]: {res}"
+        assert res.get("status") != "error", f"{label} errored: {res}"
+        results[label] = res
+
+    assert len(results["cli"].get("shards", [])) == len(results["wt"].get("shards", [])) == 2
+
+    # Explicit --cut-points with low coverage must auto-downgrade to warning (not abort) in both
+    copy_drift = tmp_path / "copy_drift.txt"
+    copy_drift.write_text(
+        "开篇先看君临红堡铁王座大厅黑水河战船野火炼金室。\n\n"
+        "再回看临冬城主厅北境守夜人长城绝境冰原狼幼崽。\n",
+        encoding="utf-8",
+    )
+    for label, runner in (("cli", _run_cli), ("wt", _run_wt)):
+        out_dir = tmp_path / f"split_cutpts_{label}"
+        rc, res = runner(
+            "split-episode",
+            "--subtitles", str(sub_p),
+            "--copy", str(copy_drift),
+            "--shards", "2",
+            "--cut-points", "00:05:00",
+            "--output-dir", str(out_dir),
+            "--compact",
+            cwd=tmp_path,
+        )
+        assert rc == 0, f"{label} should downgrade drift to warning with --cut-points: {res}"
+        assert (out_dir / "copy_part1.txt").exists(), f"{label} must write copy_part1.txt when --cut-points given"
+
+
+def test_v214_parse_vf_markdown_rows_parity():
+    wt_mod = _load_worker_tools_module()
+    md = (
+        "### Round 1\n"
+        "| Clip ID | Status (PASS/MISMATCH) | Observed Scene |\n"
+        "| --- | --- | --- |\n"
+        "| 1 | PASS | ok scene |\n"
+        "| 2 | MISMATCH | wrong room |\n"
+        "\n"
+        "Some prose paragraph resetting col_map.\n"
+        "\n"
+        "| Note | Match | Clip |\n"
+        "| --- | --- | --- |\n"
+        "| fixed clip | PASS | 2 |\n"
+        "| still wrong | MISMATCH | 3 |\n"
+    )
+    cli_rows, _ = cli_mod._parse_vf_markdown_rows(md)
+    wt_rows, _ = wt_mod._parse_vf_markdown_rows(md)
+    assert cli_rows == wt_rows, f"cli={cli_rows}, wt={wt_rows}"
+    assert set(cli_rows.keys()) == {1, 2, 3}
+    assert cli_rows[1]["status"] == "PASS"
+    assert cli_rows[2]["status"] == "PASS"
+    assert cli_rows[3]["status"] == "MISMATCH"

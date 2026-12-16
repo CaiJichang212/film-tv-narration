@@ -10,7 +10,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/CaiJichang212/film-tv-narration/releases"><img src="https://img.shields.io/badge/Version-v2.13.0-blue?style=flat-square" alt="Version v2.13.0" /></a>
+    <a href="https://github.com/CaiJichang212/film-tv-narration/releases"><img src="https://img.shields.io/badge/Version-v2.14.0-blue?style=flat-square" alt="Version v2.14.0" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-orange?style=flat-square" alt="License: PolyForm Noncommercial 1.0.0" /></a>
     <a href="https://github.com/CaiJichang212/film-tv-narration/stargazers"><img src="https://img.shields.io/github/stars/CaiJichang212/film-tv-narration?style=flat-square&logo=github" alt="GitHub Stars" /></a>
     <a href="https://github.com/CaiJichang212/film-tv-narration/network/members"><img src="https://img.shields.io/github/forks/CaiJichang212/film-tv-narration?style=flat-square&logo=git" alt="GitHub Forks" /></a>
@@ -89,7 +89,7 @@ Antigravity `swarm` enforces fixed task-level routing, separating **Orchestratio
 <summary><strong>Click to expand: Gemini 4 Neon Adaptive Escalation Criteria</strong></summary>
 
 - **Stage 4B (`slice-verify`) auto-escalates to `High`** (standard shards default to `Medium`) when a shard has frequent flashbacks/non-monotonic jumps (`non_monotonic_jumps >= 3`) or dense short clips (`short_ost0_ratio >= 0.35` with `>= 5` clips under `2.5s`).
-- **Stage 4C (`plan-recheck`) auto-escalates to `High`** (standard shards default to `Medium`) when any window uses a cross-act `--custom-window` / Hook clip (`hook_or_custom_window`), `>= 3` clustered mismatches (`multi_clip_cluster>=3`), insufficient footage (`footage_deficit_sec > 0`), or Round 2+ retries.
+- **Stage 4C (`plan-recheck`) auto-escalates to `High`** (`>= 80%` of shards run on `Medium` by default) ONLY when a shard previously failed on `Medium` (Round 2+ retry) OR has `>= 5` clustered mismatches with `footage_deficit_sec > 0` in a dense cross-cut/flashback scene.
 - **Rate-Limit Safety**: On `429` or quota limits, workers gracefully fall back down the Gemini 4 cost-safe ladder (`Gemini 4 Neon (High)` → `Gemini 4 Neon (Medium)` → `Gemini 4 Hydrogen (High/Medium)`) without silently switching to Claude models or expensive tiers.
 
 </details>
@@ -187,7 +187,7 @@ film-narration test-tts --text "Voice preview test." --output /tmp/preview.mp3
 
 ```text
 narratoai-film-narration/
-├── plugin.json                         # Antigravity plugin manifest (v2.13.0)
+├── plugin.json                         # Antigravity plugin manifest (v2.14.0)
 ├── pyproject.toml & uv.lock            # Standalone Python 3.11+ dependencies
 ├── LICENSE                             # PolyForm Noncommercial License 1.0.0
 ├── bin/film-narration                  # Short-prefix CLI launcher
@@ -214,6 +214,7 @@ narratoai-film-narration/
 
 | Release | Key Milestones |
 | :--- | :--- |
+| **`v2.14`** | **End-to-End Speedups, Rebalanced Stage 4C Routing & Zero-Friction Workspace Guards**: Retired zero-ROI passive `monitor-*` workers in favor of Coordinator fixed wave deadlines (`batch_spawn_ts + 300s`) + cache-TTL-aligned `240s` `schedule` timers + disk-first `patch_*.json` harvest; rebalanced `plan-recheck` & `vf-fix-*` routing to `>=80%` `Gemini 4 Neon (Medium)` with `WRONG_SCENE`/`LORE` window expansion and timestamp-proportional sheet bisection; added Stage 0 workspace preflight guard, symlink-safe `<work_dir>/_prompt_templates.md` staging, auto-enabled `--auto-bottom-bar` on hardcoded subtitles (`--no-auto-bottom-bar` override), cached MLX Whisper (`whisper-base.en-mlx`/`whisper-large-v3-turbo`) + censored `.ass` DP alignment, default CP2 session split + mandatory CP3 `run-state save`, tiered pause-weight CPS anti-freeze validation, secret-free TTS cache keys, and cloud-TTS DNS preflight fail-fast. |
 | **`v2.13`** | **End-to-End Reliability Hardening, Anti-Deadlock Swarm & Multi-Episode Parity**: Upgraded to the Strict 2-Turn Worker Barrier (`[shard-done]` alone → `read_board(limit=100)` counting `[shard-done]`/`[blocker]`), numbered batch monitors (`monitor-s1/s4a/s4b/s4c`), and `schedule`-backed watchdogs; unified `spoken_equivalent_chars` & `voice_rate` parity across CLI/`_worker_tools.py`/`media_engine.py`; hardened TTS secret redaction, atomic TOML writes, non-MiMo backends (SoulVoice/Qwen3/Doubao/Azure/local cloning), and cache identity; closed multi-episode `stage1-prep`/`plan-recheck --videos`/fuzzy subtitle pairing/`mlx` ASR/`check-patch` `replace_with` gaps, and synced `packaging_linter.py` plus authoritative `prompt-templates.md` line-range tables. |
 | **`v2.12`** | **Zero-Churn Swarm Convergence & Hard Render-QA Gate**: Introduced the two-phase `swarm_wait` iron rule, Last-Sibling Monotonic `seq` Barrier (`[shard-done]` → single `@coordinator [batch-done]`), batch-scoped `monitor` lifecycle (keeping Phase B `< 18` turns with prominent `phase_b_handoff.md` handoff at CP2 when `> 120` clips or `> 80k` context), and `vf-fix` watchdog; codified `render-qa: FAIL` as a mandatory re-render gate auto-switching to `--auto-bottom-bar` (92% top-anchored + proportional `8%` black bottom bar [`86px@1080p`], ~30s re-render via `.tts_cache`); unblocked silent post-dialogue climax timestamps, added `broll_catalog.json` worldbuilding lookup, `[COPY_HALLUCINATION]` anti-loop tag, and strict `vf-fix` sandbox tool allowlist. |
 | **`v2.11`** | **Cost-Optimized 1-Tier Claude Routing Downgrade**: Downgraded all `Claude Sonnet 5.5` thinking tiers by 1 level (`High → Medium`, `Medium → Low`, and former `Low` baseline/Round-1 confirmation workers to `Gemini 4 Neon (Medium)`). `slice-verify` and `plan-recheck` now default to `Low` and auto-escalate hard shards to `Medium`, preserving Cross-Model Judge accuracy while cutting Claude token quota usage. |

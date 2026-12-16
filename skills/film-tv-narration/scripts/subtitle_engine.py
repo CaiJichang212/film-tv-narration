@@ -34,7 +34,7 @@ SRT_RANGE_RE = re.compile(
 VIDEO_HEADER_RE = re.compile(r"^#\s*视频\s*(?P<video_id>\d+)(?:\s*[:：]\s*(?P<video_name>.+?))?\s*$")
 
 NARRATION_CHARS_PER_SECOND = 4.6
-EXPECTED_CPS_AT_DEFAULT_RATE = 5.65
+EXPECTED_CPS_AT_DEFAULT_RATE = 5.95
 P10_SAFE_CPS_AT_DEFAULT_RATE = 4.85
 DEFAULT_VALIDATION_VOICE_RATE = 1.2
 NARRATION_DURATION_TOLERANCE_SECONDS = 0.5
@@ -42,7 +42,7 @@ PACING_FREEZE_RATIO_LIMIT = 1.55
 PACING_P10_FREEZE_RATIO_LIMIT = 1.50
 PACING_WARN_RATIO_LIMIT = 1.30
 OVERLONG_SOURCE_TRIM_RATIO = 1.35
-OVERLONG_SOURCE_TRIM_MIN_SEC = 6.0
+OVERLONG_SOURCE_TRIM_MIN_SEC = 4.0
 PUBLIC_SCRIPT_FIELDS = ["_id", "video_id", "video_name", "timestamp", "picture", "narration", "OST"]
 _HTML_TAG_RE = re.compile(r"</?[a-zA-Z][^>]*>")
 _VTT_TIMESTAMP_TAG_RE = re.compile(r"<(?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{3}>")
@@ -712,8 +712,11 @@ def _coerce_positive_int(value: Any) -> Optional[int]:
 
 
 _INTERNAL_PAUSE_PUNCT_RE = re.compile(r"(?:…+|—+|[，。！？；：、,!?;:])")
+_INTERNAL_STRONG_PAUSE_RE = re.compile(r"(?:…+|—+|[。！？!?])")
+_INTERNAL_MEDIUM_PAUSE_RE = re.compile(r"[：；、:;]")
+_INTERNAL_SOFT_PAUSE_RE = re.compile(r"[，,]")
 _TRAILING_PUNCT_STRIP = "，。！？；：、—…,.!?;: \t\r\n"
-_QUOTE_BRACKET_CHARS = "“”\"'‘’()（）[]【】《》<>·~-"
+_QUOTE_BRACKET_CHARS = "“”\"'‘’()（）[]【】《》<>~-"
 _SPOKEN_TOKEN_RE = re.compile(
     r"(?P<pct>\d+(?:\.\d+)?%)"
     r"|(?P<year>(?:1[89]|20)\d{2})(?=\s*年)"
@@ -783,9 +786,13 @@ def spoken_equivalent_chars(text: str) -> float:
     """Compute spoken-equivalent Chinese character count for TTS duration & pacing estimation.
 
     - Expands multi-digit numbers/years (1800-2099)/leading-zero codes/percentages/>=10^8 亿 to spoken Chinese syllables.
-    - Weights non-quote/non-bracket symbols at 0.5 equivalent chars.
-    - Weights internal Chinese/ASCII pause punctuation (，。！？；：、—… / ,!?;:) at 1.8
-      equivalent chars each (1.0 base char + 0.8 pause weight) plus 1.0 for trailing punctuation.
+    - Weights foreign-name middle-dot ``·`` at 0.8 and other non-quote/non-bracket symbols at 0.5 equivalent chars.
+    - Weights internal pause punctuation with a 3-tier acoustic pause model:
+      * Strong stops (``……``/``…+``, ``——``/``—+``, ``。！？!?``): 3.2 eq chars.
+      * Medium/enumeration stops (``：；、:;``): 2.6 eq chars, plus ``0.8 * (n_dun + 1)`` when
+        ``n_dun >= 2`` or (``n_dun >= 1`` and ``:``/``：`` in internal body).
+      * Soft commas (``，,``): 1.8 eq chars.
+      * Trailing punctuation: 1.0 eq char.
     """
     raw = str(text or "").strip()
     if not raw:
@@ -810,14 +817,32 @@ def spoken_equivalent_chars(text: str) -> float:
         elif m.group("cjk"):
             spoken_units += 1.0
         elif m.group("other"):
-            if m.group("other") not in _QUOTE_BRACKET_CHARS:
+            ch = m.group("other")
+            if ch == "·":
+                spoken_units += 0.8
+            elif ch not in _QUOTE_BRACKET_CHARS:
                 spoken_units += 0.5
 
-    # Weight internal pause clusters at 1.8 (1.0 base char + 0.8 pause) and trailing punctuation at 1.0
+    # Tiered acoustic pause weights for internal punctuation + 1.0 for trailing punctuation
     body_for_pauses = raw.rstrip(_TRAILING_PUNCT_STRIP)
-    internal_pauses = len(_INTERNAL_PAUSE_PUNCT_RE.findall(body_for_pauses))
+    strong_pauses = len(_INTERNAL_STRONG_PAUSE_RE.findall(body_for_pauses))
+    medium_pauses = len(_INTERNAL_MEDIUM_PAUSE_RE.findall(body_for_pauses))
+    soft_pauses = len(_INTERNAL_SOFT_PAUSE_RE.findall(body_for_pauses))
+    n_dun = body_for_pauses.count("、")
+    enum_bonus = (
+        0.8 * (n_dun + 1)
+        if (n_dun >= 2 or (n_dun >= 1 and (":" in body_for_pauses or "：" in body_for_pauses)))
+        else 0.0
+    )
     trailing_punct = 1.0 if len(body_for_pauses) < len(raw) else 0.0
-    total = spoken_units + internal_pauses * 1.8 + trailing_punct
+    total = (
+        spoken_units
+        + strong_pauses * 3.2
+        + medium_pauses * 2.6
+        + enum_bonus
+        + soft_pauses * 1.8
+        + trailing_punct
+    )
     return round(max(total, float(spoken_units)), 3)
 
 
@@ -1417,6 +1442,656 @@ def _extract_temp_audio_16k(src: Path, *, timeout: int = 300) -> Tuple[Path, Opt
     return wav_path, tmp_dir
 
 
+def _hf_hub_cache_roots() -> List[Path]:
+    """Return ordered HuggingFace Hub cache directories to scan for local MLX Whisper repos."""
+    roots: List[Path] = []
+    seen: set[str] = set()
+    candidates: List[Optional[Path]] = []
+    env_hub = os.environ.get("HUGGINGFACE_HUB_CACHE", "").strip()
+    if env_hub:
+        candidates.append(Path(env_hub).expanduser())
+    env_home = os.environ.get("HF_HOME", "").strip()
+    if env_home:
+        candidates.append(Path(env_home).expanduser() / "hub")
+    candidates.append(Path.home() / ".cache" / "huggingface" / "hub")
+    for p in candidates:
+        if p is None:
+            continue
+        key = str(p)
+        if key not in seen:
+            seen.add(key)
+            roots.append(p)
+    return roots
+
+
+def _scan_cached_mlx_whisper_repos() -> Dict[str, Path]:
+    """Map cached HF repo IDs (e.g. 'mlx-community/whisper-base.en-mlx') to their local cache dirs."""
+    found: Dict[str, Path] = {}
+    for root in _hf_hub_cache_roots():
+        if not root.is_dir():
+            continue
+        try:
+            entries = sorted(root.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.is_dir() or not entry.name.startswith("models--mlx-community--whisper-"):
+                continue
+            parts = entry.name.split("--", 2)
+            if len(parts) == 3 and parts[0] == "models":
+                repo_id = f"{parts[1]}/{parts[2]}"
+                found.setdefault(repo_id, entry)
+    return found
+
+
+def resolve_cached_mlx_whisper_repo(
+    model_name: Optional[str] = None,
+    language: Optional[str] = None,
+) -> str:
+    """Resolve an MLX Whisper HF repo ID, preferring locally cached HuggingFace snapshots.
+
+    - English (`language="en"` or `model_name="base.en"`) defaults to `mlx-community/whisper-base.en-mlx`.
+    - Chinese/multilingual (`language in ("zh", "yue", "multi")`, `model_name="large-v3-turbo"`, or
+      unspecified non-English) defaults to `whisper-large-v3-turbo`, probing local HF cache for both
+      `models--mlx-community--whisper-large-v3-turbo` and `models--mlx-community--whisper-large-v3-turbo-mlx`
+      before falling back to `mlx-community/whisper-large-v3-turbo`.
+    """
+    raw_model = str(model_name or "").strip()
+    if raw_model.lower() == "mimo-v2.5-asr":
+        raw_model = ""
+    raw_lang = str(language or "").strip().lower()
+
+    if raw_model:
+        local_candidate = Path(raw_model).expanduser()
+        if local_candidate.exists():
+            return str(local_candidate.resolve())
+
+    cache_roots = _hf_hub_cache_roots()
+
+    def _pick_from_candidates(candidates: Sequence[str], fallback: str) -> str:
+        for root in cache_roots:
+            if not root.is_dir():
+                continue
+            for repo_id in candidates:
+                cache_dir_name = f"models--{repo_id.replace('/', '--')}"
+                if (root / cache_dir_name).is_dir():
+                    return repo_id
+        return fallback
+
+    if raw_model:
+        ml = raw_model.lower()
+        if "/" in raw_model:
+            alt = raw_model[:-4] if ml.endswith("-mlx") else f"{raw_model}-mlx"
+            return _pick_from_candidates([raw_model, alt], raw_model)
+        short = ml[len("whisper-") :] if ml.startswith("whisper-") else ml
+        if short in {"base.en", "base.en-mlx", "en"}:
+            return _pick_from_candidates(
+                ["mlx-community/whisper-base.en-mlx", "mlx-community/whisper-base.en"],
+                "mlx-community/whisper-base.en-mlx",
+            )
+        if short in {"large-v3-turbo", "large-v3-turbo-mlx"}:
+            return _pick_from_candidates(
+                ["mlx-community/whisper-large-v3-turbo", "mlx-community/whisper-large-v3-turbo-mlx"],
+                "mlx-community/whisper-large-v3-turbo",
+            )
+        if short.endswith("-mlx"):
+            base_short = short[:-4]
+            return _pick_from_candidates(
+                [f"mlx-community/whisper-{short}", f"mlx-community/whisper-{base_short}"],
+                f"mlx-community/whisper-{short}",
+            )
+        return _pick_from_candidates(
+            [f"mlx-community/whisper-{short}-mlx", f"mlx-community/whisper-{short}"],
+            f"mlx-community/whisper-{short}-mlx",
+        )
+
+    if raw_lang in {"en", "en-us", "en-gb", "english"}:
+        return _pick_from_candidates(
+            ["mlx-community/whisper-base.en-mlx", "mlx-community/whisper-base.en"],
+            "mlx-community/whisper-base.en-mlx",
+        )
+
+    return _pick_from_candidates(
+        ["mlx-community/whisper-large-v3-turbo", "mlx-community/whisper-large-v3-turbo-mlx"],
+        "mlx-community/whisper-large-v3-turbo",
+    )
+
+
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+_LATIN_CHAR_RE = re.compile(r"[A-Za-z]")
+_EN_TOKEN_RE = re.compile(r"[a-z0-9']+")
+
+
+def parse_bilingual_ass_cues(
+    ass_text_or_path: str | Path,
+    *,
+    strip_tags: bool = True,
+) -> List[Dict[str, Any]]:
+    """Parse ASS/SSA content or file path while preserving separate `zh_text` and `en_text` across `\\N`/`\\n`."""
+    content = ""
+    if isinstance(ass_text_or_path, Path):
+        content = read_subtitle_text(ass_text_or_path)
+    else:
+        raw_str = str(ass_text_or_path or "")
+        if raw_str and "\n" not in raw_str and "\r" not in raw_str:
+            cand_path = Path(raw_str).expanduser()
+            if cand_path.is_file():
+                content = read_subtitle_text(cand_path)
+            else:
+                content = raw_str
+        else:
+            content = raw_str
+
+    in_events = False
+    field_names: List[str] = [
+        "layer",
+        "start",
+        "end",
+        "style",
+        "name",
+        "marginl",
+        "marginr",
+        "marginv",
+        "effect",
+        "text",
+    ]
+    parsed: List[Tuple[int, int, int, str, str, str]] = []
+
+    for order_idx, raw_line in enumerate(content.splitlines()):
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_events = line.lower() == "[events]"
+            continue
+        if not in_events and not line.lower().startswith("dialogue:"):
+            continue
+        if line.lower().startswith("format:"):
+            cols = [c.strip().lower() for c in line.split(":", 1)[1].split(",") if c.strip()]
+            if cols:
+                field_names = cols
+            continue
+        if not line.lower().startswith("dialogue:"):
+            continue
+
+        body = line.split(":", 1)[1].lstrip()
+        max_splits = max(1, len(field_names) - 1)
+        parts = body.split(",", max_splits)
+        if len(parts) < len(field_names):
+            continue
+        row = {field_names[i]: parts[i].strip() for i in range(len(field_names))}
+        start_ms = _ass_timestamp_to_ms(row.get("start", ""))
+        end_ms = _ass_timestamp_to_ms(row.get("end", ""))
+        if start_ms is None or end_ms is None or end_ms <= start_ms:
+            continue
+
+        raw_text = _ASS_DRAWING_RE.sub("", row.get("text", ""))
+        raw_segments = re.split(r"\\[Nn]", raw_text)
+        clean_lines: List[str] = []
+        for seg in raw_segments:
+            seg_clean = seg.replace("\\h", " ")
+            if strip_tags:
+                seg_clean = strip_subtitle_markup(seg_clean)
+            seg_clean = re.sub(r"\s+", " ", seg_clean).strip()
+            if seg_clean:
+                clean_lines.append(seg_clean)
+        if not clean_lines:
+            continue
+
+        zh_parts: List[str] = []
+        en_parts: List[str] = []
+        other_parts: List[str] = []
+        for seg_line in clean_lines:
+            has_cjk = bool(_CJK_CHAR_RE.search(seg_line))
+            has_latin = bool(_LATIN_CHAR_RE.search(seg_line))
+            if has_cjk:
+                zh_parts.append(seg_line)
+            elif has_latin:
+                en_parts.append(seg_line)
+            else:
+                other_parts.append(seg_line)
+
+        if not zh_parts and not en_parts and other_parts:
+            zh_parts = list(other_parts)
+        elif other_parts:
+            if zh_parts:
+                zh_parts.extend(other_parts)
+            else:
+                en_parts.extend(other_parts)
+
+        zh_text = " ".join(zh_parts).strip()
+        en_text = " ".join(en_parts).strip()
+        style_name = row.get("style", "")
+        parsed.append((start_ms, end_ms, order_idx, zh_text, en_text, style_name))
+
+    parsed.sort(key=lambda item: (item[0], item[1], item[2]))
+    cues: List[Dict[str, Any]] = []
+    seen_keys: set[Tuple[int, int, str, str]] = set()
+    for start_ms, end_ms, _ord, zh_text, en_text, style_name in parsed:
+        key = (start_ms, end_ms, zh_text, en_text)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        combined = f"{zh_text}\n{en_text}".strip() if (zh_text and en_text) else (zh_text or en_text)
+        cues.append(
+            {
+                "index": len(cues) + 1,
+                "start_ms": start_ms,
+                "end_ms": end_ms,
+                "start_sec": round(start_ms / 1000.0, 3),
+                "end_sec": round(end_ms / 1000.0, 3),
+                "zh_text": zh_text,
+                "en_text": en_text,
+                "text": combined,
+                "style": style_name,
+            }
+        )
+    return cues
+
+
+def _normalize_alignment_text(text: str, language: str = "en") -> str:
+    raw = str(text or "").strip().lower()
+    if not raw:
+        return ""
+    if language.lower().startswith("en"):
+        # Normalize common English contractions and strip punctuation
+        raw = raw.replace("’", "'").replace("`", "'")
+        tokens = _EN_TOKEN_RE.findall(raw)
+        return " ".join(t.strip("'") for t in tokens if t.strip("'"))
+    # CJK / multilingual: strip whitespace and punctuation
+    return re.sub(r"[\s\W_]+", "", raw, flags=re.UNICODE)
+
+
+def _lexical_similarity(a: str, b: str, language: str = "en") -> float:
+    na = _normalize_alignment_text(a, language=language)
+    nb = _normalize_alignment_text(b, language=language)
+    if not na or not nb:
+        return 0.0
+    if na == nb:
+        return 1.0
+    if language.lower().startswith("en"):
+        wa = na.split()
+        wb = nb.split()
+        if not wa or not wb:
+            return 0.0
+        sa = set(wa)
+        sb = set(wb)
+        word_dice = (2.0 * len(sa & sb)) / float(len(sa) + len(sb))
+        # Character bigram Dice catches minor ASR spelling/name drift
+        ca = na.replace(" ", "")
+        cb = nb.replace(" ", "")
+        if len(ca) >= 2 and len(cb) >= 2:
+            ba = {ca[i : i + 2] for i in range(len(ca) - 1)}
+            bb = {cb[i : i + 2] for i in range(len(cb) - 1)}
+            bg_dice = (2.0 * len(ba & bb)) / float(len(ba) + len(bb))
+        else:
+            bg_dice = word_dice
+        return 0.70 * word_dice + 0.30 * bg_dice
+
+    # CJK character unigram + bigram Dice
+    ua = set(na)
+    ub = set(nb)
+    uni_dice = (2.0 * len(ua & ub)) / float(len(ua) + len(ub))
+    if len(na) >= 2 and len(nb) >= 2:
+        ba = {na[i : i + 2] for i in range(len(na) - 1)}
+        bb = {nb[i : i + 2] for i in range(len(nb) - 1)}
+        bg_dice = (2.0 * len(ba & bb)) / float(len(ba) + len(bb))
+        return 0.45 * uni_dice + 0.55 * bg_dice
+    return uni_dice
+
+
+def _coerce_segment_ms(seg: Dict[str, Any], key_sec: str, key_ms: str) -> int:
+    if key_ms in seg and seg[key_ms] is not None:
+        return max(0, int(round(float(seg[key_ms]))))
+    if key_sec in seg and seg[key_sec] is not None:
+        return max(0, int(round(float(seg[key_sec]) * 1000.0)))
+    return 0
+
+
+def align_bilingual_subtitles_with_asr(
+    ass_cues: Sequence[Dict[str, Any]],
+    asr_segments: Sequence[Dict[str, Any]],
+    *,
+    language: str = "en",
+    min_match_score: float = 0.35,
+    anchor_score_threshold: float = 0.55,
+    max_asr_count_ratio: float = 1.30,
+    max_blank_gap_sec: float = 120.0,
+    min_unique_ratio: float = 0.70,
+    min_coverage_pct: float = 80.0,
+    enforce_gates: bool = True,
+) -> Dict[str, Any]:
+    """Align bilingual ASS cues to ASR segments via monotonic Needleman-Wunsch DP with ASR quality gates.
+
+    Quality gates (pre-DP):
+    - `asr_count <= max_asr_count_ratio * len(ass_cues)` (default `1.30`)
+    - `max_blank_gap_sec <= 120.0`
+    - `unique_line_ratio >= 0.70`
+
+    Post-DP gate:
+    - `coverage_pct >= 80.0%` (drops deleted censored cues inside deletion gaps; interpolates isolated
+      1-2 cue misses between high-confidence anchors when local timing agrees).
+    """
+    lang = str(language or "en").strip().lower()
+    norm_ass: List[Dict[str, Any]] = []
+    for idx, cue in enumerate(ass_cues):
+        s_ms = _coerce_segment_ms(cue, "start_sec", "start_ms")
+        e_ms = _coerce_segment_ms(cue, "end_sec", "end_ms")
+        if e_ms <= s_ms:
+            e_ms = s_ms + 500
+        zh_t = str(cue.get("zh_text") or "").strip()
+        en_t = str(cue.get("en_text") or "").strip()
+        full_t = str(cue.get("text") or "").strip()
+        if lang.startswith("en"):
+            match_t = en_t or full_t or zh_t
+        else:
+            match_t = zh_t or full_t or en_t
+        norm_ass.append(
+            {
+                "orig_idx": idx,
+                "start_ms": s_ms,
+                "end_ms": e_ms,
+                "zh_text": zh_t,
+                "en_text": en_t,
+                "text": full_t or (f"{zh_t}\n{en_t}".strip() if (zh_t and en_t) else (zh_t or en_t)),
+                "match_text": match_t,
+            }
+        )
+
+    norm_asr: List[Dict[str, Any]] = []
+    for seg in asr_segments:
+        text = str(seg.get("text") or "").strip()
+        if not text:
+            continue
+        s_ms = _coerce_segment_ms(seg, "start", "start_ms")
+        e_ms = _coerce_segment_ms(seg, "end", "end_ms")
+        if e_ms <= s_ms:
+            e_ms = s_ms + 300
+        norm_asr.append({"start_ms": s_ms, "end_ms": e_ms, "text": text})
+    norm_asr.sort(key=lambda item: (item["start_ms"], item["end_ms"]))
+
+    ass_count = len(norm_ass)
+    asr_count = len(norm_asr)
+    asr_count_ratio = round(asr_count / float(max(1, ass_count)), 4)
+
+    obs_max_blank_gap_sec = 0.0
+    for k in range(1, len(norm_asr)):
+        gap_s = max(0.0, (norm_asr[k]["start_ms"] - norm_asr[k - 1]["end_ms"]) / 1000.0)
+        if gap_s > obs_max_blank_gap_sec:
+            obs_max_blank_gap_sec = gap_s
+    obs_max_blank_gap_sec = round(obs_max_blank_gap_sec, 3)
+
+    norm_asr_lines = [_normalize_alignment_text(s["text"], language=lang) for s in norm_asr]
+    non_empty_lines = [t for t in norm_asr_lines if t]
+    unique_line_ratio = round(
+        len(set(non_empty_lines)) / float(max(1, len(non_empty_lines))),
+        4,
+    ) if non_empty_lines else 0.0
+
+    asr_gate_failures: List[str] = []
+    if ass_count == 0:
+        asr_gate_failures.append("empty_ass_cues")
+    if asr_count == 0:
+        asr_gate_failures.append("empty_asr_segments")
+    if ass_count > 0 and asr_count > max_asr_count_ratio * ass_count:
+        asr_gate_failures.append(
+            f"asr_count_explosion: {asr_count} > {max_asr_count_ratio:.2f} * {ass_count}"
+        )
+    if obs_max_blank_gap_sec > max_blank_gap_sec:
+        asr_gate_failures.append(
+            f"asr_blank_gap_exceeded: {obs_max_blank_gap_sec:.1f}s > {max_blank_gap_sec:.1f}s"
+        )
+    if asr_count > 0 and unique_line_ratio < min_unique_ratio:
+        asr_gate_failures.append(
+            f"asr_low_unique_ratio: {unique_line_ratio:.3f} < {min_unique_ratio:.2f}"
+        )
+
+    if enforce_gates and asr_gate_failures:
+        return {
+            "status": "asr_gate_failed",
+            "passed": False,
+            "ass_count": ass_count,
+            "asr_count": asr_count,
+            "asr_count_ratio": asr_count_ratio,
+            "max_blank_gap_sec": obs_max_blank_gap_sec,
+            "unique_line_ratio": unique_line_ratio,
+            "matched_count": 0,
+            "direct_matched_count": 0,
+            "interpolated_count": 0,
+            "dropped_censored_count": ass_count,
+            "coverage_pct": 0.0,
+            "max_anchor_gap_sec": 0.0,
+            "estimated_effective_fps_ratio": 1.0,
+            "asr_gate_failures": asr_gate_failures,
+            "post_dp_gate_failures": [],
+            "aligned_cues": [],
+            "srt_text": "",
+        }
+
+    # Monotonic banded Needleman-Wunsch DP supporting 1:1, 1:2, 2:1, ASS-delete (censored), ASR-skip
+    m = ass_count
+    n = asr_count
+    band = max(80, abs(m - n) + 60)
+    neg_inf = -1e12
+    gap_ass_del = -0.05
+    gap_asr_skip = -0.05
+    mismatch_pen = -0.15
+
+    # Sparse DP table keyed by (i, j) within band for memory & speed
+    dp: Dict[Tuple[int, int], float] = {(0, 0): 0.0}
+    back: Dict[Tuple[int, int], Tuple[int, int, str, float]] = {}
+
+    for i in range(1, m + 1):
+        if i <= band:
+            dp[(i, 0)] = i * gap_ass_del
+            back[(i, 0)] = (i - 1, 0, "del_ass", 0.0)
+    for j in range(1, n + 1):
+        if j <= band:
+            dp[(0, j)] = j * gap_asr_skip
+            back[(0, j)] = (0, j - 1, "skip_asr", 0.0)
+
+    ass_texts = [c["match_text"] for c in norm_ass]
+    asr_texts = [s["text"] for s in norm_asr]
+
+    for i in range(1, m + 1):
+        center_j = int(round((i / float(max(1, m))) * n))
+        j_lo = max(1, center_j - band)
+        j_hi = min(n, center_j + band)
+        for j in range(j_lo, j_hi + 1):
+            best_val = neg_inf
+            best_step: Optional[Tuple[int, int, str, float]] = None
+
+            # ASS-delete (censored cue)
+            prev_del = dp.get((i - 1, j))
+            if prev_del is not None:
+                cand = prev_del + gap_ass_del
+                if cand > best_val:
+                    best_val = cand
+                    best_step = (i - 1, j, "del_ass", 0.0)
+
+            # ASR-skip (extra non-dialogue segment)
+            prev_skip = dp.get((i, j - 1))
+            if prev_skip is not None:
+                cand = prev_skip + gap_asr_skip
+                if cand > best_val:
+                    best_val = cand
+                    best_step = (i, j - 1, "skip_asr", 0.0)
+
+            # 1:1 match
+            prev_11 = dp.get((i - 1, j - 1))
+            if prev_11 is not None:
+                sim_11 = _lexical_similarity(ass_texts[i - 1], asr_texts[j - 1], language=lang)
+                step_score = sim_11 if sim_11 >= min_match_score else mismatch_pen
+                cand = prev_11 + step_score
+                if cand > best_val:
+                    best_val = cand
+                    best_step = (i - 1, j - 1, "match_11" if sim_11 >= min_match_score else "mismatch_11", sim_11)
+
+            # 1:2 merge (1 ASS cue spans 2 consecutive ASR segments)
+            if j >= 2:
+                prev_12 = dp.get((i - 1, j - 2))
+                if prev_12 is not None:
+                    merged_asr = f"{asr_texts[j - 2]} {asr_texts[j - 1]}"
+                    sim_12 = _lexical_similarity(ass_texts[i - 1], merged_asr, language=lang)
+                    if sim_12 >= min_match_score:
+                        cand = prev_12 + sim_12 - 0.05
+                        if cand > best_val:
+                            best_val = cand
+                            best_step = (i - 1, j - 2, "match_12", sim_12)
+
+            # 2:1 merge (2 ASS cues merged into 1 ASR segment)
+            if i >= 2:
+                prev_21 = dp.get((i - 2, j - 1))
+                if prev_21 is not None:
+                    merged_ass = f"{ass_texts[i - 2]} {ass_texts[i - 1]}"
+                    sim_21 = _lexical_similarity(merged_ass, asr_texts[j - 1], language=lang)
+                    if sim_21 >= min_match_score:
+                        cand = prev_21 + sim_21 - 0.05
+                        if cand > best_val:
+                            best_val = cand
+                            best_step = (i - 2, j - 1, "match_21", sim_21)
+
+            if best_step is not None:
+                dp[(i, j)] = best_val
+                back[(i, j)] = best_step
+
+    # Backtrack from (m, n)
+    matched_map: Dict[int, Tuple[int, int, float, str]] = {}
+    ci, cj = m, n
+    while ci > 0 or cj > 0:
+        step = back.get((ci, cj))
+        if step is None:
+            break
+        pi, pj, op, sim_val = step
+        if op == "match_11":
+            seg = norm_asr[cj - 1]
+            matched_map[ci - 1] = (seg["start_ms"], seg["end_ms"], sim_val, "1:1")
+        elif op == "match_12":
+            seg_a = norm_asr[cj - 2]
+            seg_b = norm_asr[cj - 1]
+            matched_map[ci - 1] = (seg_a["start_ms"], seg_b["end_ms"], sim_val, "1:2")
+        elif op == "match_21":
+            seg = norm_asr[cj - 1]
+            s_ms, e_ms = seg["start_ms"], seg["end_ms"]
+            d1 = max(1, norm_ass[ci - 2]["end_ms"] - norm_ass[ci - 2]["start_ms"])
+            d2 = max(1, norm_ass[ci - 1]["end_ms"] - norm_ass[ci - 1]["start_ms"])
+            mid_ms = s_ms + int(round((e_ms - s_ms) * (d1 / float(d1 + d2))))
+            mid_ms = max(s_ms + 100, min(e_ms - 100, mid_ms)) if (e_ms - s_ms) > 200 else (s_ms + e_ms) // 2
+            matched_map[ci - 2] = (s_ms, mid_ms, sim_val, "2:1")
+            matched_map[ci - 1] = (mid_ms, e_ms, sim_val, "2:1")
+        ci, cj = pi, pj
+
+    # Identify high-confidence anchors and interpolate isolated 1-2 cue misses; drop censored deletion gaps
+    anchors = sorted(
+        [(idx, matched_map[idx][0], matched_map[idx][1], matched_map[idx][2]) for idx in matched_map if matched_map[idx][2] >= anchor_score_threshold],
+        key=lambda x: x[0],
+    )
+    interpolated_map: Dict[int, Tuple[int, int, float, str]] = {}
+    for a_i in range(len(anchors) - 1):
+        idx_a, _a_s, a_e, _a_sc = anchors[a_i]
+        idx_b, b_s, _b_e, _b_sc = anchors[a_i + 1]
+        missing_indices = [k for k in range(idx_a + 1, idx_b) if k not in matched_map]
+        if not missing_indices or len(missing_indices) > 2:
+            continue
+        ass_span = norm_ass[idx_b]["start_ms"] - norm_ass[idx_a]["end_ms"]
+        asr_span = b_s - a_e
+        if ass_span <= 0 or asr_span <= 0:
+            continue
+        # Only interpolate if ASR span is consistent with ASS span (not a censored deletion cut)
+        if abs(asr_span - ass_span) / float(max(1000, ass_span)) > 0.35:
+            continue
+        scale = asr_span / float(ass_span)
+        for k in missing_indices:
+            rel_s = max(0.0, float(norm_ass[k]["start_ms"] - norm_ass[idx_a]["end_ms"]))
+            rel_e = max(rel_s + 100.0, float(norm_ass[k]["end_ms"] - norm_ass[idx_a]["end_ms"]))
+            interp_s = int(round(a_e + rel_s * scale))
+            interp_e = int(round(a_e + rel_e * scale))
+            interp_s = max(a_e, min(b_s, interp_s))
+            interp_e = max(interp_s + 100, min(b_s, interp_e))
+            interpolated_map[k] = (interp_s, interp_e, 0.0, "interpolated")
+
+    aligned_cues: List[Dict[str, Any]] = []
+    for idx, cue in enumerate(norm_ass):
+        entry = matched_map.get(idx) or interpolated_map.get(idx)
+        if entry is None:
+            continue
+        s_ms, e_ms, sc, align_kind = entry
+        aligned_cues.append(
+            {
+                "index": len(aligned_cues) + 1,
+                "orig_index": idx + 1,
+                "start_ms": s_ms,
+                "end_ms": e_ms,
+                "start_sec": round(s_ms / 1000.0, 3),
+                "end_sec": round(e_ms / 1000.0, 3),
+                "zh_text": cue["zh_text"],
+                "en_text": cue["en_text"],
+                "text": cue["text"],
+                "match_score": round(sc, 4),
+                "alignment_type": align_kind,
+            }
+        )
+
+    # Compute QA metrics
+    direct_matched_count = len(matched_map)
+    interpolated_count = len(interpolated_map)
+    matched_count = len(aligned_cues)
+    dropped_censored_count = max(0, ass_count - matched_count)
+    coverage_pct = round((matched_count / float(max(1, ass_count))) * 100.0, 2)
+
+    max_anchor_gap_sec = 0.0
+    fps_ratios: List[float] = []
+    for a_i in range(len(anchors) - 1):
+        idx_a, a_s, a_e, _ = anchors[a_i]
+        idx_b, b_s, b_e, _ = anchors[a_i + 1]
+        gap_s = max(0.0, (b_s - a_e) / 1000.0)
+        if gap_s > max_anchor_gap_sec:
+            max_anchor_gap_sec = gap_s
+        ass_dt = norm_ass[idx_b]["start_ms"] - norm_ass[idx_a]["start_ms"]
+        asr_dt = b_s - a_s
+        if ass_dt >= 5000 and asr_dt > 0:
+            ratio = asr_dt / float(ass_dt)
+            if 0.85 <= ratio <= 1.15:
+                fps_ratios.append(ratio)
+
+    fps_ratios.sort()
+    est_fps_ratio = round(fps_ratios[len(fps_ratios) // 2], 5) if fps_ratios else 1.0
+
+    post_dp_gate_failures: List[str] = []
+    if coverage_pct < min_coverage_pct:
+        post_dp_gate_failures.append(f"coverage_pct {coverage_pct:.2f}% < {min_coverage_pct:.1f}%")
+
+    srt_blocks: List[str] = []
+    for c in aligned_cues:
+        srt_text_line = c["zh_text"] or c["text"]
+        srt_blocks.append(
+            f"{c['index']}\n{ms_to_timestamp(c['start_ms'])} --> {ms_to_timestamp(c['end_ms'])}\n{srt_text_line}"
+        )
+    srt_text = "\n\n".join(srt_blocks) + ("\n" if srt_blocks else "")
+
+    passed = (len(asr_gate_failures) == 0) and (len(post_dp_gate_failures) == 0)
+    return {
+        "status": "ok" if passed else "post_dp_gate_failed",
+        "passed": passed,
+        "ass_count": ass_count,
+        "asr_count": asr_count,
+        "asr_count_ratio": asr_count_ratio,
+        "max_blank_gap_sec": obs_max_blank_gap_sec,
+        "unique_line_ratio": unique_line_ratio,
+        "matched_count": matched_count,
+        "direct_matched_count": direct_matched_count,
+        "interpolated_count": interpolated_count,
+        "dropped_censored_count": dropped_censored_count,
+        "coverage_pct": coverage_pct,
+        "max_anchor_gap_sec": round(max_anchor_gap_sec, 3),
+        "estimated_effective_fps_ratio": est_fps_ratio,
+        "asr_gate_failures": asr_gate_failures,
+        "post_dp_gate_failures": post_dp_gate_failures,
+        "aligned_cues": aligned_cues,
+        "srt_text": srt_text,
+    }
+
+
 def transcribe_video(
     video_path: str,
     output_srt_path: str,
@@ -1429,6 +2104,7 @@ def transcribe_video(
     hotword: str = "",
     enable_spk: bool = False,
     timeout: int = 300,
+    condition_on_previous_text: bool = False,
 ) -> str:
     """Standalone ASR transcription client supporting MiMo ASR, local FunASR-Pack, FireRedASR, and Apple Silicon MLX Whisper."""
     src = Path(video_path).expanduser().resolve()
@@ -1447,10 +2123,12 @@ def transcribe_video(
             ) from exc
         audio_path, tmp_dir = _extract_temp_audio_16k(src, timeout=timeout)
         try:
-            mlx_kwargs: Dict[str, Any] = {}
-            if model and model.strip() and model.strip() != "mimo-v2.5-asr":
-                mlx_kwargs["path_or_hf_repo"] = model.strip()
-            if language and language.strip() and language.strip().lower() != "auto":
+            resolved_repo = resolve_cached_mlx_whisper_repo(model_name=model, language=language)
+            mlx_kwargs: Dict[str, Any] = {
+                "path_or_hf_repo": resolved_repo,
+                "condition_on_previous_text": bool(condition_on_previous_text),
+            }
+            if language and language.strip() and language.strip().lower() not in {"auto", "multi"}:
                 mlx_kwargs["language"] = language.strip()
             result = mlx_whisper.transcribe(str(audio_path), **mlx_kwargs)
         finally:

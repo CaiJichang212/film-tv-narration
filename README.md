@@ -13,7 +13,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/CaiJichang212/film-tv-narration/releases"><img src="https://img.shields.io/badge/Version-v2.13.0-blue?style=flat-square" alt="Version v2.13.0" /></a>
+    <a href="https://github.com/CaiJichang212/film-tv-narration/releases"><img src="https://img.shields.io/badge/Version-v2.14.0-blue?style=flat-square" alt="Version v2.14.0" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-orange?style=flat-square" alt="License: PolyForm Noncommercial 1.0.0" /></a>
     <a href="https://github.com/CaiJichang212/film-tv-narration/stargazers"><img src="https://img.shields.io/github/stars/CaiJichang212/film-tv-narration?style=flat-square&logo=github" alt="GitHub Stars" /></a>
     <a href="https://github.com/CaiJichang212/film-tv-narration/network/members"><img src="https://img.shields.io/github/forks/CaiJichang212/film-tv-narration?style=flat-square&logo=git" alt="GitHub Forks" /></a>
@@ -92,7 +92,7 @@ flowchart LR
 <summary><strong>点击查看：Gemini 4 Neon 难度自适应升级规则（slice-verify / plan-recheck）</strong></summary>
 
 - **Stage 4B (`slice-verify`) 自动升级为 `High`**（标准分片默认 `Medium`）：分片内存在高频闪回/非线性跳转（`non_monotonic_jumps >= 3`）或短镜头密集（`short_ost0_ratio >= 0.35` 且 `< 2.5s` 片段 `>= 5`）。
-- **Stage 4C (`plan-recheck`) 自动升级为 `High`**（标准分片默认 `Medium`）：分片包含跨幕 Hook / `--custom-window`（`hook_or_custom_window`）、`>= 3` 连续错配聚类（`multi_clip_cluster>=3`）、可用画面时长不足（`footage_deficit_sec > 0`），或进入 Round 2+ 复修。
+- **Stage 4C (`plan-recheck`) 自动升级为 `High`**（`>= 80%` 标准分片默认 `Medium`）：仅当分片曾在 `Medium` 失败进入 Round 2+ 复修，或包含 `>= 5` 连续错配且可用画面时长不足（`footage_deficit_sec > 0`）的密集交叉剪辑/闪回场景时升级。
 - **限流与成本保护**：若触发 `429` 或配额限制，遵循 Gemini 4 预设阶梯安全降级（`Gemini 4 Neon (High)` → `Gemini 4 Neon (Medium)` → `Gemini 4 Hydrogen (High/Medium)`），绝不静默切换至 Claude 模型或昂贵档位。
 
 </details>
@@ -197,7 +197,7 @@ film-narration test-tts --text "试听测试" --output /tmp/preview.mp3
 
 ```text
 narratoai-film-narration/
-├── plugin.json                         # Antigravity 插件清单（v2.13.0）
+├── plugin.json                         # Antigravity 插件清单（v2.14.0）
 ├── pyproject.toml & uv.lock            # 独立 Python 3.11+ 依赖定义
 ├── bin/film-narration                  # 短前缀 CLI 启动器
 ├── assets/logo.svg                     # 插件矢量图标
@@ -223,6 +223,7 @@ narratoai-film-narration/
 
 | 版本 | 核心里程碑 |
 | :--- | :--- |
+| **`v2.14`** | **全链路提速、Stage 4C 智能路由与零摩擦工作区守卫**：退役低 ROI 被动 `monitor-*` 进程，改由主控固定波次截止线（`batch_spawn_ts + 300s`）+ `240s` 缓存对齐定时唤醒 + 磁盘优先 `patch_*.json` 收割接管；重平衡 `plan-recheck` 与 `vf-fix-*` 路由至 `>=80%` `Gemini 4 Neon (Medium)` 并修复 `WRONG_SCENE`/`LORE` 窗口扩展与按时间戳切片；新增 Stage 0 工作区预检守卫、`<work_dir>/_prompt_templates.md` 沙盒安全分发、硬字幕默认开启 `--auto-bottom-bar`（`--no-auto-bottom-bar` 可覆盖）、缓存 MLX Whisper（`whisper-base.en-mlx`/`whisper-large-v3-turbo`）+ 删减版 `.ass` DP 对齐、CP2 默认双会话拆分与 CP3 `run-state save`，以及分段停顿权重 CPS 防定格校验、TTS 缓存键去敏与云端 DNS 预检快速失败。 |
 | **`v2.13`** | **全链路可靠性加固、Swarm 防死锁与多集一致性修复**：升级为严格两轮 Worker 屏障（`[shard-done]` 单独一轮 → `read_board(limit=100)` 统计 `[shard-done]`/`[blocker]`）、编号批次监控（`monitor-s1/s4a/s4b/s4c`）与 `schedule` 兜底看门狗；统一 `spoken_equivalent_chars` 与 `voice_rate` 跨 CLI/`_worker_tools.py`/`media_engine.py` 口径；加固 TTS 密钥脱敏/原子写盘/多引擎后端（SoulVoice/Qwen3/Doubao/Azure/本地克隆）及缓存防投毒；补齐多集 `stage1-prep` / `plan-recheck --videos` / 模糊字幕配对 / `mlx` 转写 / `check-patch` `replace_with` 校验，并同步 `packaging_linter.py` 与权威 `prompt-templates.md` 行号索引。 |
 | **`v2.12`** | **Swarm 零抖动收敛与渲染硬门禁**：引入两阶段 `swarm_wait` 铁律、末位单调 `seq` 屏障（`[shard-done]` → 单次 `@coordinator [batch-done]`）与批次级 `monitor` 生命周期（Phase B `< 18` 轮，CP2 `>120` 片段/`>80k` 上下文自动强提示 `phase_b_handoff.md`）；确立 `render-qa: FAIL` 硬重渲门禁（自动切换 `--auto-bottom-bar` 92% 顶对齐 + 等比例 `8%` 黑底条 [`86px@1080p`]，复用 `.tts_cache` ~30s 极速重渲）；放开片尾无对白高潮镜头时间戳、`broll_catalog.json` 世界观画面检索、`[COPY_HALLUCINATION]` 防无限寻窗标签，以及 `vf-fix` 看门狗与严格沙盒工具白名单。 |
 | **`v2.11`** | **Claude 跨模型路由全线降档省额**：将全线 `Claude Sonnet 5.5` 思考等级统一退化 1 档（`High → Medium`、`Medium → Low`、原 `Low` 轻度基线/首轮复检退化为 `Gemini 4 Neon (Medium)`），`slice-verify` / `plan-recheck` 默认推荐 `Low` 并按需升级至 `Medium`，保留核心异构视觉评审能力的同时显著降低 Claude Token 额度开销。 |

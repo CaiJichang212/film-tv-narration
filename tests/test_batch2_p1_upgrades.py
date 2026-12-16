@@ -139,7 +139,7 @@ def test_p1_6_dual_cps_blocks_s02e02_clip38_slow_tail_freeze(tmp_path: Path):
     # 2. film_narration_cli._validate_and_save_script blocks _id=38 as Error
     res_cli = cli_mod._validate_and_save_script(items, subtitles_path=str(sub_p), videos=[], voice_rate=1.2)
     assert res_cli["valid"] is False
-    assert res_cli["expected_cps"] == 5.65
+    assert res_cli["expected_cps"] == 5.95
     assert res_cli["p10_safe_cps"] == 4.85
     assert any("_id=38" in e for e in res_cli["errors"])
 

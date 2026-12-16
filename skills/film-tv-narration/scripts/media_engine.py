@@ -26,6 +26,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from subtitle_engine import (
     SRT_RANGE_RE,
     VIDEO_HEADER_RE,
+    _flexible_time_to_ms,
     build_subtitle_index,
     detect_subtitle_encoding,
     effective_narration_cps,
@@ -33,11 +34,12 @@ from subtitle_engine import (
     pair_subtitles_to_videos,
     parse_script_timestamp_range,
     read_subtitle_text,
+    resolve_cached_mlx_whisper_repo,
     spoken_equivalent_chars,
     transform_ass_timestamps,
     transform_srt_timestamps,
 )
-from tts_engine import build_atempo_filter_chain
+from tts_engine import build_atempo_filter_chain, compute_tts_cache_key, preflight_tts_network
 
 ASPECT_BASE_RESOLUTIONS = {
     "16:9": (1920, 1080),
@@ -252,11 +254,11 @@ def _build_scale_pad_vf(
         bar_video_h = max(2, int(round(height * 0.92 / 2)) * 2)
         if no_upscale:
             return (
-                f"scale='min({width},iw)':'min({bar_video_h},ih)':force_original_aspect_ratio=decrease,"
+                f"scale='min({width},iw)':'min({bar_video_h},ih)':force_original_aspect_ratio=decrease:flags=fast_bilinear,"
                 f"pad={width}:{height}:(ow-iw)/2:0:black,setsar=1"
             )
         return (
-            f"scale={width}:{bar_video_h}:force_original_aspect_ratio=decrease,"
+            f"scale={width}:{bar_video_h}:force_original_aspect_ratio=decrease:flags=fast_bilinear,"
             f"pad={width}:{height}:(ow-iw)/2:0:black,setsar=1"
         )
     y_expr = str(int(video_y)) if video_y is not None else "(oh-ih)/2"
@@ -602,9 +604,115 @@ def extract_contact_sheets(
                 ])
                 return cmd
 
-            proc_raw, _ = _run_ffmpeg_with_hwaccel(_build_contiguous_cmd, try_hwaccel=True, check=False)
+            proc_raw, _ = _run_ffmpeg_with_hwaccel(_build_contiguous_cmd, try_hwaccel=(src_width >= 2560), check=False)
             if proc_raw.returncode == 0:
                 raw_tiles = sorted(raw_dir.glob(f"tile_*.{tile_ext}"))
+
+        if raw_tiles and len(raw_tiles) >= len(ts_list):
+            # Single-command xstack per sheet: annotate raw tiles + composite in one FFmpeg pass
+            raw_tile_h = probe_video(str(raw_tiles[0]))["height"] or 360
+            full_tile_h = raw_tile_h + 32
+            codec_args = ["-c:v", "mjpeg", "-q:v", str(q)] if fmt == "jpg" else ["-c:v", "png"]
+
+            raw_sheet_jobs: List[Tuple[int, List[Tuple[int, float, Path]], Path]] = []
+            for sheet_idx in range(0, len(ts_list), per_sheet):
+                batch_items = [
+                    (idx, ts_list[idx], raw_tiles[idx])
+                    for idx in range(sheet_idx, min(sheet_idx + per_sheet, len(ts_list)))
+                ]
+                sheet_num = sheet_idx // per_sheet + 1
+                sheet_path = out_dir / f"sheet_{sheet_num:03d}.{fmt}"
+                raw_sheet_jobs.append((sheet_num, batch_items, sheet_path))
+
+            def _assemble_raw_sheet_xstack(
+                job: Tuple[int, List[Tuple[int, float, Path]], Path],
+            ) -> Dict[str, Any]:
+                _sheet_num, batch_items, sheet_path = job
+                cmd: List[str] = ["ffmpeg", "-y"]
+                filter_parts: List[str] = []
+                batch_ts: List[float] = []
+                batch_subs: List[str] = []
+
+                for local_i, (tile_idx, ts_val, raw_p) in enumerate(batch_items):
+                    header_text, sub_snippet = _build_header(ts_val)
+                    txt_file = tmp_dir / f"label_{tile_idx:04d}.txt"
+                    txt_file.write_text(header_text, encoding="utf-8")
+                    escaped_txt = _escape_ffmpeg_filter_path(str(txt_file))
+                    cmd.extend(["-i", str(raw_p)])
+                    filter_parts.append(
+                        f"[{local_i}:v]pad=iw:ih+32:0:32:color=black,"
+                        f"drawbox=x=0:y=0:w=iw:h=32:color=black@0.9:t=fill,"
+                        f"drawtext={font_opt}textfile='{escaped_txt}':expansion=none:fontcolor=white:fontsize=15:x=8:y=8"
+                        f"[t{local_i}]"
+                    )
+                    batch_ts.append(ts_val)
+                    batch_subs.append(sub_snippet)
+
+                n_real = len(batch_items)
+                missing = max(0, per_sheet - n_real)
+                if per_sheet == 1:
+                    cmd.extend([
+                        "-filter_complex",
+                        ";".join(filter_parts),
+                        "-map",
+                        "[t0]",
+                        "-frames:v",
+                        "1",
+                        *codec_args,
+                        str(sheet_path),
+                    ])
+                else:
+                    xstack_labels = [f"[t{k}]" for k in range(n_real)]
+                    if missing > 0:
+                        cmd.extend(["-f", "lavfi", "-i", f"color=c=black:s={tile_w}x{full_tile_h}:d=0.1"])
+                        if missing == 1:
+                            filter_parts.append(f"[{n_real}:v]trim=end_frame=1,setpts=PTS-STARTPTS[b0]")
+                            xstack_labels.append("[b0]")
+                        else:
+                            blank_outs = "".join(f"[b{j}]" for j in range(missing))
+                            filter_parts.append(
+                                f"[{n_real}:v]trim=end_frame=1,setpts=PTS-STARTPTS,split={missing}{blank_outs}"
+                            )
+                            xstack_labels.extend(f"[b{j}]" for j in range(missing))
+                    layout_parts = [
+                        f"{(cell_idx % cols) * tile_w}_{(cell_idx // cols) * full_tile_h}"
+                        for cell_idx in range(per_sheet)
+                    ]
+                    filter_parts.append(
+                        f"{''.join(xstack_labels)}xstack=inputs={per_sheet}:layout={'|'.join(layout_parts)}[vsheet]"
+                    )
+                    cmd.extend([
+                        "-filter_complex",
+                        ";".join(filter_parts),
+                        "-map",
+                        "[vsheet]",
+                        "-frames:v",
+                        "1",
+                        *codec_args,
+                        str(sheet_path),
+                    ])
+
+                subprocess.run(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=180,
+                )
+                return {
+                    "sheet_path": str(sheet_path),
+                    "timestamps": batch_ts,
+                    "subtitles": batch_subs,
+                }
+
+            sheet_workers = _resolve_extract_workers(len(raw_sheet_jobs), max_workers)
+            if sheet_workers == 1:
+                sheets = [_assemble_raw_sheet_xstack(j) for j in raw_sheet_jobs]
+            else:
+                with ThreadPoolExecutor(max_workers=sheet_workers) as pool:
+                    sheets = list(pool.map(_assemble_raw_sheet_xstack, raw_sheet_jobs))
+            return sheets
 
         if raw_tiles:
             paired_count = min(len(raw_tiles), len(ts_list))
@@ -1394,7 +1502,12 @@ def _extract_speech_envelope_mlx_whisper(
         if proc.returncode != 0 or not wav_path.exists():
             return None, "ffmpeg failed extracting 16kHz wav for mlx_whisper"
         try:
-            res = mlx_whisper.transcribe(str(wav_path))
+            mlx_repo = resolve_cached_mlx_whisper_repo()
+            res = mlx_whisper.transcribe(
+                str(wav_path),
+                path_or_hf_repo=mlx_repo,
+                condition_on_previous_text=False,
+            )
         except Exception as exc:
             return None, f"mlx_whisper transcribe failed: {exc}"
 
@@ -1485,15 +1598,18 @@ def detect_srt_audio_offset(
     effective_scan = max(10.0, effective_scan)
 
     cues = build_subtitle_index(read_subtitle_text(sub), [str(src)])
-    # U-10 guardrail: check unclipped subtitle end BEFORE clipping/windowing
     raw_last_sub_sec = max((c.end_ms / 1000.0 for c in cues), default=0.0)
-    subtitle_exceeds_video = bool(vid_dur > 0.0 and raw_last_sub_sec > vid_dur + 30.0)
+    subtitle_exceeds_video_raw = bool(vid_dur > 0.0 and raw_last_sub_sec > vid_dur + 30.0)
 
+    # Keep cues beyond effective_scan before scale testing so 23.976fps->25fps (0.95904) cues
+    # that project back inside the video duration are not prematurely truncated.
+    has_partial_scan = bool(scan_seconds and float(scan_seconds) > 0)
+    scale_cue_horizon = (effective_scan * 1.15) if has_partial_scan else float("inf")
     in_window_cues = [
-        c for c in cues if (c.start_ms / 1000.0) < effective_scan and (c.end_ms / 1000.0) > 0.0
+        c for c in cues if (c.start_ms / 1000.0) < scale_cue_horizon and (c.end_ms / 1000.0) > 0.0
     ]
     if len(in_window_cues) < 5:
-        skip_reasons = ["subtitle_exceeds_video_duration"] if subtitle_exceeds_video else []
+        skip_reasons = ["subtitle_exceeds_video_duration"] if subtitle_exceeds_video_raw else []
         return {
             "status": "skipped",
             "reason": f"too few subtitle cues in scan window ({len(in_window_cues)} < 5)",
@@ -1512,7 +1628,7 @@ def detect_srt_audio_offset(
             "suspected_cuts": [],
             "confidence": 0.0,
             "needs_calibration": False,
-            "auto_align_safe": not subtitle_exceeds_video,
+            "auto_align_safe": not subtitle_exceeds_video_raw,
             "auto_align_unsafe_reason": skip_reasons[0] if skip_reasons else "",
             "auto_align_unsafe_reasons": skip_reasons,
             "scanned_seconds": round(effective_scan, 1),
@@ -1568,9 +1684,9 @@ def detect_srt_audio_offset(
             "suspected_cuts": [],
             "confidence": 0.0,
             "needs_calibration": False,
-            "auto_align_safe": not subtitle_exceeds_video,
-            "auto_align_unsafe_reason": "subtitle_exceeds_video_duration" if subtitle_exceeds_video else "",
-            "auto_align_unsafe_reasons": ["subtitle_exceeds_video_duration"] if subtitle_exceeds_video else [],
+            "auto_align_safe": not subtitle_exceeds_video_raw,
+            "auto_align_unsafe_reason": "subtitle_exceeds_video_duration" if subtitle_exceeds_video_raw else "",
+            "auto_align_unsafe_reasons": ["subtitle_exceeds_video_duration"] if subtitle_exceeds_video_raw else [],
         }
 
     n_bins = len(vad)
@@ -1595,9 +1711,9 @@ def detect_srt_audio_offset(
             "suspected_cuts": [],
             "confidence": 0.0,
             "needs_calibration": False,
-            "auto_align_safe": not subtitle_exceeds_video,
-            "auto_align_unsafe_reason": "subtitle_exceeds_video_duration" if subtitle_exceeds_video else "",
-            "auto_align_unsafe_reasons": ["subtitle_exceeds_video_duration"] if subtitle_exceeds_video else [],
+            "auto_align_safe": not subtitle_exceeds_video_raw,
+            "auto_align_unsafe_reason": "subtitle_exceeds_video_duration" if subtitle_exceeds_video_raw else "",
+            "auto_align_unsafe_reasons": ["subtitle_exceeds_video_duration"] if subtitle_exceeds_video_raw else [],
             "scanned_seconds": round(effective_scan, 1),
             "cues_analyzed": len(in_window_cues),
         }
@@ -1626,9 +1742,9 @@ def detect_srt_audio_offset(
             "suspected_cuts": [],
             "confidence": 0.0,
             "needs_calibration": False,
-            "auto_align_safe": not subtitle_exceeds_video,
-            "auto_align_unsafe_reason": "subtitle_exceeds_video_duration" if subtitle_exceeds_video else "",
-            "auto_align_unsafe_reasons": ["subtitle_exceeds_video_duration"] if subtitle_exceeds_video else [],
+            "auto_align_safe": not subtitle_exceeds_video_raw,
+            "auto_align_unsafe_reason": "subtitle_exceeds_video_duration" if subtitle_exceeds_video_raw else "",
+            "auto_align_unsafe_reasons": ["subtitle_exceeds_video_duration"] if subtitle_exceeds_video_raw else [],
             "scanned_seconds": round(effective_scan, 1),
             "cues_analyzed": len(in_window_cues),
         }
@@ -1742,6 +1858,10 @@ def detect_srt_audio_offset(
     needs_calibration = bool(scale_needs_cal or offset_needs_cal or has_mid_cut)
 
     windowed_ran = bool(check_mid_cuts and last_cue_sec >= max(360.0, float(window_seconds) * 1.5))
+    # Evaluate subtitle_exceeds_video AFTER best-scale projection so 23.976fps->25fps (0.95904)
+    # subtitles that fit inside video duration after scaling are not falsely rejected.
+    projected_last_sub_sec = raw_last_sub_sec * best_scale + rec_offset
+    subtitle_exceeds_video = bool(vid_dur > 0.0 and projected_last_sub_sec > vid_dur + 30.0)
     unsafe_reasons: List[str] = []
     if subtitle_exceeds_video:
         unsafe_reasons.append("subtitle_exceeds_video_duration")
@@ -1778,6 +1898,7 @@ def detect_srt_audio_offset(
         "video_fps": meta.get("fps"),
         "video_duration_seconds": round(vid_dur, 1),
         "raw_last_subtitle_seconds": round(raw_last_sub_sec, 2),
+        "projected_last_subtitle_seconds": round(projected_last_sub_sec, 2),
         "encoding": sub_encoding,
         "needs_utf8_conversion": needs_utf8,
         "backend_requested": norm_backend,
@@ -2168,13 +2289,29 @@ def batch_extract_recheck_sheets(
     total_budget = int(max_workers) if (max_workers and int(max_workers) > 0) else min(8, max(2, os.cpu_count() or 4))
     sub_workers = max(1, total_budget // win_parallel)
 
+    def _parse_window_seconds(val: Any, default: Optional[float] = None) -> Optional[float]:
+        if val is None or val == "":
+            return default
+        if isinstance(val, (int, float)):
+            fval = float(val)
+            if not math.isfinite(fval) or fval < 0:
+                raise ValueError(f"Invalid window time value: {val!r}")
+            return fval
+        sval = str(val).strip()
+        if not sval:
+            return default
+        return _flexible_time_to_ms(sval) / 1000.0
+
     def _run_window(task: Tuple[int, Dict[str, Any]]) -> Dict[str, Any]:
         idx, win = task
         raw_name = str(win.get("name") or f"win_{idx:02d}").strip()
         safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name).strip("_") or f"win_{idx:02d}"
         win_video = str(Path(str(win.get("video") or default_src)).expanduser().resolve())
-        start_sec = float(win.get("start", 0.0))
-        end_sec = float(win["end"]) if win.get("end") is not None else None
+        raw_start = win.get("start") if win.get("start") is not None else win.get("start_sec")
+        raw_end = win.get("end") if win.get("end") is not None else win.get("end_sec")
+        start_sec_opt = _parse_window_seconds(raw_start, default=0.0)
+        start_sec = float(start_sec_opt if start_sec_opt is not None else 0.0)
+        end_sec = _parse_window_seconds(raw_end, default=None)
         interval_sec = float(win.get("interval", 1.5))
         win_dir = out_root / safe_name
 
@@ -3570,7 +3707,7 @@ def _render_single_clip(
     }
 
 
-def compute_tts_cache_key(
+def _compute_legacy_tts_cache_key(
     provider: str,
     voice: str,
     speed: float,
@@ -3578,7 +3715,7 @@ def compute_tts_cache_key(
     text: str,
     extra_options: Optional[Dict[str, Any]] = None,
 ) -> str:
-    """Compute deterministic sha256 content-addressed TTS cache key."""
+    """1-release read-only legacy TTS cache key helper (pre-v2.14.0 raw extra_options hash)."""
     norm_provider = str(provider or "").strip().lower()
     norm_voice = str(voice or "").strip()
     try:
@@ -3851,7 +3988,7 @@ def render_narration_video(
     subtitle_mask_blur: int = 0,
     subtitle_mask_all: bool = False,
     has_hardcoded_subtitles: bool = False,
-    auto_bottom_bar: bool = False,
+    auto_bottom_bar: Optional[bool] = None,
     font_name: str = "Hiragino Sans GB",
     font_size: int = 0,
     threads: int = 0,
@@ -3868,6 +4005,7 @@ def render_narration_video(
     reuse_tts_unscaled: bool = False,
     single_pass: bool = True,
     render_options: Optional[Dict[str, Any]] = None,
+    preflight_network: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Pure-FFmpeg end-to-end Film & TV Narration renderer with hardware encoding & overlapped TTS/clip stages."""
     t_render_start = time.monotonic()
@@ -3883,14 +4021,19 @@ def render_narration_video(
     width, height = resolve_resolution(aspect, quality)
     target_fps = _resolve_target_fps(video_meta_cache)
     video_enc_args = _video_encoder_args()
-    single_line_subs = bool(auto_bottom_bar or (has_hardcoded_subtitles and not subtitle_mask_enabled))
+    effective_auto_bottom_bar = (
+        bool(auto_bottom_bar)
+        if auto_bottom_bar is not None
+        else bool(has_hardcoded_subtitles and subtitle_enabled and not subtitle_mask_enabled)
+    )
+    single_line_subs = bool(effective_auto_bottom_bar or (has_hardcoded_subtitles and not subtitle_mask_enabled))
     resolved_fs, auto_mv, auto_mlr, auto_max_chars = _resolve_subtitle_layout(
         width,
         height,
         font_size,
         has_hardcoded_subtitles=has_hardcoded_subtitles,
         subtitle_mask_enabled=subtitle_mask_enabled,
-        auto_bottom_bar=auto_bottom_bar,
+        auto_bottom_bar=effective_auto_bottom_bar,
     )
 
     has_bgm = bool(bgm_file and Path(bgm_file).expanduser().exists())
@@ -3912,7 +4055,7 @@ def render_narration_video(
             "max_chars": auto_max_chars,
             "single_line": single_line_subs,
             "video_y": video_y,
-            "auto_bottom_bar": bool(auto_bottom_bar),
+            "auto_bottom_bar": effective_auto_bottom_bar,
             "no_upscale": bool(no_upscale),
         }
         if single_pass_active
@@ -3924,7 +4067,7 @@ def render_narration_video(
         height,
         no_upscale=no_upscale,
         video_y=video_y,
-        auto_bottom_bar=auto_bottom_bar,
+        auto_bottom_bar=effective_auto_bottom_bar,
     )
 
     resolved_tts_workers = max(1, int(tts_workers or 8))
@@ -3984,10 +4127,69 @@ def render_narration_video(
             except OSError:
                 continue
 
+    def _lookup_cached_tts(nar_text_val: str) -> Tuple[str, Optional[Path], Optional[Path]]:
+        """Return (canonical_key, matched_audio_path, matched_meta_path) with 1-release legacy read fallback."""
+        if cache_root is None or not nar_text_val:
+            return "", None, None
+        ckey = compute_tts_cache_key(
+            cache_provider,
+            cache_voice,
+            cache_speed,
+            cache_pitch,
+            nar_text_val,
+            extra_options=cache_extra_options,
+        )
+        cand_audio = cache_root / f"{ckey}.mp3"
+        if cand_audio.exists() and cand_audio.stat().st_size > 0:
+            return ckey, cand_audio, cache_root / f"{ckey}.json"
+        if cache_extra_options:
+            legacy_key = _compute_legacy_tts_cache_key(
+                cache_provider,
+                cache_voice,
+                cache_speed,
+                cache_pitch,
+                nar_text_val,
+                extra_options=cache_extra_options,
+            )
+            if legacy_key != ckey:
+                legacy_audio = cache_root / f"{legacy_key}.mp3"
+                if legacy_audio.exists() and legacy_audio.stat().st_size > 0:
+                    return ckey, legacy_audio, cache_root / f"{legacy_key}.json"
+        return ckey, None, None
+
     t_pool_start = time.monotonic()
     clip_results: List[Dict[str, Any]] = []
     try:
         if script_items:
+            # Pre-pool cloud-TTS DNS preflight: fail fast before spinning up tts_pool/clip_pool
+            # whenever any OST=0 clip misses both .tts_cache and staged_reuse_map.
+            has_uncached_ost0 = False
+            for _item in script_items:
+                if int(_item.get("OST", 0)) != 0:
+                    continue
+                _nar = str(_item.get("narration") or "").strip()
+                if not _nar:
+                    continue
+                _ck, _cached_a, _ = _lookup_cached_tts(_nar)
+                if _cached_a is not None:
+                    continue
+                _reused = staged_reuse_map.get(_nar)
+                if _reused and _reused.exists() and _reused.stat().st_size > 0:
+                    continue
+                has_uncached_ost0 = True
+                break
+            should_preflight = (
+                bool(preflight_network)
+                if preflight_network is not None
+                else (
+                    tts_synthesizer is None
+                    or getattr(tts_synthesizer, "__module__", "")
+                    in {"film_narration_cli", "tts_engine", "media_engine"}
+                )
+            )
+            if has_uncached_ost0 and cache_provider and should_preflight:
+                preflight_tts_network(cache_provider, cache_extra_options)
+
             tts_pool = ThreadPoolExecutor(max_workers=resolved_tts_workers)
             clip_pool = ThreadPoolExecutor(max_workers=resolved_clip_workers)
             try:
@@ -4020,25 +4222,12 @@ def render_narration_video(
                     if int(item.get("OST", 0)) == 0:
                         nar_text = str(item.get("narration") or "").strip()
                         target_tts = audio_dir / f"tts_{idx:04d}.mp3"
-                        cache_key = (
-                            compute_tts_cache_key(
-                                cache_provider,
-                                cache_voice,
-                                cache_speed,
-                                cache_pitch,
-                                nar_text,
-                                extra_options=cache_extra_options,
-                            )
-                            if (cache_root is not None and nar_text)
-                            else ""
-                        )
-                        cached_audio = (cache_root / f"{cache_key}.mp3") if (cache_root is not None and cache_key) else None
-                        if cached_audio is not None and cached_audio.exists() and cached_audio.stat().st_size > 0:
+                        cache_key, cached_audio, cached_meta = _lookup_cached_tts(nar_text)
+                        if cached_audio is not None:
                             if cached_audio.resolve() != target_tts.resolve():
                                 shutil.copy2(cached_audio, target_tts)
                             cached_unscaled = raw_unscaled_flag
-                            cached_meta = cache_root / f"{cache_key}.json"
-                            if cached_meta.exists():
+                            if cached_meta is not None and cached_meta.exists():
                                 try:
                                     meta_obj = json.loads(cached_meta.read_text(encoding="utf-8"))
                                     if "tts_raw_unscaled" in meta_obj:
@@ -4450,7 +4639,7 @@ def render_narration_video(
         "subtitle_mask_blur": int(subtitle_mask_blur or 0),
         "subtitle_mask_all": bool(subtitle_mask_all),
         "has_hardcoded_subtitles": bool(has_hardcoded_subtitles),
-        "auto_bottom_bar": bool(auto_bottom_bar),
+        "auto_bottom_bar": effective_auto_bottom_bar,
         "single_line_subtitles": bool(single_line_subs),
         "no_upscale": no_upscale,
         "single_pass": single_pass_active,
@@ -4484,7 +4673,14 @@ def render_narration_video(
         if int(c.get("tts_dur_ms", 0)) > 0
     ]
     ost0_ratios = [e[0] for e in ost0_ratio_entries]
-    heavy_trim_count = sum(1 for r in ost0_ratios if r < 0.70)
+    heavy_trim_count = sum(
+        1
+        for c in ost0_clips_m
+        if int(c.get("tts_dur_ms", 0)) > 0
+        and int(c.get("source_dur_ms", 0)) >= 4000
+        and (int(c.get("source_dur_ms", 0)) - int(c.get("tts_dur_ms", 0))) >= 1500
+        and (int(c.get("tts_dur_ms", 0)) / max(1, int(c.get("source_dur_ms", 1)))) < 0.70
+    )
     worst_clips = [
         {
             "_id": e[1],

@@ -615,11 +615,11 @@ def test_u15_jianying_exporter_unscaled_atempo_and_from_manifest(tmp_path: Path)
 # =============================================================================
 
 def test_u16_percent_drawtext_expansion_none_version_and_xstack(tmp_path: Path):
-    # 1. Version 2.13.0 in plugin.json & pyproject.toml
+    # 1. Version 2.14.0 in plugin.json & pyproject.toml
     plugin_ver = json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"]
     pyproj_txt = (PLUGIN_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert plugin_ver == "2.13.0"
-    assert 'version = "2.13.0"' in pyproj_txt
+    assert plugin_ver == "2.14.0"
+    assert 'version = "2.14.0"' in pyproj_txt
 
     # 2. All drawtext filters in media_engine.py carry :expansion=none:
     media_src = (SCRIPTS_DIR / "media_engine.py").read_text(encoding="utf-8")

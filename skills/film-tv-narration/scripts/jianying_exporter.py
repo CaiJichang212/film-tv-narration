@@ -93,6 +93,7 @@ def export_plaintext_jianying_draft(
     quality: str = "1080p",
     voice_rate: float = 1.0,
     tts_raw_unscaled: bool = False,
+    skip_text_if_burned: bool = False,
 ) -> Dict[str, Any]:
     """Export rendered clip manifest (clean video clips, paced TTS audio, OST=0 narration text) to a Jianying draft folder."""
     root = Path(draft_root_dir).expanduser().resolve()
@@ -123,6 +124,8 @@ def export_plaintext_jianying_draft(
     total_duration_us = 0
     atempo_synthesized_count = 0
     speed_fallback_count = 0
+    burned_fallback_count = 0
+    warnings: List[str] = []
 
     for idx, clip in enumerate(clips, start=1):
         start_ms = int(clip.get("start_ms", 0))
@@ -133,16 +136,19 @@ def export_plaintext_jianying_draft(
             continue
         total_duration_us = max(total_duration_us, start_us + dur_us)
 
+        is_ost1 = int(clip.get("ost", 0)) == 1
+
         # Decouple clean video track: prefer clean_clip_path when present and existing
         clean_path_raw = str(clip.get("clean_clip_path") or "").strip()
-        if clean_path_raw and Path(clean_path_raw).expanduser().exists():
+        used_clean_clip = bool(clean_path_raw and Path(clean_path_raw).expanduser().exists())
+        if used_clean_clip:
             src_clip = Path(clean_path_raw).expanduser().resolve()
         else:
             src_clip = Path(clip["clip_path"]).expanduser().resolve()
+            if not is_ost1:
+                burned_fallback_count += 1
         dst_clip = media_dir / f"clip_{idx:04d}{src_clip.suffix or '.mp4'}"
         shutil.copy2(src_clip, dst_clip)
-
-        is_ost1 = int(clip.get("ost", 0)) == 1
 
         v_mat_id = str(uuid.uuid4()).upper()
         video_materials.append(
@@ -258,7 +264,8 @@ def export_plaintext_jianying_draft(
 
         # Editable text subtitle track: OST=0 narration only (skip '播放原片+N' for OST=1)
         narration = str(clip.get("narration") or "").strip()
-        if not is_ost1 and narration and not narration.startswith("播放原片"):
+        skip_burned_text = bool(skip_text_if_burned and not used_clean_clip)
+        if not is_ost1 and not skip_burned_text and narration and not narration.startswith("播放原片"):
             cue_dur_ms = max(100, tts_target_us // 1000)
             max_chars = 16 if height > width else 24
             sub_cues = _split_subtitle_cues(
@@ -333,6 +340,20 @@ def export_plaintext_jianying_draft(
         encoding="utf-8",
     )
 
+    if burned_fallback_count > 0:
+        if skip_text_if_burned:
+            warnings.append(
+                f"{burned_fallback_count} OST=0 clip(s) have empty/missing clean_clip_path and fell back to "
+                f"burned-in clip_path; skipped editable text track on those clips (skip_text_if_burned=True). "
+                f"Re-render with --two-pass to export clean video + editable subtitles."
+            )
+        else:
+            warnings.append(
+                f"{burned_fallback_count} OST=0 clip(s) have empty/missing clean_clip_path and fell back to "
+                f"burned-in clip_path while still exporting an editable text track (risk of double subtitles). "
+                f"Re-render with --two-pass or pass skip_text_if_burned=True."
+            )
+
     return {
         "draft_name": safe_name,
         "draft_path": str(draft_dir),
@@ -342,6 +363,8 @@ def export_plaintext_jianying_draft(
         "subtitle_count": len(text_segments),
         "atempo_synthesized_count": atempo_synthesized_count,
         "speed_fallback_count": speed_fallback_count,
+        "burned_fallback_count": burned_fallback_count,
+        "warnings": warnings,
     }
 
 
@@ -351,6 +374,7 @@ def export_jianying_from_manifest(
     draft_name: str = "",
     aspect: str = "",
     quality: str = "",
+    skip_text_if_burned: bool = False,
 ) -> Dict[str, Any]:
     """Export a Jianying draft directly from an existing render_manifest.json without re-rendering."""
     mp = Path(manifest_path).expanduser().resolve()
@@ -379,6 +403,7 @@ def export_jianying_from_manifest(
         quality=eff_quality,
         voice_rate=voice_rate,
         tts_raw_unscaled=tts_raw_unscaled,
+        skip_text_if_burned=skip_text_if_burned,
     )
     res["manifest_path"] = str(mp)
     return res

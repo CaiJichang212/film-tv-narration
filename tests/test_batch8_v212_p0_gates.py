@@ -15,7 +15,7 @@
         run-state --videos & --set videos= no char-splitting,
         validate-script --narration-copy strict exact_match default + --no-strict-copy opt-out
 - U-06: Swarm coordination doc assertions ([shard-done], [batch-done], two-phase swarm_wait,
-        batch-scoped monitor, no `do NOT call read_board`)
+        v2.14.0 deadline-bound 240s/300s watchdog + disk-first harvest, no `do NOT call read_board`)
 """
 
 from __future__ import annotations
@@ -318,13 +318,13 @@ def test_u03_difficulty_routing_and_lpt_window_bisection():
     )
     assert res_med["recommended_model"] == "Gemini 4 Neon (Medium)"
 
-    # footage_deficit_sec > 0 escalates to High
+    # v2.14.0: >=5 clips AND footage_deficit_sec > 0 escalates to High
     res_def = cli_mod._classify_recheck_shard_difficulty(
-        [{"name": "w2", "clip_ids": [25], "interval": 1.5, "custom_window": False}],
+        [{"name": "w2", "clip_ids": [21, 22, 23, 24, 25], "interval": 1.5, "custom_window": False}],
         [{"adjustable_neighbors": [], "footage_deficit_sec": 3.5}],
     )
     assert res_def["recommended_model"] == "Gemini 4 Neon (High)"
-    assert any("footage_deficit" in r for r in res_def["difficulty_reasons"])
+    assert any("deficit" in r for r in res_def["difficulty_reasons"])
 
     # LPT bisection: single oversized window with 10 sheets and 6 clips gets bisected
     big_win = {
@@ -542,4 +542,7 @@ def test_u06_swarm_coordination_docs_gates():
 
     for doc_name, text in [("SKILL.md", skill_md), ("AGENTS.md", agents_md)]:
         assert "swarm_wait" in text, f"{doc_name} missing two-phase swarm_wait rule"
-        assert "monitor" in text, f"{doc_name} missing batch-scoped monitor lifecycle"
+        assert "240" in text and "300" in text, f"{doc_name} missing v2.14.0 deadline-bound 240s/300s watchdog"
+        assert "patch_" in text or "disk-first" in text.lower() or "磁盘" in text, (
+            f"{doc_name} missing v2.14.0 disk-first harvest rule"
+        )
