@@ -2,6 +2,7 @@
 name = "narratoai-film-narration-plugin"
 version = "3.0.0"
 description = "Standalone Antigravity plugin for Film & TV Narration (影视解说) with pure FFmpeg media pipeline and customizable TTS engines."
+# Main CLI requires Python >=3.11; narration_core/ (wt.pyz) independently maintains Python 3.9+ pure-stdlib compatibility (macOS /usr/bin/python3).
 requires-python = ">=3.11"
 dependencies = [
     "requests>=2.32.0",

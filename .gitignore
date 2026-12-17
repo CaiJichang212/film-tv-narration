@@ -5,7 +5,9 @@ config/mimo_tts.env
 voice_config.toml
 .tts_cache/
 docs/postmortem_2026/
-.venv/
+.venv
+.narratoai/
+*.pyz
 __pycache__/
 *.pyc
 .pytest_cache/

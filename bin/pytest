@@ -10,8 +10,22 @@ done
 SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" >/dev/null 2>&1 && pwd)"
 PLUGIN_DIR="$(dirname "$SCRIPT_DIR")"
 
+ARGS=()
+for arg in "$@"; do
+  if [[ "$arg" != -* ]]; then
+    path_part="${arg%%::*}"
+    suffix="${arg#"$path_part"}"
+    if [ -e "$path_part" ] && [[ "$path_part" != /* ]]; then
+      abs_dir="$(cd "$(dirname "$path_part")" >/dev/null 2>&1 && pwd)"
+      arg="$abs_dir/$(basename "$path_part")$suffix"
+    fi
+  fi
+  ARGS+=("$arg")
+done
+cd "$PLUGIN_DIR"
+
 if [ -x "$PLUGIN_DIR/.venv/bin/python" ] && "$PLUGIN_DIR/.venv/bin/python" -c "import pytest" >/dev/null 2>&1; then
-  exec "$PLUGIN_DIR/.venv/bin/python" -m pytest -o cache_dir=/tmp/pytest_cache "$@"
+  exec "$PLUGIN_DIR/.venv/bin/python" -m pytest -c "$PLUGIN_DIR/pyproject.toml" --rootdir="$PLUGIN_DIR" -o cache_dir=/tmp/pytest_cache ${ARGS[@]+"${ARGS[@]}"}
 fi
 
 EXTRA_PY_PATHS=""
@@ -35,4 +49,4 @@ if [ -z "$PY" ]; then
   echo "Error: Python >= 3.11 is required for pytest." >&2
   exit 1
 fi
-exec "$PY" -m pytest -o cache_dir=/tmp/pytest_cache "$@"
+exec "$PY" -m pytest -c "$PLUGIN_DIR/pyproject.toml" --rootdir="$PLUGIN_DIR" -o cache_dir=/tmp/pytest_cache ${ARGS[@]+"${ARGS[@]}"}
