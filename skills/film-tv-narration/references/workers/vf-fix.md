@@ -6,7 +6,7 @@
 - Shell commands permitted ONLY:
   - `python3 <work_dir>/.narratoai/wt.pyz check-patch --script <work_dir>/script_validated.json --patch <work_dir>/patch_<k>.json [--exclude-ranges "<ranges>"]`
   - `python3 <work_dir>/.narratoai/wt.pyz inspect-clips --script <work_dir>/script_validated.json --ids <id1,id2,...>`
-- Never `read_file` full `script_raw.json` / `script_validated.json`. Stop after 4 unresolved turns and post `@coordinator [blocker]` per `_worker_base.md`.
+- Never `read_file` full `script_raw.json` / `script_validated.json`. Stop after 4 unresolved turns and post `@coordinator [blocker]` per `_worker_base.md`; NEVER write "(do not block)".
 
 ## Patching Craft
 - **Window Selection**: Pick `[start, end]` inside `free_gaps` (zero overlap with `locked_neighbors` or exclusions) where both `[1/2]` (20%) and `[2/2]` (75%) match the target scene with `duration_sec >= min_duration_sec`.

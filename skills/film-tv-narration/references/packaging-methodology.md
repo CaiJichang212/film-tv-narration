@@ -24,13 +24,13 @@
 ## 3. Four High-CTR Title Archetypes (爆款流派矩阵)
 Combine **Curiosity (~60%)**, **Desire (~46%)**, and **Fear/Negativity (~40%)**:
 1. **Archetype A — Balanced Flagship (均衡王牌流 · 首推)**: `[IP情怀/高分背书] + [开局高能冲突] + [反常识钩子] + 《剧名》EP`
-   - *Ex*: `苦等10年回归！刚重逢就刀疯，他打通1989求杀掉自己《第二个信号》01`
+   - *Ex*: `苦等多年回归！刚重逢就刀疯，<主角>拨通神秘来电求终结自己《剧名》01`
 2. **Archetype B — Absurd Contrast / Viral Breakout (极致反差破圈流)**: `[悲壮/极端情境] + [意想不到的荒诞转折/信息差] + 《剧名》EP`
-   - *Ex*: `濒死刑警接通1989求杀掉自己，结果对面竟是个假检察官！《第二个信号》01`
+   - *Ex*: `绝境<主角>拼死求援，结果对面竟是个冒牌<角色B>！《剧名》01`
 3. **Archetype C — Shock Twist / Debate Trigger (震撼反转争议流)**: `[颠覆性结果/全员失忆/身份对立] + [高能悬念反问？] + 《剧名》EP`
-   - *Ex*: `时间线洗牌全员失忆！昔日女警竟成篡改证据的黑化检察官？《第二个信号》01`
+   - *Ex*: `时间线洗牌全员失忆！昔日搭档竟成篡改证据的幕后黑手？《剧名》01`
 4. **Archetype D — Hardcore Anti-Spoiler / Deep-Dive (硬核防剧透/考据流)**: `[高分/神剧背书] + [宿命感/细思极恐/隐线提问] + 《剧名》EP`
-   - *Ex*: `9.2分悬疑天花板回归！一通改命来电，是救赎还是更大的深渊？《第二个信号》第1集`
+   - *Ex*: `<评分>分悬疑高分剧回归！一通改命来电，是救赎还是更大的深渊？《剧名》第1集`
 
 ## 4. Twelve Opening Hook Formulas (黄金开篇钩子库 · 前 100–160 字)
 1. **高潮惨剧倒叙式 (In-Media-Res Crisis)**: Open directly on the episode's peak life-or-death flash-forward before cutting back to causality.

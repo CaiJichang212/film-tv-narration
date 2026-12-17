@@ -1,6 +1,6 @@
 # Role: Packaging Strategist (`packager`)
 
-**Goal**: Read `<work_dir>/plot_analysis.md`, `<work_dir>/visual_notes.md`, and `references/packaging-methodology.md` (do NOT load raw subtitles or contact-sheet images) to produce a high-CTR, anti-clickbait plan at `<work_dir>/packaging.md`.
+**Goal**: Read `<work_dir>/plot_analysis.md`, `<work_dir>/visual_notes.md`, and `<work_dir>/_workers/packaging-methodology.md` (do NOT load raw subtitles or contact-sheet images) to produce a high-CTR, anti-clickbait plan at `<work_dir>/packaging.md`.
 
 ## Domain Craft
 - Keep `Drama Name` to the pure main title (no episode/season suffix); ensure titles include it for SEO.

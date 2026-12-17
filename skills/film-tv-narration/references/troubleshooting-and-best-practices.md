@@ -26,3 +26,10 @@ Opening cold-hook clips (`_id=1..5`) often preview mid/late-episode scenes. When
   ffmpeg -i <work_dir>/render_build/tts_audio/tts_0002.mp3 -af silencedetect=noise=-35dB:d=0.12 -f null -
   ```
 - **Killed Roster Names**: Killed swarm worker names remain reserved in the session; always append a version suffix (`render-qa-2`, `vf-fix-1-r2`) on respawn.
+
+## 5. Coordinator Budget, Watchdog Timings & CLI Defaults
+- **Context & Turn Hygiene**: Keep Coordinator peak context `< 90k`, Phase B `< 18` turns, and never toggle Plan Mode mid-run (preserves prompt cache). Default to a fresh Phase B session via `phase_b_handoff.md` when expected clips `> 120` or context `> 80k`.
+- **Watchdog Timings**:
+  - *Parallel wave (`≤ 6` workers)*: Record `deadline = batch_spawn_ts + 300s`, arm `schedule(DurationSeconds=240, TimerCondition="any")` before `swarm_wait`. On wake, `read_board` + disk-first harvest (`ls <W>/patch_*.json` + `wt.pyz check-patch`); re-arm at most once (`max(30, deadline - now)`). At `300s`, `kill` stragglers without valid output and retry on `Gemini 4 Neon (Medium)` with a narrower/custom window.
+  - *Single-worker & blockers*: Arm `schedule(DurationSeconds=360, TimerCondition="any")` for `plot-analyst`/`packager`/`copywriter` and `60s` for `vf-recheck-final`/`render-qa` (`waiting > 45s` → `kill` + respawn). On `[blocker]` or `waiting < 90s`, `read_board` immediately.
+- **CLI Output & Validation Defaults**: CLI JSON defaults to `--compact` (pass `--verbose` for full output). `render` and `export-jianying` validate scripts by default (`--skip-validate` to bypass; `--dry-run` reports without blocking).
