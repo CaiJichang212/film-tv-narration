@@ -151,6 +151,34 @@ def _locate_vf_report(args: argparse.Namespace, script_path: Path, work_dir: Pat
     return None
 
 
+def _check_script_validation_preflight(
+    args: argparse.Namespace,
+    script_path: Path,
+    script_items: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Mandatory pre-render script validation gate (pure-stdlib, no media probing)."""
+    if bool(getattr(args, "skip_validate", False)):
+        return {"passed": True, "skipped": True, "errors": [], "warnings": []}
+
+    from narration_core.script_validator import validate_script_stdlib
+
+    voice_rate_raw = getattr(args, "voice_rate", None)
+    voice_rate = float(voice_rate_raw) if voice_rate_raw is not None else 0.0
+    series_profile = str(getattr(args, "series_profile", "") or "").strip()
+    res = validate_script_stdlib(
+        script_items,
+        voice_rate=voice_rate,
+        series_profile=series_profile,
+        search_dirs=[script_path.parent],
+    )
+    return {
+        "passed": bool(res.get("valid", False)),
+        "skipped": False,
+        "errors": list(res.get("errors") or []),
+        "warnings": list(res.get("warnings") or []),
+    }
+
+
 def _check_vf_preflight_gate(
     args: argparse.Namespace,
     script_path: Path,
@@ -401,6 +429,19 @@ def _run_render_pipeline(args: argparse.Namespace, *, force_no_subtitles: bool =
         else (work_dir / "final_narration.mp4")
     )
 
+    val_gate = _check_script_validation_preflight(args, script_path, script_items)
+    if not bool(getattr(args, "dry_run", False)) and not val_gate["passed"]:
+        emit_json(
+            {
+                "status": "error",
+                "code": "SCRIPT_VALIDATION_FAILED",
+                "message": "Pre-render script validation failed; fix errors or pass --skip-validate.",
+                "script_validation": val_gate,
+            },
+            exit_code=1,
+            compact=bool(getattr(args, "compact", True)),
+        )
+
     vf_gate = _check_vf_preflight_gate(args, script_path, work_dir)
     if not bool(getattr(args, "dry_run", False)) and not vf_gate.get("passed", True):
         emit_json(
@@ -498,6 +539,7 @@ def _run_render_pipeline(args: argparse.Namespace, *, force_no_subtitles: bool =
             "ost1_clip_count": len(script_items) - cache_cov["ost0_clip_count"],
             "ost_ratio_predicted": cache_cov["ost_ratio_predicted"],
             "subtitle_mask_gate": mask_info,
+            "script_validation": val_gate,
             "vf_preflight_gate": vf_gate,
             "tts_cache_dir": tts_cache_dir,
             "tts_cache_coverage": cache_cov,
@@ -568,6 +610,7 @@ def _run_render_pipeline(args: argparse.Namespace, *, force_no_subtitles: bool =
     result["voice_name"] = voice_name
     result["work_dir"] = str(work_dir)
     result["subtitle_mask_gate"] = mask_info
+    result["script_validation"] = val_gate
     result["vf_preflight_gate"] = vf_gate
 
     save_prof_path = getattr(args, "save_series_profile", "") or ""
@@ -643,6 +686,9 @@ def cmd_export_jianying(args: argparse.Namespace) -> None:
             compact=compact,
         )
     render_res = _run_render_pipeline(args, force_no_subtitles=True)
+    if bool(getattr(args, "dry_run", False)):
+        emit_json({"status": "ok", **render_res}, compact=compact)
+        return
     ropts = render_res.get("render_options") or {}
     draft_res = export_plaintext_jianying_draft(
         draft_root_dir=args.draft_dir,

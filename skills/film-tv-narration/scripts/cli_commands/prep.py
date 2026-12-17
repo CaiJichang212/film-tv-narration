@@ -549,7 +549,12 @@ def _parse_srt_to_asr_segments(srt_path: Path) -> List[Dict[str, Any]]:
 
 
 def cmd_transcribe(args: argparse.Namespace) -> None:
-    from subtitle_engine import align_bilingual_subtitles_with_asr, parse_bilingual_ass_cues, transcribe_video
+    from subtitle_engine import (
+        align_bilingual_subtitles_with_asr,
+        pair_subtitles_to_videos,
+        parse_bilingual_ass_cues,
+        transcribe_video,
+    )
     from voice_profile import load_mimo_speech_from_env
 
     compact = bool(getattr(args, "compact", True))
@@ -563,9 +568,11 @@ def cmd_transcribe(args: argparse.Namespace) -> None:
     model = args.model or mimo_asr.get("model", "mimo-v2.5-asr")
     language = args.language or mimo_asr.get("language", "zh")
 
+    video_paths: List[Path] = []
     generated: List[str] = []
     for video in args.videos:
         video_path = Path(video).expanduser().resolve()
+        video_paths.append(video_path)
         target_srt = out_dir / f"{video_path.stem}_{backend}_asr.srt"
         srt_path = transcribe_video(
             str(video_path),
@@ -582,32 +589,116 @@ def cmd_transcribe(args: argparse.Namespace) -> None:
 
     payload: Dict[str, Any] = {"status": "ok", "backend": backend, "subtitles": generated}
 
-    # User Decision #2: optional DP alignment against bilingual ASS file
-    align_ass = str(getattr(args, "align_ass", "") or "").strip()
-    if align_ass:
-        ass_path = Path(align_ass).expanduser().resolve()
-        if not ass_path.exists():
-            emit_json({"status": "error", "message": f"ASS file not found for --align-ass: {align_ass}"}, exit_code=1, compact=compact)
+    # User Decision #2: optional DP alignment against 1 or multiple bilingual ASS files
+    raw_align = getattr(args, "align_ass", None)
+    if isinstance(raw_align, str):
+        align_entries = split_path_list_safe([raw_align]) if raw_align.strip() else []
+    elif raw_align:
+        align_entries = split_path_list_safe(raw_align)
+    else:
+        align_entries = []
+
+    if align_entries:
+        ass_paths = [Path(p).expanduser().resolve() for p in align_entries]
+        missing_ass = [str(p) for p in ass_paths if not p.exists()]
+        if missing_ass:
+            emit_json(
+                {"status": "error", "message": f"ASS file not found for --align-ass: {', '.join(missing_ass)}"},
+                exit_code=1,
+                compact=compact,
+            )
+            return
         if not generated:
-            emit_json({"status": "error", "message": "No ASR SRT generated to align against --align-ass"}, exit_code=1, compact=compact)
-        ass_cues = parse_bilingual_ass_cues(ass_path)
-        asr_segments = _parse_srt_to_asr_segments(Path(generated[0]))
-        align_lang = language or "en"
-        align_res = align_bilingual_subtitles_with_asr(ass_cues, asr_segments, language=align_lang)
+            emit_json(
+                {"status": "error", "message": "No ASR SRT generated to align against --align-ass"},
+                exit_code=1,
+                compact=compact,
+            )
+            return
+        if len(generated) > 1 and len(ass_paths) == 1:
+            emit_json(
+                {
+                    "status": "error",
+                    "message": f"Provide one --align-ass per video; got 1 ASS for {len(generated)} videos",
+                },
+                exit_code=1,
+                compact=compact,
+            )
+            return
+        if len(ass_paths) != len(generated):
+            emit_json(
+                {
+                    "status": "error",
+                    "message": f"Count mismatch between --videos ({len(generated)}) and --align-ass ({len(ass_paths)}): provide one ASS file per video.",
+                },
+                exit_code=1,
+                compact=compact,
+            )
+            return
+
+        if len(ass_paths) == 1 and len(generated) == 1:
+            align_pairs: List[Tuple[Path, Path]] = [(Path(generated[0]), ass_paths[0])]
+        else:
+            paired_map = pair_subtitles_to_videos(video_paths, ass_paths)
+            matched_ass = [paired_map.get(str(vp)) for vp in video_paths]
+            if all(m is not None for m in matched_ass) and len({str(Path(m).resolve()) for m in matched_ass if m is not None}) == len(video_paths):
+                align_pairs = [
+                    (Path(gen_srt), Path(m).resolve())
+                    for gen_srt, m in zip(generated, matched_ass)
+                    if m is not None
+                ]
+            else:
+                align_pairs = [(Path(gen_srt), ap) for gen_srt, ap in zip(generated, ass_paths)]
+
         align_out_arg = str(getattr(args, "align_output", "") or "").strip()
-        align_out = (
-            Path(align_out_arg).expanduser().resolve()
-            if align_out_arg
-            else (out_dir / f"{ass_path.stem}_aligned.srt")
-        )
-        if align_res.get("srt_text"):
-            align_out.parent.mkdir(parents=True, exist_ok=True)
-            align_out.write_text(str(align_res["srt_text"]), encoding="utf-8")
-        align_summary = {k: v for k, v in align_res.items() if k not in {"aligned_cues", "srt_text"}}
-        align_summary["ass_path"] = str(ass_path)
-        align_summary["aligned_srt_path"] = str(align_out) if align_res.get("srt_text") else ""
-        payload["alignment"] = align_summary
-        if not align_res.get("passed", False):
+        align_out_dir = out_dir
+        if len(align_pairs) > 1:
+            if align_out_arg and align_out_arg.lower().endswith(".srt"):
+                emit_json(
+                    {
+                        "status": "error",
+                        "message": "For multi-video --align-ass, pass a directory to --align-output",
+                    },
+                    exit_code=1,
+                    compact=compact,
+                )
+                return
+            if align_out_arg:
+                align_out_dir = Path(align_out_arg).expanduser().resolve()
+
+        align_lang = language or "en"
+        alignment_summaries: List[Dict[str, Any]] = []
+        for gen_srt, ass_path in align_pairs:
+            ass_cues = parse_bilingual_ass_cues(ass_path)
+            asr_segments = _parse_srt_to_asr_segments(gen_srt)
+            align_res = align_bilingual_subtitles_with_asr(ass_cues, asr_segments, language=align_lang)
+            if len(align_pairs) == 1:
+                align_out = (
+                    Path(align_out_arg).expanduser().resolve()
+                    if align_out_arg
+                    else (out_dir / f"{ass_path.stem}_aligned.srt")
+                )
+            else:
+                align_out = align_out_dir / f"{ass_path.stem}_aligned.srt"
+            if align_res.get("srt_text"):
+                align_out.parent.mkdir(parents=True, exist_ok=True)
+                align_out.write_text(str(align_res["srt_text"]), encoding="utf-8")
+            align_summary = {k: v for k, v in align_res.items() if k not in {"aligned_cues", "srt_text"}}
+            align_summary["ass_path"] = str(ass_path)
+            align_summary["asr_srt_path"] = str(gen_srt)
+            align_summary["aligned_srt_path"] = str(align_out) if align_res.get("srt_text") else ""
+            alignment_summaries.append(align_summary)
+
+        payload["alignments"] = alignment_summaries
+        if len(alignment_summaries) == 1:
+            payload["alignment"] = alignment_summaries[0]
+        else:
+            payload["alignment"] = {
+                "passed": all(bool(a.get("passed", False)) for a in alignment_summaries),
+                "count": len(alignment_summaries),
+                "items": alignment_summaries,
+            }
+        if not all(bool(a.get("passed", False)) for a in alignment_summaries):
             emit_json(payload, exit_code=1, compact=compact)
             return
 

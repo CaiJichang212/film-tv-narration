@@ -46,26 +46,106 @@ ENGINE_DEPLOYMENTS: Dict[str, str] = {
     "voxcpm_2b": "local",
 }
 
-_SECRET_KEY_SUBSTR_RE = re.compile(
-    r"(?:key|secret|token|password|passwd|auth|credential|apikey)", re.IGNORECASE
-)
-_SECRET_KEY_WORD_RE = re.compile(r"(?:^|[_\-.\s])(?:sk|ak)(?:$|[_\-.\s])", re.IGNORECASE)
+_CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
+_KEY_SPLIT_RE = re.compile(r"[^a-z0-9]+")
 _SECRET_EXACT_KEYS = frozenset(
     {
         "sk",
         "ak",
-        "api_key",
+        "key",
         "apikey",
-        "secret_key",
-        "speech_key",
+        "appkey",
+        "accesskey",
+        "secretkey",
+        "privatekey",
+        "speechkey",
+        "subscriptionkey",
+        "ttskey",
+        "mimokey",
         "token",
-        "access_token",
-        "auth_token",
-        "authorization",
+        "accesstoken",
+        "refreshtoken",
+        "authtoken",
+        "apitoken",
+        "idtoken",
+        "sessiontoken",
+        "bearertoken",
+        "csrftoken",
+        "xsrftoken",
         "password",
         "passwd",
+        "pwd",
+        "passphrase",
         "secret",
-        "client_secret",
+        "appsecret",
+        "clientsecret",
+        "apisecret",
+        "credential",
+        "credentials",
+        "creds",
+        "authorization",
+        "auth",
+        "bearer",
+        "cookie",
+        "cookies",
+    }
+)
+_SECRET_SEGMENTS = frozenset(
+    {
+        "secret",
+        "secrets",
+        "password",
+        "passwd",
+        "pwd",
+        "passphrase",
+        "credential",
+        "credentials",
+        "apikey",
+        "appkey",
+        "accesskey",
+        "secretkey",
+        "privatekey",
+        "speechkey",
+        "subscriptionkey",
+        "authorization",
+        "auth",
+        "bearer",
+        "cookie",
+        "cookies",
+        "sk",
+        "ak",
+    }
+)
+_SECRET_KEY_PREFIXES = frozenset(
+    {
+        "api",
+        "app",
+        "access",
+        "secret",
+        "private",
+        "speech",
+        "subscription",
+        "tts",
+        "mimo",
+        "client",
+        "auth",
+        "master",
+        "signing",
+    }
+)
+_NON_SECRET_TOKEN_PREFIXES = frozenset(
+    {
+        "max",
+        "min",
+        "num",
+        "total",
+        "input",
+        "output",
+        "prompt",
+        "completion",
+        "context",
+        "chunk",
+        "batch",
     }
 )
 _EXPORT_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$")
@@ -74,15 +154,26 @@ _VAR_REF_RE = re.compile(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?")
 
 def is_secret_key(key: str) -> bool:
     """Return True if a config/env key name represents a secret or credential."""
-    k = str(key or "").strip().lower()
-    if not k:
+    raw = str(key or "").strip()
+    if not raw:
         return False
-    if k in _SECRET_EXACT_KEYS:
+    norm = _CAMEL_BOUNDARY_RE.sub(r"\1_\2", raw).lower()
+    parts = [p for p in _KEY_SPLIT_RE.split(norm) if p]
+    if not parts:
+        return False
+    compact = "".join(parts)
+    if norm in _SECRET_EXACT_KEYS or compact in _SECRET_EXACT_KEYS:
         return True
-    if _SECRET_KEY_SUBSTR_RE.search(k):
+    if any(p in _SECRET_SEGMENTS for p in parts):
         return True
-    if _SECRET_KEY_WORD_RE.search(k):
+    if parts[-1] == "key":
         return True
+    if parts[-1] == "token":
+        if len(parts) == 1 or parts[-2] not in _NON_SECRET_TOKEN_PREFIXES:
+            return True
+    for idx in range(1, len(parts)):
+        if parts[idx] == "key" and parts[idx - 1] in _SECRET_KEY_PREFIXES:
+            return True
     return False
 
 

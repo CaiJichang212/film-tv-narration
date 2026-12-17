@@ -65,5 +65,6 @@ def cmd_run_state(args: argparse.Namespace) -> None:
             payload["workers_dir"] = rt.get("workers_dir", "")
             payload["worker_tools_path"] = rt.get("wt_pyz_path", "")
         except Exception as exc:
+            payload["worker_runtime_error"] = str(exc)
             print(f"[WARN] Failed to stage worker runtime during run-state save: {exc}", file=sys.stderr)
     emit_json(payload, exit_code=exit_code, compact=compact)

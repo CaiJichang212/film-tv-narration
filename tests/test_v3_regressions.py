@@ -473,7 +473,7 @@ def test_v3_h6_dp_alignment_tight_gap_non_overlapping_and_transcribe_flag(tmp_pa
     # CLI transcribe parser exposes --align-ass and --align-output
     parser = cli_mod.build_parser()
     ns = parser.parse_args(["transcribe", "--video", "ep.mp4", "--output", "out.srt", "--align-ass", "ep.ass", "--align-output", "aligned.srt"])
-    assert ns.align_ass == "ep.ass"
+    assert ns.align_ass == ["ep.ass"]
     assert ns.align_output == "aligned.srt"
 
 
@@ -524,7 +524,8 @@ def test_v3_live_wt_pyz_dual_python_execution_in_cjk_path(tmp_path: Path):
     assert wt_pyz.exists()
     assert not (cjk_work / "_worker_tools.py").exists()
     assert not (cjk_work / "_prompt_templates.md").exists()
-    assert len(list((cjk_work / "_workers").glob("*.md"))) == 10
+    assert len(list((cjk_work / "_workers").glob("*.md"))) == 11
+    assert (cjk_work / "_workers" / "packaging-methodology.md").is_file()
 
     copy_p = cjk_work / "解说文案.txt"
     copy_p.write_text("这是一段用于双版本Python测试的干净解说文案。\n", encoding="utf-8")

@@ -2058,17 +2058,19 @@ def align_bilingual_subtitles_with_asr(
         n_missing = len(missing_indices)
         for m_pos, k in enumerate(missing_indices):
             rel_s = max(0.0, float(norm_ass[k]["start_ms"] - norm_ass[idx_a]["end_ms"]))
-            rel_e = max(rel_s, float(norm_ass[k]["end_ms"] - norm_ass[idx_a]["end_ms"]))
+            rel_e = max(rel_s + 1.0, float(norm_ass[k]["end_ms"] - norm_ass[idx_a]["end_ms"]))
             interp_s = int(round(a_e + rel_s * scale))
             interp_e = int(round(a_e + rel_e * scale))
-            interp_s = max(prev_end, min(b_s, interp_s))
             remaining_after = n_missing - m_pos - 1
+            max_start = max(prev_end, b_s - (remaining_after + 1))
+            interp_s = max(prev_end, min(max_start, interp_s))
             slot_end_cap = b_s if remaining_after == 0 else max(interp_s, b_s - remaining_after)
-            desired_e = (
-                max(interp_s + 100, interp_e)
-                if (slot_end_cap - interp_s) >= 100
-                else max(interp_s, interp_e)
-            )
+            if (slot_end_cap - interp_s) >= 100:
+                desired_e = max(interp_s + 100, interp_e)
+            elif slot_end_cap > interp_s:
+                desired_e = max(interp_s + 1, interp_e)
+            else:
+                desired_e = interp_s
             interp_e = max(interp_s, min(slot_end_cap, desired_e))
             interpolated_map[k] = (interp_s, interp_e, 0.0, "interpolated")
             prev_end = interp_e

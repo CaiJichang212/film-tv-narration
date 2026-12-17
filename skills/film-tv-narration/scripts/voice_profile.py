@@ -16,6 +16,8 @@ import urllib.parse
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from narration_core.voice_reader import is_secret_key, parse_shell_env_file
+
 try:
     import tomllib  # Python 3.11+
 except ModuleNotFoundError:  # pragma: no cover
@@ -32,34 +34,6 @@ LEGACY_MIMO_ENV_PATH = Path.home() / ".config" / "video-recap" / "config.env"
 DEFAULT_PROFILE_DIR = Path.home() / ".gemini" / "config" / "narratoai-film-narration"
 DEFAULT_PROFILE_PATH = DEFAULT_PROFILE_DIR / "voice_config.toml"
 
-SECRET_FIELD_NAMES = frozenset(
-    {
-        "api_key",
-        "apikey",
-        "access_key",
-        "private_key",
-        "secret",
-        "secret_key",
-        "speech_key",
-        "token",
-        "access_token",
-        "auth_token",
-        "authorization",
-        "auth",
-        "credential",
-        "credentials",
-        "password",
-        "passwd",
-        "client_secret",
-        "sk",
-        "ak",
-    }
-)
-
-_SECRET_KEY_SUBSTR_RE = re.compile(
-    r"(?:key|secret|token|password|passwd|auth|apikey|credential)", re.IGNORECASE
-)
-_SECRET_KEY_WORD_RE = re.compile(r"(?:^|[_\-.\s])(?:sk|ak)(?:$|[_\-.\s])", re.IGNORECASE)
 _LEADING_ZERO_INT_RE = re.compile(r"^[+-]?0\d+$")
 
 MIN_VOICE_RATE = 0.25
@@ -69,9 +43,6 @@ MAX_VOICE_PITCH = 4.0
 MIN_TTS_VOLUME = 0.01
 MAX_TTS_VOLUME = 5.0
 _TRANSIENT_PROFILE_KEYS = frozenset({"load_error", "warnings", "deployment", "needs_network"})
-
-_EXPORT_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$")
-_VAR_REF_RE = re.compile(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?")
 
 SUPPORTED_TTS_ENGINES: Dict[str, Dict[str, Any]] = {
     "mimo_tts": {
@@ -221,43 +192,6 @@ SUPPORTED_TTS_ENGINES: Dict[str, Dict[str, Any]] = {
 }
 
 
-def parse_shell_env_file(env_path: Path) -> Dict[str, str]:
-    """Safely parse shell-style export KEY=VALUE files with simple $VAR expansion."""
-    resolved: Dict[str, str] = {}
-    try:
-        if not env_path.exists():
-            return resolved
-        raw_text = env_path.read_text(encoding="utf-8")
-    except OSError:
-        return resolved
-
-    def _expand_var(match: re.Match[str]) -> str:
-        var_name = match.group(1)
-        env_val = os.environ.get(var_name, "")
-        if env_val != "":
-            return env_val
-        return resolved.get(var_name, "")
-
-    for raw_line in raw_text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        match = _EXPORT_LINE_RE.match(line)
-        if not match:
-            continue
-        key, raw_value = match.group(1), match.group(2).strip()
-        if len(raw_value) >= 2 and raw_value[0] == raw_value[-1] and raw_value[0] in {'"', "'"}:
-            quote = raw_value[0]
-            value = raw_value[1:-1]
-            if quote == '"':
-                value = _VAR_REF_RE.sub(_expand_var, value)
-        else:
-            value = raw_value.split(" #", 1)[0].strip()
-            value = _VAR_REF_RE.sub(_expand_var, value)
-        resolved[key] = value
-    return resolved
-
-
 def discover_mimo_env_path(explicit_path: Optional[Path] = None) -> Optional[Path]:
     """Discover MiMo env config in portable priority order: explicit -> MIMO_ENV_FILE -> plugin config -> ~/.config."""
     candidates: List[Path] = []
@@ -377,20 +311,6 @@ def normalize_engine_name(engine: str) -> str:
         supported = ", ".join(sorted(SUPPORTED_TTS_ENGINES.keys()))
         raise ValueError(f"Unsupported TTS engine '{engine}'. Supported engines: {supported}")
     return value
-
-
-def is_secret_key(key: str) -> bool:
-    """Return True if key name matches a secret/credential field pattern."""
-    k = str(key or "").strip().lower()
-    if not k:
-        return False
-    if k in SECRET_FIELD_NAMES:
-        return True
-    if _SECRET_KEY_SUBSTR_RE.search(k):
-        return True
-    if _SECRET_KEY_WORD_RE.search(k):
-        return True
-    return False
 
 
 def is_string_schema_option(key: str, engine_id: Optional[str] = None) -> bool:

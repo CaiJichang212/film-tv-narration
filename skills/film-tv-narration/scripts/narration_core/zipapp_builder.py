@@ -13,11 +13,15 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import re
 import shutil
 import tempfile
 import zipapp
+import zipfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
+
+_WORKER_SIBLING_REF_RE = re.compile(r"(?:references|_workers)/([A-Za-z0-9._-]+\.md)")
 
 
 def _resolve_core_src_dir(core_src_dir: Optional[str | Path]) -> Path:
@@ -68,14 +72,16 @@ def build_wt_pyz(
     if out_pyz.is_file() and sha_file.is_file():
         try:
             existing = sha_file.read_text(encoding="utf-8").strip()
-            if existing == digest:
-                return {
-                    "wt_pyz_path": str(out_pyz),
-                    "sha256": digest,
-                    "rebuilt": False,
-                    "size_bytes": out_pyz.stat().st_size,
-                }
-        except OSError:
+            if existing == digest and zipfile.is_zipfile(out_pyz):
+                with zipfile.ZipFile(out_pyz, "r") as zf:
+                    if zf.testzip() is None and "narration_core/__main__.py" in zf.namelist():
+                        return {
+                            "wt_pyz_path": str(out_pyz),
+                            "sha256": digest,
+                            "rebuilt": False,
+                            "size_bytes": out_pyz.stat().st_size,
+                        }
+        except (OSError, zipfile.BadZipFile):
             pass
 
     with tempfile.TemporaryDirectory(prefix="narratoai_zipapp_") as tmp_str:
@@ -128,12 +134,15 @@ def stage_worker_runtime(
     pyz_info = build_wt_pyz(pyz_path, core_src_dir=core_src_dir, interpreter=interpreter)
 
     staged_workers: List[str] = []
+    staged_refs: List[str] = []
     workers_out_dir = wd / "_workers"
     if workers_src_dir is not None:
         src_w = Path(workers_src_dir).expanduser().resolve()
         if not src_w.is_dir():
             raise FileNotFoundError(f"Workers source directory not found: {src_w}")
         workers_out_dir.mkdir(parents=True, exist_ok=True)
+        staged_names: Set[str] = set()
+        referenced_siblings: Set[str] = set()
         for md_file in sorted(src_w.glob("*.md")):
             if not md_file.is_file():
                 continue
@@ -142,6 +151,24 @@ def stage_worker_runtime(
             if not dest.is_file() or dest.read_bytes() != src_bytes:
                 dest.write_bytes(src_bytes)
             staged_workers.append(str(dest))
+            staged_names.add(md_file.name)
+            for match in _WORKER_SIBLING_REF_RE.finditer(src_bytes.decode("utf-8", errors="replace")):
+                referenced_siblings.add(match.group(1))
+
+        refs_parent = src_w.parent.resolve()
+        for ref_name in sorted(referenced_siblings):
+            if ref_name in staged_names:
+                continue
+            cand = (refs_parent / ref_name).resolve()
+            if cand.parent != refs_parent or not cand.is_file():
+                continue
+            dest = workers_out_dir / ref_name
+            ref_bytes = cand.read_bytes()
+            if not dest.is_file() or dest.read_bytes() != ref_bytes:
+                dest.write_bytes(ref_bytes)
+            staged_workers.append(str(dest))
+            staged_refs.append(str(dest))
+            staged_names.add(ref_name)
 
     return {
         "status": "ok",
@@ -152,4 +179,5 @@ def stage_worker_runtime(
         "wt_pyz_size_bytes": pyz_info["size_bytes"],
         "workers_dir": str(workers_out_dir) if staged_workers else "",
         "staged_workers": staged_workers,
+        "staged_refs": staged_refs,
     }

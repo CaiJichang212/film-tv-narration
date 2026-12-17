@@ -301,20 +301,104 @@ def test_v213_check_patch_canonical_replace_with_and_delete_parity(tmp_path: Pat
 
 
 def test_v213_audit_copy_hook_parity_and_keep_secret_opening_only(tmp_path: Path):
-    # 1. Exact single-source score_opening_hook parity
+    # 1. Explicit single-source re-export identity (packaging_linter -> narration_core.packaging)
+    assert pkg_mod.score_opening_hook is nc_pkg.score_opening_hook
+    assert pkg_mod.lint_packaging is nc_pkg.lint_packaging
+    assert pkg_mod.audit_packaging_markdown is nc_pkg.audit_packaging_markdown
+    assert pkg_mod.parse_packaging_markdown is nc_pkg.parse_packaging_markdown
+
+    # 2. Concrete behavioral / golden-value assertions for score_opening_hook
     strong_hook = (
         "14年前一场离奇火灾夺走三条人命！所有人都以为凶手早已伏法，殊不知真凶至今仍在暗中操控全局。"
         "他到底隐藏了什么秘密？"
     )
     weak_hook = "大家好，今天给大家讲一部普通的悬疑剧，剧情慢慢展开，主角开始调查线索。"
-    for text in (strong_hook, weak_hook):
-        r_pkg = pkg_mod.score_opening_hook(text, title="14年前火灾真凶竟在暗中操控全局", drama_name="测试悬疑剧")
-        r_wt = nc_pkg.score_opening_hook(text, title="14年前火灾真凶竟在暗中操控全局", drama_name="测试悬疑剧")
-        assert r_pkg["total_score"] == r_wt["total_score"]
-        assert r_pkg["passed"] == r_wt["passed"]
-        assert r_pkg["dimensions"] == r_wt["dimensions"]
+    r_strong = nc_pkg.score_opening_hook(
+        strong_hook,
+        title="14年前火灾真凶竟在暗中操控全局",
+        drama_name="测试悬疑剧",
+    )
+    assert r_strong["passed"] is True
+    assert r_strong["total_score"] >= 70
+    assert r_strong["dimensions"]["spoken_pacing"] == 25
+    assert r_strong["dimensions"]["promise_alignment"] >= 20
+    assert r_strong["dimensions"]["curiosity_contrast"] >= 10
+    assert r_strong["dimensions"]["specificity_stakes"] == 9
 
-    # 2. keep_secret check must only block opening hook, allowing finale twist in Act 3!
+    r_weak = nc_pkg.score_opening_hook(
+        weak_hook,
+        title="14年前火灾真凶竟在暗中操控全局",
+        drama_name="测试悬疑剧",
+    )
+    assert r_weak["passed"] is False
+    assert any("大家好" in w for w in r_weak["warnings"])
+    assert r_weak["dimensions"]["spoken_pacing"] <= 10
+    assert r_weak["total_score"] < r_strong["total_score"]
+
+    r_empty = nc_pkg.score_opening_hook("")
+    assert r_empty["passed"] is False
+    assert r_empty["total_score"] == 0
+
+    # 3. Concrete behavioral assertions for lint_packaging & audit_packaging_markdown
+    bad_lint = nc_pkg.lint_packaging(
+        "震惊！老管家竟然是幕后真凶全网疯传",
+        "老管家就是真凶",
+        platform="bilibili",
+        drama_name="测试悬疑剧",
+        spoiler_forbid=["老管家"],
+    )
+    assert bad_lint["passed"] is False
+    assert any("营销号" in e for e in bad_lint["errors"])
+    assert any("keep_secret" in e for e in bad_lint["errors"])
+
+    good_lint = nc_pkg.lint_packaging(
+        "14年前离奇火灾夺走3条人命，真凶竟潜伏至今！《测试悬疑剧》",
+        "谁在操控全局",
+        platform="bilibili",
+        drama_name="测试悬疑剧",
+        spoiler_forbid=["老管家"],
+    )
+    assert good_lint["passed"] is True
+    assert good_lint["errors"] == []
+    assert good_lint["packaging_score"] >= 75
+
+    incomplete_md = tmp_path / "incomplete_packaging.md"
+    incomplete_md.write_text("# Packaging Plan\n\n## 1. Platform\n- bilibili\n", encoding="utf-8")
+    inc_res = nc_pkg.audit_packaging_markdown(incomplete_md)
+    assert inc_res["passed"] is False
+    assert inc_res["errors"]
+
+    valid_6sec_md = tmp_path / "valid_6sec_packaging.md"
+    valid_6sec_md.write_text(
+        "# Packaging Plan\n\n"
+        "## 1. Platform & Target Audience\n"
+        "- **Platform**: bilibili\n"
+        "- **Core Drama**: 测试悬疑剧\n\n"
+        "## 2. Spoiler Redline\n"
+        "- **keep_secret**: 老管家\n\n"
+        "## 3. Selected Packaging\n"
+        "- **Selected Title**: 14年前离奇火灾夺走3条人命，真凶竟潜伏至今！《测试悬疑剧》\n"
+        "- **Selected Thumbnail**: 谁在操控全局\n\n"
+        "## 4. Candidate Matrix\n"
+        "| 方向 | 标题 | 封面文案 |\n"
+        "| --- | --- | --- |\n"
+        "| 悬念反转 | 14年前离奇火灾夺走3条人命，真凶竟潜伏至今！《测试悬疑剧》 | 谁在操控全局 |\n"
+        "| 命运赌局 | 3条人命惨死火海，14年后证词竟遭全面篡改！《测试悬疑剧》 | 真相彻底反转 |\n"
+        "| 情绪冲突 | 追凶14年惨遭灭口陷阱，他孤身撕开豪门黑幕！《测试悬疑剧》 | 最后底牌曝光 |\n\n"
+        "## 5. Cover Visual Direction\n"
+        "- 暗调火光特写 + 人物侧脸阴影\n\n"
+        "## 6. Opening Hook Alignment\n"
+        "- 首句直接抛出14年前火灾与3条人命赌注\n",
+        encoding="utf-8",
+    )
+    valid_res = nc_pkg.audit_packaging_markdown(valid_6sec_md)
+    assert valid_res["passed"] is True
+    assert valid_res["errors"] == []
+    assert valid_res["selected"] is not None and valid_res["selected"]["passed"] is True
+    assert valid_res["top3_passed"] is True
+    assert valid_res["candidate_count"] == 3
+
+    # 4. keep_secret check must only block opening hook, allowing finale twist in Act 3!
     pkg_p = tmp_path / "packaging.md"
     pkg_p.write_text(
         "# Packaging Plan\n"

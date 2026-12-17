@@ -498,7 +498,8 @@ def test_v214_emit_worker_tools_sha256_and_prompt_templates_staging(tmp_path: Pa
     assert wt_dst.exists()
     assert not (work_dir / "_worker_tools.py").exists()
     assert not (work_dir / "_prompt_templates.md").exists()
-    assert workers_dst.is_dir() and len(list(workers_dst.glob("*.md"))) == 10
+    assert workers_dst.is_dir() and len(list(workers_dst.glob("*.md"))) == 11
+    assert (workers_dst / "packaging-methodology.md").is_file()
 
     # Tamper with wt.pyz -> SHA-256 sync must overwrite and restore exact content
     orig_bytes = wt_dst.read_bytes()

@@ -24,48 +24,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, TypeVar
 from xml.sax.saxutils import escape as xml_escape, quoteattr as xml_quoteattr
 
-try:
-    from voice_profile import _redact_url_secrets, is_secret_key
-except ImportError:
-    _FALLBACK_SECRET_SUBSTR_RE = re.compile(
-        r"(?:key|secret|token|password|passwd|auth|apikey|credential)", re.IGNORECASE
-    )
-    _FALLBACK_SECRET_WORD_RE = re.compile(r"(?:^|[_\-.\s])(?:sk|ak)(?:$|[_\-.\s])", re.IGNORECASE)
-
-    def is_secret_key(key: str) -> bool:  # type: ignore[misc]
-        k = str(key or "").strip().lower()
-        if not k:
-            return False
-        return bool(_FALLBACK_SECRET_SUBSTR_RE.search(k) or _FALLBACK_SECRET_WORD_RE.search(k))
-
-    def _redact_url_secrets(text: str) -> str:  # type: ignore[misc]
-        if "://" not in text:
-            return text
-        try:
-            parsed = urllib.parse.urlsplit(text)
-        except ValueError:
-            return text
-        netloc = parsed.netloc
-        changed = False
-        if "@" in netloc:
-            userinfo, hostport = netloc.rsplit("@", 1)
-            netloc = f"***:***@{hostport}" if ":" in userinfo else f"***@{hostport}"
-            changed = True
-        query = parsed.query
-        if query:
-            pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
-            new_pairs = []
-            for qk, qv in pairs:
-                if is_secret_key(qk) and qv:
-                    new_pairs.append((qk, "***"))
-                    changed = True
-                else:
-                    new_pairs.append((qk, qv))
-            if changed:
-                query = urllib.parse.urlencode(new_pairs, safe="*")
-        if not changed:
-            return text
-        return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, query, parsed.fragment))
+from narration_core.voice_reader import is_secret_key, redact_url_secrets as _redact_url_secrets
 
 _T = TypeVar("_T")
 _THREAD_LOCAL = threading.local()
@@ -156,28 +115,43 @@ def _raise_for_status_redacted(resp: Any) -> None:
         raise
 
 
+def _has_audio_magic(content: bytes) -> bool:
+    """Return True if content (>= 64 bytes) starts with known audio container/codec magic bytes."""
+    if len(content) < 64:
+        return False
+    if content.startswith((b"ID3", b"\xff\xfb", b"\xff\xf3", b"\xff\xf2", b"OggS", b"fLaC")):
+        return True
+    if content.startswith(b"RIFF") and content[8:12] == b"WAVE":
+        return True
+    if content[4:8] == b"ftyp":
+        return True
+    return False
+
+
 def _validate_audio_response(resp: Any, engine_label: str) -> bytes:
     """Reject JSON/HTML/text error bodies returned with HTTP 200 instead of writing bogus audio files."""
     headers = getattr(resp, "headers", None) or {}
     content_type = ""
     if hasattr(headers, "get"):
         content_type = str(headers.get("Content-Type") or headers.get("content-type") or "").strip().lower()
+    audio_bytes = getattr(resp, "content", b"") or b""
     if content_type:
         mime = content_type.split(";", 1)[0].strip()
-        if (
-            mime in {"application/json", "text/json", "text/html", "application/xhtml+xml", "text/plain", "application/xml", "text/xml"}
-            or mime.startswith("text/")
-        ):
+        is_text_mime = mime.startswith("text/")
+        is_non_audio_mime = is_text_mime or mime in {
+            "application/json",
+            "application/xhtml+xml",
+            "application/xml",
+        }
+        if is_non_audio_mime and not (is_text_mime and _has_audio_magic(audio_bytes)):
             snippet = ""
             try:
-                raw_bytes = getattr(resp, "content", b"") or b""
-                snippet = _redact_urls_in_text(raw_bytes[:200].decode("utf-8", errors="replace").strip())
+                snippet = _redact_urls_in_text(audio_bytes[:200].decode("utf-8", errors="replace").strip())
             except Exception:
                 snippet = ""
             raise _PermanentTTSError(
                 f"{engine_label} returned non-audio Content-Type '{mime}': {snippet}"
             )
-    audio_bytes = getattr(resp, "content", b"") or b""
     if not audio_bytes:
         raise RuntimeError(f"{engine_label} returned empty audio response.")
     return audio_bytes

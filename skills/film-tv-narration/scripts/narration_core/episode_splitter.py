@@ -415,6 +415,10 @@ def transform_srt_timestamps(
     return "".join(out_lines)
 
 
+def _is_ep_boundary_ms(val_ms: int, ep_boundaries_ms: Set[int], tol_ms: int = 15) -> bool:
+    return any(abs(val_ms - b) <= tol_ms for b in ep_boundaries_ms)
+
+
 def _check_single_cal_entry(entry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if bool(entry.get("auto_applied", False)) or bool(entry.get("applied", False)):
         return None
@@ -461,11 +465,17 @@ def detect_unapplied_subtitle_calibration(
             rd = d
         if rd not in dirs:
             dirs.append(rd)
+    try:
+        sub_resolved = sub_path.resolve()
+    except Exception:
+        sub_resolved = sub_path
     for d in dirs:
         cal_p = d / "calibration_report.json"
         if cal_p.exists():
             try:
                 cdata = json.loads(cal_p.read_text(encoding="utf-8"))
+                if not isinstance(cdata, dict):
+                    continue
                 by_vid = cdata.get("by_video")
                 if isinstance(by_vid, dict) and by_vid:
                     for vid_key, entry in sorted(by_vid.items()):
@@ -475,6 +485,100 @@ def detect_unapplied_subtitle_calibration(
                                 hit["video_id"] = vid_key
                                 hit["source_path"] = cal_p
                                 return hit
+                    continue
+                pv = cdata.get("post_verify")
+                items_list = cdata.get("items")
+                skipped_list = cdata.get("skipped")
+                is_batch_report = (
+                    isinstance(pv, dict)
+                    or isinstance(items_list, list)
+                    or isinstance(skipped_list, list)
+                )
+                if is_batch_report:
+                    if isinstance(pv, dict):
+                        for entry in pv.get("items") or []:
+                            if not isinstance(entry, dict):
+                                continue
+                            hit = _check_single_cal_entry(entry)
+                            if hit is not None:
+                                hit["source_path"] = cal_p
+                                hit["subtitles"] = entry.get("subtitles", "")
+                                return hit
+                            if bool(entry.get("needs_calibration")):
+                                raw_off = (
+                                    entry.get("recommended_offset_seconds")
+                                    if entry.get("recommended_offset_seconds") is not None
+                                    else entry.get("offset_seconds")
+                                )
+                                raw_sc = (
+                                    entry.get("recommended_scale")
+                                    if entry.get("recommended_scale") is not None
+                                    else entry.get("scale")
+                                )
+                                return {
+                                    "offset_seconds": float(raw_off) if raw_off is not None else 0.0,
+                                    "scale": float(raw_sc) if raw_sc is not None else 1.0,
+                                    "has_mid_cut": bool(entry.get("has_mid_cut", False)),
+                                    "suspected_cuts": entry.get("suspected_cuts", []),
+                                    "source_path": cal_p,
+                                    "subtitles": entry.get("subtitles", ""),
+                                }
+                        if int(pv.get("has_mid_cut_count", 0) or 0) > 0:
+                            return {
+                                "offset_seconds": 0.0,
+                                "scale": 1.0,
+                                "has_mid_cut": True,
+                                "suspected_cuts": [],
+                                "source_path": cal_p,
+                            }
+                        if int(pv.get("needs_calibration_count", 0) or 0) > 0:
+                            return {
+                                "offset_seconds": 0.0,
+                                "scale": 1.0,
+                                "has_mid_cut": False,
+                                "suspected_cuts": [],
+                                "source_path": cal_p,
+                            }
+                    for entry in skipped_list or []:
+                        if not isinstance(entry, dict):
+                            continue
+                        hit = _check_single_cal_entry(entry)
+                        if hit is not None:
+                            hit["source_path"] = cal_p
+                            hit["subtitles"] = entry.get("subtitles", "")
+                            return hit
+                        reason_l = str(entry.get("reason") or "").lower()
+                        if bool(entry.get("suspected_cuts")) or "mid_episode_cut" in reason_l:
+                            return {
+                                "offset_seconds": 0.0,
+                                "scale": 1.0,
+                                "has_mid_cut": True,
+                                "suspected_cuts": entry.get("suspected_cuts", []),
+                                "source_path": cal_p,
+                                "subtitles": entry.get("subtitles", ""),
+                            }
+                    pv_verified_ok = isinstance(pv, dict) and bool(pv.get("verified_ok"))
+                    for entry in items_list or []:
+                        if not isinstance(entry, dict):
+                            continue
+                        is_calibrated_self = False
+                        if pv_verified_ok:
+                            for cand_key in ("subtitles", "output_path", "path"):
+                                cand_val = entry.get(cand_key)
+                                if cand_val:
+                                    try:
+                                        if Path(str(cand_val)).expanduser().resolve() == sub_resolved:
+                                            is_calibrated_self = True
+                                            break
+                                    except Exception:
+                                        pass
+                        if is_calibrated_self:
+                            continue
+                        hit = _check_single_cal_entry(entry)
+                        if hit is not None:
+                            hit["source_path"] = cal_p
+                            hit["subtitles"] = entry.get("subtitles") or entry.get("output_path") or entry.get("path") or ""
+                            return hit
                     continue
                 hit = _check_single_cal_entry(cdata)
                 if hit is not None:
@@ -1072,12 +1176,12 @@ def cmd_split_episode(
         for k in range(shard_count):
             if k > 0:
                 c_lo = cut_points_ms_check[k - 1]
-                w_lo = c_lo if (c_lo in ep_boundaries_ms) else max(0, c_lo - buf_ms_check)
+                w_lo = c_lo if _is_ep_boundary_ms(c_lo, ep_boundaries_ms) else max(0, c_lo - buf_ms_check)
             else:
                 w_lo = 0
             if k < len(cut_points_ms_check):
                 c_hi = cut_points_ms_check[k]
-                w_hi = c_hi if (c_hi in ep_boundaries_ms) else (c_hi + buf_ms_check)
+                w_hi = c_hi if _is_ep_boundary_ms(c_hi, ep_boundaries_ms) else (c_hi + buf_ms_check)
             else:
                 w_hi = 10**12
             shard_sub_toks: Set[str] = set()
@@ -1163,12 +1267,12 @@ def cmd_split_episode(
         for k in range(shard_count):
             if k > 0:
                 c_lo = cut_points_ms[k - 1]
-                w_lo = c_lo if (c_lo in ep_boundaries_ms) else max(0, c_lo - buf_ms)
+                w_lo = c_lo if _is_ep_boundary_ms(c_lo, ep_boundaries_ms) else max(0, c_lo - buf_ms)
             else:
                 w_lo = 0
             if k < len(cut_points_ms):
                 c_hi = cut_points_ms[k]
-                w_hi = c_hi if (c_hi in ep_boundaries_ms) else (c_hi + buf_ms)
+                w_hi = c_hi if _is_ep_boundary_ms(c_hi, ep_boundaries_ms) else (c_hi + buf_ms)
             else:
                 w_hi = 10**12
             if w_lo <= vms < w_hi and (not core_vids[k] or vid in core_vids[k]):
